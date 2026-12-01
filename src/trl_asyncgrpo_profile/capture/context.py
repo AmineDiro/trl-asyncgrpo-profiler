@@ -99,6 +99,9 @@ def _capture_meta(trainer, cfg, name, vllm_url, status, notes, meta):
     return out
 
 
+DEFAULT_TOOL_FRAMES = ["_execute_tool_calls", "sqlite"]
+
+
 def _wait_for(paths, timeout):
     end = time.time() + timeout
     while time.time() < end and not all(os.path.exists(p) for p in paths):
@@ -107,9 +110,12 @@ def _wait_for(paths, timeout):
 
 @contextlib.contextmanager
 def profile(trainer, out, *, vllm_url=None, pyspy=None, kernels=None, cuda_sync=True, sidecar=True, build=True,
-            name=None, notes=None, meta=None, pyspy_bin=None):  # fmt: skip
+            name=None, notes=None, meta=None, pyspy_bin=None, tool_frames=None):  # fmt: skip
     """
     Capture everything `trainer.train()` does inside the block into the directory `out`, then build `<out>.agprof`.
+
+    `tool_frames`: substrings of stack frames that belong to tool code (module or function names), used by the viewer to
+    filter the rollout worker's CPU stacks down to what tools do.
 
     Enter it after the trainer is built and before `train()`. Under `accelerate launch` every rank enters it; rank 0
     also owns the telemetry sidecar and the build.
@@ -150,6 +156,7 @@ def profile(trainer, out, *, vllm_url=None, pyspy=None, kernels=None, cuda_sync=
             logger.warning("trl-asyncgrpo-profile: the rollout loop is not profiled (rollout_worker._loop_cls not found)")
         vllm_url = vllm_url or getattr(trainer.args, "vllm_server_base_url", None)
         with open(os.path.join(out, "capture.json"), "w") as f:
+            meta = {**(meta or {}), "tool_frames": [*DEFAULT_TOOL_FRAMES, *(tool_frames or [])]}
             json.dump(_capture_meta(trainer, cfg, name or os.path.basename(out), vllm_url, status, notes, meta), f,
                       indent=1, default=_json_default)  # fmt: skip
         for stale in ("stop", "end.json", "pyspy_go", "pyspy_stop"):

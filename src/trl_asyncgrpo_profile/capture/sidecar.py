@@ -311,6 +311,9 @@ def health_probe(url, path):
 
 
 # --------------------------------------------------------------------------------------------------------------- py-spy
+NATIVE_RATE = int(os.environ.get("AGPROF_PYSPY_NATIVE_RATE", "20"))
+
+
 class PySpy:
     LANES = ("trainer_r0", "rollout", "vllm_api_0", "vllm_engine_0")
 
@@ -318,13 +321,14 @@ class PySpy:
         self.out, self.bin, self.procs = out, binary, procs
         self.t0 = None
         self.running = []
+        self.rates = {}
         self.finished = False
 
     def _info(self, duration, targets=None):
         if targets is not None:
             self.targets = targets
         with open(os.path.join(self.out, "pyspy.json"), "w") as f:
-            json.dump({"t0": self.t0, "duration_s": duration, "rate_hz": 100, "targets": self.targets}, f)
+            json.dump({"t0": self.t0, "duration_s": duration, "rate_hz": 100, "targets": self.targets, "rates": self.rates}, f)
 
     def tick(self, stopping=False):
         if self.finished:
@@ -348,6 +352,15 @@ class PySpy:
                        "--format", "raw", "--nonblocking", "--threads", "-o", os.path.join(self.out, f"flame_{lane}.txt")]  # fmt: skip
                 log = open(os.path.join(self.out, f"pyspy_{lane}.log"), "w")
                 self.running.append((lane, subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)))
+            # AGPROF_PYSPY_NATIVE=1: a second sampler on the rollout child with native frames (C code under tool
+            # calls, e.g. sqlite). Native unwinding stops the process for each sample, so it runs at a lower rate.
+            if os.environ.get("AGPROF_PYSPY_NATIVE") == "1" and targets.get("rollout") is not None:
+                lane = "rollout_native"
+                cmd = [self.bin, "record", "--pid", str(targets["rollout"]), "--duration", str(PYSPY_MAX_S), "--rate", str(NATIVE_RATE),
+                       "--format", "raw", "--native", "--threads", "-o", os.path.join(self.out, f"flame_{lane}.txt")]  # fmt: skip
+                log = open(os.path.join(self.out, f"pyspy_{lane}.log"), "w")
+                self.running.append((lane, subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)))
+                self.rates[lane] = NATIVE_RATE
             self._info(PYSPY_MAX_S, targets)
             return
         asked = stopping or os.path.exists(os.path.join(self.out, "pyspy_stop")) or time.time() - self.t0 > PYSPY_MAX_S

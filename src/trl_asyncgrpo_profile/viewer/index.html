@@ -172,6 +172,14 @@ h1 { font-size: clamp(24px, 3vw, 34px); }
 #dropzone > div { border: 2px dashed var(--ink); border-radius: 16px; padding: 40px 60px; font-size: 20px; text-align: center; }
 #dropzone span { font-size: 13px; color: var(--muted); }
 #runs .forget { margin-left: 8px; font-size: 11px; padding: 1px 6px; }
+/* tool calls */
+.th { margin: 16px 0 6px; font-size: 14px; } .th .small { font-weight: 400; margin-left: 8px; }
+.tbar { display: flex; height: 18px; border-radius: 4px; overflow: hidden; background: var(--soft); min-width: 2px; } .tbar.s { height: 12px; } .tbar i { display: block; min-width: 1px; }
+.ttab { border-collapse: collapse; width: 100%; font-size: 13px; } .ttab th, .ttab td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.ttab th { color: var(--muted); font-weight: 500; white-space: nowrap; } .ttab th.sortable { cursor: pointer; } .ttab b.r, .ttab .r { color: var(--heat3); }
+.ttab.calls tbody tr { cursor: pointer; } .ttab.calls tbody tr:hover, .ttab tr.cur { background: var(--soft); }
+.ttab td.q { max-width: 420px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12px; } .ttab td.q.open { white-space: pre-wrap; overflow-wrap: anywhere; }
+.trow { display: grid; grid-template-columns: 260px 1fr; gap: 10px; align-items: center; padding: 3px 0; cursor: pointer; } .trow:hover { background: var(--soft); }
 /* run index */
 #runs { min-width: 900px; }
 #runs th { white-space: nowrap; }
@@ -404,6 +412,7 @@ h1 { font-size: clamp(24px, 3vw, 34px); }
 <script src="core.js"></script>
 <script src="timeline.js"></script>
 <script src="drill.js"></script>
+<script src="tools.js"></script>
 <script src="map.js"></script>
 <script src="wire.js"></script>
 <script src="story.js"></script>

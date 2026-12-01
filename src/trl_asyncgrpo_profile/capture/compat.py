@@ -13,6 +13,8 @@ TRAINER_NAMES = {
 WEIGHT_TRANSFER_NAMES = {"sync_pause": "pause", "sync_transfer": "send_weights", "sync_resume": "resume"}
 LOOP_NAMES = {
     "requests": ["generate_one", "generate_one_turn"],
+    "requests_post": ["_post"],
+    "tools": ["_execute_tool_calls"],
     "score": ["_score_group"],
     "backpressure": ["_push_metrics"],
     "gauges": ["rollout_buffer", "_concurrency", "_groups_to_score", "_kv_cap", "_rollouts_unqueued",

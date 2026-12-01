@@ -8,6 +8,7 @@ function tlRows() {
   }
   for (const v of R.vllms) rows.push({ id: v, label: `vLLM ${v.slice(5)}`, h: 52, kind: "vllm" });
   rows.push({ id: "rollout", label: "rollouts running", h: 72, kind: "rollout" });
+  if (R.tl && R.series.tools) rows.push({ id: "tools", label: "tool calls", h: 70, kind: "tools" });
   if (R.series.queue?.depth) rows.push({ id: "queue", label: "queue depth", h: 40, kind: "series", arr: R.series.queue.depth, c: "--c-score" });
   const gpuRow = (g, key, lab, c, max) => R.series.gpu?.[g]?.[key] && rows.push({ id: `gpu${g}.${key}`, label: lab, h: 26, kind: "heat", arr: R.series.gpu[g][key], c, max });
   const gpus = Object.keys(R.series.gpu || {}).sort((a, b) => +a - +b);
@@ -114,7 +115,8 @@ function drawLanes() {
         if (s.name === "score") { ctx.fillStyle = stageColor("score"); ctx.fillRect(X(s.t0), base + 1, Math.max(1, X(s.t1) - X(s.t0)), 5); }
         else if (s.name === "score_block") { ctx.fillStyle = cssv("--heat3"); ctx.fillRect(X(s.t0), base + 1, Math.max(1, X(s.t1) - X(s.t0)), 5); }
       }
-    } else if (r.kind === "series") drawArea(ctx, X, r.arr, r, v0, v1, cssv(r.c));
+    } else if (r.kind === "tools") drawToolsLane(ctx, X, r, v0, v1, clipL, w);
+    else if (r.kind === "series") drawArea(ctx, X, r.arr, r, v0, v1, cssv(r.c));
     else if (r.kind === "heat") drawHeat(ctx, X, r.arr, r, v0, v1, cssv(r.c), r.max);
     // sampled rows end where the telemetry sampler stopped; say so instead of looking idle
     const stEnd = R.st[R.st.length - 1] ?? 0;
@@ -237,6 +239,7 @@ function laneTip(hv) {
     const st = stateAt(t)[r.id], run = R.series.vllm?.[r.id.slice(5)]?.running?.[k];
     return st?.paused ? card(stageColor("paused"), "paused for a weight sync", "The engine holds its running requests while new weights load.") : card(stageColor("generating"), `${tel && run != null ? fmtN(run) + " requests running" : "generating"}`, "Height = requests this engine is decoding right now.");
   }
+  if (r.kind === "tools") return toolsLaneTip(card, t, k);
   if (r.kind === "rollout") {
     const st = stateAt(t), out = st.inflight.reduce((a, b) => a + b, 0), cap = slotCap(), free = Math.max(0, cap - out);
     return st.gated ? card(stageColor("backpressure"), `${fmtN(out)} rollouts running, new ones on hold`, `Up to ${fmtN(cap)} may run at once, so ${fmtN(free)} more could start. The worker is not starting them: queued and running rollouts already cover <code>max_staleness</code> training steps. The running ones keep generating.`)

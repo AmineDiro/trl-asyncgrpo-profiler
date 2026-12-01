@@ -5,7 +5,8 @@ Records written to `<out>/rollout.jsonl`: `req0` / `req` per generation request,
 scored group, `backpressure` and `score_block` spans, and gauges (`q`) every 0.5 s.
 """
 
-import contextvars
+import functools
+import inspect
 import itertools
 import time
 import threading
@@ -13,10 +14,14 @@ import threading
 from .compat import LOOP_NAMES, probe
 from .ptrace import allow_ptrace
 from .spanlog import SpanLog
+from . import tools
+from .tools import group_of as _group_of
+from .tools import rollout_of as _rollout_of
+from .tools import turn_reqs as _turn_reqs
 
+import contextvars
 
-_turn_reqs: contextvars.ContextVar = contextvars.ContextVar("agprof_turn_reqs", default=None)
-_group_of: contextvars.ContextVar = contextvars.ContextVar("agprof_group", default=None)
+_in_turn: contextvars.ContextVar = contextvars.ContextVar("agprof_in_turn", default=False)
 
 
 def build_profiled_loop(base_cls, cfg, **loop_kwargs):
@@ -37,6 +42,8 @@ class LoopHooks:
         self._ag = SpanLog(self._agprof_cfg.out, "rollout")
         self._ag_ids = itertools.count()
         self._ag_by_completion = {}  # id(rollout.completion_ids) -> request ids of that rollout
+        self._ag_rollouts = itertools.count()
+        tools._activate(self._ag)
         self._ag_status = probe(self, LOOP_NAMES)
         self._ag.rec("hooks", status=self._ag_status)
         if self._ag_status["gauges"] == "ok":
@@ -72,26 +79,108 @@ class LoopHooks:
 
     async def generate_one(self, prompt, tools, group_id=0):
         reqs = []
+        ro = next(self._ag_rollouts)
         token_r = _turn_reqs.set(reqs)
         token_g = _group_of.set(group_id)
+        token_o = _rollout_of.set(ro)
+        t0 = time.time()
+        ok = False
         try:
             rollout = await super().generate_one(prompt, tools, group_id=group_id)
+            ok = True
         finally:
             _turn_reqs.reset(token_r)
             _group_of.reset(token_g)
+            _rollout_of.reset(token_o)
+            self._ag.rec("rollout", id=ro, g=group_id, t0=t0, t1=time.time(), reqs=reqs, ok=ok)
         self._ag_by_completion[id(rollout.completion_ids)] = reqs
         return rollout
+
+    async def _post(self, path, payload, *args, **kwargs):
+        # A custom `generate_one` may sample through `_post` without `generate_one_turn`: record those requests here
+        if _in_turn.get() or not path.endswith("/completions"):
+            return await super()._post(path, payload, *args, **kwargs)
+        rid = next(self._ag_ids)
+        version = self.model_version
+        t0 = time.time()
+        prompt = payload.get("prompt") if isinstance(payload, dict) else None
+        p = len(prompt) if isinstance(prompt, list) else None
+        self._ag.rec("req0", id=rid, t0=t0, p=p, v=version, g=_group_of.get())
+        try:
+            out = await super()._post(path, payload, *args, **kwargs)
+        except BaseException as e:
+            self._ag.rec("req_err", id=rid, t1=time.time(), err=type(e).__name__)
+            raise
+        t1 = time.time()
+        try:
+            c = (out.get("usage") or {}).get("completion_tokens")
+            if c is None:
+                c = len(out["choices"][0].get("token_ids") or [])
+            if p is None:
+                p = (out.get("usage") or {}).get("prompt_tokens")
+            self._ag.rec("req", id=rid, t0=t0, t1=t1, p=p, c=c, v=version, v_end=self.model_version, g=_group_of.get())
+            reqs = _turn_reqs.get()
+            if reqs is not None:
+                reqs.append(rid)
+        except Exception as e:
+            self._ag.errors += 1
+            self._ag.rec("hook_err", hook="post", err=repr(e))
+        return out
+
+    async def _execute_tool_calls(self, tool_calls, tool_dict):
+        # Stock tool calling: time every tool by wrapping the callables. Calls of one turn run one after the other,
+        # so a call counts as waiting from the end of the previous one (or from now) until its function starts.
+        clock = {"free": time.time()}
+
+        def wrap(name, tool):
+            if inspect.iscoroutinefunction(tool):
+                @functools.wraps(tool)
+                async def timed(*a, **kw):
+                    t0 = time.time()
+                    ok = False
+                    try:
+                        out = await tool(*a, **kw)
+                        ok = True
+                        return out
+                    finally:
+                        t1 = time.time()
+                        tools.record_tool(name, min(clock["free"], t0), t0, t1, ok)
+                        clock["free"] = t1
+            else:
+                @functools.wraps(tool)
+                def timed(*a, **kw):
+                    t0 = time.time()
+                    ok = False
+                    try:
+                        out = tool(*a, **kw)
+                        ok = True
+                        return out
+                    finally:
+                        t1 = time.time()
+                        tools.record_tool(name, min(clock["free"], t0), t0, t1, ok)
+                        clock["free"] = t1
+            return timed
+
+        try:
+            wrapped = {name: wrap(name, tool) for name, tool in tool_dict.items()}
+        except Exception:
+            self._ag.errors += 1
+            wrapped = tool_dict
+        return await super()._execute_tool_calls(tool_calls, wrapped)
 
     async def generate_one_turn(self, prompt_ids):
         rid = next(self._ag_ids)
         version = self.model_version
         t0 = time.time()
         self._ag.rec("req0", id=rid, t0=t0, p=len(prompt_ids), v=version, g=_group_of.get())
+        token_t = _in_turn.set(True)
         try:
             turn = await super().generate_one_turn(prompt_ids)
         except BaseException as e:
             self._ag.rec("req_err", id=rid, t1=time.time(), err=type(e).__name__)
             raise
+        finally:
+            _in_turn.reset(token_t)
         t1 = time.time()
         self._ag.rec(
             "req", id=rid, t0=t0, t1=t1, p=len(prompt_ids), c=len(turn.output_ids), v=version,

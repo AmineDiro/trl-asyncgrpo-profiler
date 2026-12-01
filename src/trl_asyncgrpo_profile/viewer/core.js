@@ -106,6 +106,7 @@ function prep(run) {
   }
   R.gpuMeta = Object.fromEntries((run.meta.gpus || []).map((g) => [String(g.index), g]));
   R.procIds = Object.keys(run.series?.proc || {});
+  prepTools();
   // requests carry no engine index when they go through one endpoint: split them evenly over the engines
   R.noServer = R.vllms.length > 1 && R.reqs.every((r) => r[3] == null);
   // /health probes -> "a request sent at this tick waited this long", on the sample grid

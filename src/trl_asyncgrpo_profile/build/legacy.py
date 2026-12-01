@@ -462,6 +462,12 @@ def build_run(RAW, NAME, warmup_steps=5):
         queue["token_allowance_left"].append(q["allowance"] - q["produced_tokens"])
     series["queue"] = queue
 
+    from .tools import build_tools
+
+    tools, rollouts, tool_series, tool_summ = build_tools(rollout, done, T0, END, ts)
+    if tool_series:
+        series["tools"] = tool_series
+
     # ---------------------------------------------------------------------------------------------------------------------
     # Flames (py-spy raw/collapsed)
     # ---------------------------------------------------------------------------------------------------------------------
@@ -476,8 +482,11 @@ def build_run(RAW, NAME, warmup_steps=5):
 
     flames = {}
     flame_status = {}
-    for lane in ("trainer_r0", "rollout", "vllm_api_0", "vllm_engine_0"):
+    tool_frames = [f for f in (cap.get("tool_frames") or []) if f]
+    for lane in ("trainer_r0", "rollout", "rollout_native", "vllm_api_0", "vllm_engine_0"):
         path = os.path.join(RAW, f"flame_{lane}.txt")
+        if lane == "rollout_native" and not os.path.exists(path) and not os.path.exists(os.path.join(RAW, f"pyspy_{lane}.log")):
+            continue
         log_path = os.path.join(RAW, f"pyspy_{lane}.log")
         log_tail = open(log_path).read()[-400:] if os.path.exists(log_path) else ""
         if not os.path.exists(path) or os.path.getsize(path) == 0:
@@ -493,10 +502,11 @@ def build_run(RAW, NAME, warmup_steps=5):
             frames = [re.sub(r"^thread \(0x[0-9A-Fa-f]+\)", "thread", f) for f in frames]
             stacks[";".join(frames)] += int(n)
         total = sum(stacks.values())
-        kept = {s: n for s, n in stacks.items() if n >= 0.002 * total}
+        # stacks through tool code are kept down to a tenth of the usual cut: they are what the Tools tab filters on
+        kept = {s: n for s, n in stacks.items() if n >= 0.002 * total or (tool_frames and n >= 0.0002 * total and any(f in s for f in tool_frames))}
         flames[lane] = {
             "window": [r3(rel(pyspy["t0"])), r3(rel(pyspy["t0"] + pyspy["duration_s"]))],
-            "rate_hz": pyspy["rate_hz"],
+            "rate_hz": (pyspy.get("rates") or {}).get(lane, pyspy["rate_hz"]),
             "total_samples": total,
             "kept_samples": sum(kept.values()),
             "stacks": kept,
@@ -827,7 +837,8 @@ def build_run(RAW, NAME, warmup_steps=5):
             "contention is part of what this run measures."))
     meta["host"] = {k: job.get(k) for k in ("cpus", "mem_mb", "ngpu", "api_servers")}
 
-    run = {"meta": meta, "health_probes": health_probes, "health_probes_keepalive": health_probes_keepalive, "spans": spans, "requests": requests, "steps": steps, "series": series, "flames": flames, "kernels": kernels}
+    meta["tool_frames"] = tool_frames
+    run = {"tools": tools, "rollouts": rollouts, "meta": meta, "health_probes": health_probes, "health_probes_keepalive": health_probes_keepalive, "spans": spans, "requests": requests, "steps": steps, "series": series, "flames": flames, "kernels": kernels}
 
     # ---------------------------------------------------------------------------------------------------------------------
     # Summary
@@ -896,6 +907,8 @@ def build_run(RAW, NAME, warmup_steps=5):
 
 
     summ["series_null_frac"] = {k: v for k, v in _null_frac({k: v for k, v in series.items() if k != "t"}).items()}
+    if tool_summ:
+        summ["tools"] = tool_summ
     meta["summary"] = summ
 
     if cap:

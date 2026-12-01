@@ -155,6 +155,7 @@ function renderDrill() {
   } else if (id === "rollout") {
     title = "Rollout worker"; desc = "Spawned child process running an asyncio loop: sends prompts to vLLM, gathers groups, computes rewards and advantages, drops stale samples, pushes to the queue.";
     T("req", "Requests", (p) => paneRequests(p, null));
+    if (R.tl) T("tools", "Tools", paneTools);
     T("wall", "Wall-time flame", (p) => paneWall(p, id));
     for (const k of flameKeys(id)) T("cpu:" + k, "CPU stacks", (p) => paneCpu(p, k));
     T("res", "Resources", (p) => paneResources(p, id));
