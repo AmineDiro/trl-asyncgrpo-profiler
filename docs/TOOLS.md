@@ -38,7 +38,7 @@ Attributes are free-form. The viewer gives a meaning to a few of them:
 | `outcome` | `ok`, `error`, `timeout`, ...; defaults to ok / error from `ok` |
 | `slots` | pool slots the call holds while it runs (default 1). An exclusive call that drains a 16-slot pool passes 16 |
 
-Two more records come from the loop hooks: one `rollout` per `generate_one` (its start, end and generation requests), and one request per `_post` to a completions endpoint made outside `generate_one_turn`, so a custom loop that samples by itself still gets its requests recorded.
+Three more records come from the loop hooks: one `rollout` per `generate_one` (its start, end and generation requests); one request per `_post` to a completions endpoint made outside `generate_one_turn`, so a custom loop that samples by itself still gets its requests recorded; and one `http_err` per failed attempt inside TRL's `_retry`, which otherwise hides transport errors from every other hook.
 
 ## CPU stacks under tool code
 
@@ -54,17 +54,20 @@ Two more records come from the loop hooks: one `rollout` per `generate_one` (its
 
 `series/tools/{waiting,running,slots_held}`: counts on the telemetry time base.
 
+`extra/http_errors.json`: `rows` of `[t, error index, label index]` with `errors` and `labels`.
+
 `meta.summary.tools`: calls per rollout, share of rollout wall time in generation / waiting for a slot / running tools / other, per-tool wait and run percentiles, worst waits, slowest runs.
 
 Full query texts are kept (cut at 1,500 characters by the instrumented code in the text-to-SQL example).
 
 ## In the viewer
 
-- **Timeline lane "tool calls"**: a strip of calls waiting for a slot (darker = more) above the pool slots in use against the pool size. Hover gives both numbers.
+- **Timeline lane "tool calls"**: calls running (bottom band, scaled to the pool size) and calls waiting for a slot (band above, own scale), with a strip marking a call that takes every slot. Hover gives exact counts, per tool.
+- **Timeline lane "failed requests"**: one tick per HTTP attempt to vLLM that failed and was retried.
 - **Rollout worker → Tools**:
-  - *Overview*: where rollout time goes, per-tool wait and run percentiles, calls over time (waits hatched), slowest rollouts.
+  - *Overview*: where rollout time goes, per-tool wait and run percentiles, the slot view (waiting by tool above, one row per slot below, zoomable), the 15 longest waits with what each waited behind, slowest rollouts.
   - *Tool time flame*: tool → waiting or running → database → query shape, width = wall seconds.
   - *CPU stacks in tool code*: the rollout worker's sampled stacks cut down to tool code, with a switch to the whole process and to native frames when captured.
-  - *Calls*: sortable, filterable table of individual calls; a click on a row moves the timeline to the call.
+  - *Calls*: sortable, filterable, paged table of individual calls; a click on a row moves the timeline to the call.
   - *One rollout*: one episode turn by turn.
 - **Finding**: listed among the bottlenecks when rollouts spend more than 5% of their wall time on tools.

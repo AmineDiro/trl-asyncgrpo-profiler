@@ -281,21 +281,38 @@ The screenshots in this section are from a text-to-SQL run on BIRD databases: Qw
 
 ![Tool calls lane](../figures/tools-lane.png)
 
-On the timeline, under "rollouts running":
+On the timeline, under "rollouts running". Two bands share the time axis:
 
-- **Red strip**: calls waiting. Darker means more of them; the label gives the largest number seen.
-- **Green area**: pool slots in use, against the pool size (dashed line) when the code declared one with `set_tool_limit()`. Without a declared size the area is scaled to its own maximum.
-- A call can hold more than one slot (the `slots` attribute). The hover card says so when it happens.
+- **Green, bottom band**: calls running. Its scale ends at the pool size (dashed line, labelled "16 slots" here) when the code declared one with `set_tool_limit()`, so a band that touches the line is a full pool. Without a declared size it is scaled to its own maximum.
+- **Red, above it**: calls waiting for a slot, on its own scale. The label at the top of the lane gives the largest number seen ("up to 255 calls"). The two bands do not share a scale because waiting can be many times the pool size, and on one scale the running band would be a few pixels high.
+- **Strip along the top**: a call that takes every slot (it passed `slots` equal to the pool size). Hatched while it collects the slots, solid while it runs with all of them. No other call can start during either part.
 
-What a problem looks like: a dark red strip over a green area that sits at the ceiling means the pool is the limit. A dark red strip over a green area that is full while only one call runs is one call holding the whole pool: in the run above, a grading retry that takes all 16 slots. Above it, "rollouts running" stays full (the rollouts are alive, waiting on their tool), the vLLM lanes empty out, and the trainer lane turns red (waiting for data).
+The hover card gives the exact counts at the cursor: running out of the pool size, waiting in total and per tool, and a sentence when a call is collecting or holding every slot.
+
+What a problem looks like: a red band over a green band that sits at the line means the pool is the limit. A red band that grows under a strip at the top is one call taking the whole pool: in the run above, a grading retry that takes all 16 slots. Above it, "rollouts running" stays full (the rollouts are alive, waiting on their tool), the vLLM lanes empty out, and the trainer lane turns red (waiting for data).
 
 A second thin lane, **failed requests**, has one red tick per HTTP attempt to vLLM that failed and was retried by the rollout worker. TRL retries these inside its request helper, so they do not show up as failed requests anywhere else.
 
 ### Rollout worker → Tools
 
-**Overview.** Where rollout wall time goes in the window (generating, waiting for a tool slot, running tools, other), then one row per tool with its call count, failures, and the median, 90th percentile and maximum of both phases. "Calls over time" draws each call as a bar, hatched while waiting and solid while running. "Slowest rollouts" splits the longest rollouts the same way; click one to open it.
+**Overview.** Where rollout wall time goes in the window (generating, waiting for a tool slot, running tools, other), then one row per tool with its call count, failures, and the median, 90th percentile and maximum of both phases.
 
 ![Tools overview](../figures/tools-overview.png)
+
+**Who holds the slots, and who waits.** Two charts on one time axis.
+
+- Top: calls waiting for a slot, stacked by tool, with the number of calls running as a line and the pool size as a dashed line.
+- Bottom: one row per pool slot, one bar per running call, coloured by tool. A call that takes every slot is a band across all rows. The periods where such a call is still collecting slots are hatched in red over the rows: it holds the slots it has and waits for the rest, and nothing else can start.
+
+The capture records when each call ran, not which slot it had (the pools seen so far are semaphores, which have no slot numbers). The rows are assigned in the viewer: each call takes the first row that is free when it starts. The picture is exact about how many slots are busy at any moment and about which call ran when; the row a call sits in is a layout choice.
+
+The chart opens on the drilldown window. Drag to zoom, use the wheel or the − / + buttons, double-click or Reset to go back; the visible range is written above it. Bars carry their tool and database once they are wide enough. Hover a bar for the call, click it to open the call in the Calls table.
+
+![Slot view, zoomed on a stall](../figures/tools-slots-stall.png)
+
+**Longest waits.** The 15 calls that waited longest in the window, each with what it waited behind: a call that took every slot (with how long it collected and ran), a result another rollout was computing, or the calls that held the slots during the wait (their number and the longest one). "Show" zooms the slot view to that moment.
+
+**Slowest rollouts.** The longest rollouts of the window, split into generating, waiting and running per tool. Click one to open it.
 
 **Tool time flame.** The wall seconds of every call in the window, summed: tool → waiting or running → database → query shape (the query with its literals removed). The levels below the phase come from the attributes the instrumented code passes (`db`, `fp`); without them the last level is the outcome. Hover a block for its seconds, number of calls, mean and longest call. This is elapsed time, not CPU time: 16 calls waiting for one second count as 16 seconds.
 
@@ -305,7 +322,7 @@ A second thin lane, **failed requests**, has one red tick per HTTP attempt to vL
 
 ![CPU stacks in tool code](../figures/tools-cpu.png)
 
-**Calls.** One row per call: when it was asked for, tool, database, time waited, time run, outcome, rollout and group, the generation turn it followed, rows returned, and the query. Click a column to sort, use the two filters to narrow by tool and outcome, click the query to read it in full. A click anywhere else on a row moves the timeline to that call and outlines it on the tool calls lane. The table shows the first 200 calls by the current sort.
+**Calls.** One row per call: when it was asked for, tool, database, time waited, time run, outcome, rollout and group, the generation turn it followed, rows returned, and the query. Click a column to sort, use the two filters to narrow by tool and outcome, click the query to read it in full. A click anywhere else on a row moves the timeline to that call and outlines it on the tool calls lane. The table is paged: 50 rows by default (50, 100 or 200), with first, previous, next and last, and a label such as "rows 101–150 of 30,872 (filtered from N)". Changing the sort, a filter or the window goes back to page 1; a call opened from the slot view lands on the page that holds it, highlighted. Sorting the 30,872 calls of the run above takes 25 to 30 ms.
 
 ![Calls](../figures/tools-calls.png)
 
