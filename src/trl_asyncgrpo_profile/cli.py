@@ -87,7 +87,12 @@ def cmd_build(args):
         _fail(f'agprof build needs numpy ({e.name} is missing): pip install "trl-asyncgrpo-profile[capture]"')
     from .bundlefile import check_bundle
 
-    path, manifest, summ = build_bundle(args.capture_dir, args.out, name=args.name, also_json=args.json)
+    from .build.legacy import BuildError
+
+    try:
+        path, manifest, summ = build_bundle(args.capture_dir, args.out, name=args.name, also_json=args.json)
+    except BuildError as e:
+        _fail(str(e))
     print(f"wrote {path}: {os.path.getsize(path) / 1e6:.2f} MB")
     print(json.dumps(manifest["summary"], indent=1))
     problems, _ = check_bundle(path)

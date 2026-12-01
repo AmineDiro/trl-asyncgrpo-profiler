@@ -24,28 +24,42 @@ ROWS_PER_CHUNK = {"spans": 250_000, "requests": 250_000, "series": 40_000}
 
 
 # ---------------------------------------------------------------------------------------------------------------- scrub
+# Top-level directories whose paths are taken out of a bundle, plus the one the home directory is under.
+_ROOTS = {"fsx", "scratch", "admin", "tmp", "home", "Users", "mnt", "data", "opt", "var", "root", "workspace", "lustre", "gpfs", "nfs"}
+_ROOTS.add(os.path.expanduser("~").strip("/").split("/")[0])
+_PATH = re.compile(r"(?<![\w/])/(?:%s)/[^\s\"';:)]*" % "|".join(sorted(map(re.escape, _ROOTS - {""}))))
+_HOST = re.compile(r"\bip-\d+-\d+-\d+-\d+\b")
+
+
 def scrub(text: str) -> str:
-    """Bundles get shared: take host names, absolute paths and the user name out of every JSON entry."""
-    text = re.sub(r"ip-\d+-\d+-\d+-\d+", "node", text)
-    text = re.sub(r"/(?:fsx|scratch|admin|tmp|home|Users)/[^\s\"';:)]*", "<path>", text)
+    """Bundles get shared: take absolute paths, host names and the user name (as a path component) out of one string
+    value or key. It is applied before serializing, never to JSON text, so it cannot break the JSON."""
+    text = _PATH.sub("<path>", text)
+    text = _HOST.sub("node", text)
+    node = os.uname().nodename
+    if len(node) > 3:
+        text = text.replace(node, "node")
     user = os.environ.get("USER", "")
     if user:
-        text = text.replace(user, "user")
+        text = re.sub(r"(?<=/)%s(?=/|$)" % re.escape(user), "user", text)
     return text
 
 
-def nan_free(o):
+def clean(o):
+    """A copy of `o` that JSON can hold and a bundle can publish: non-finite floats become null, strings are scrubbed."""
+    if isinstance(o, str):
+        return scrub(o)
     if isinstance(o, float):
         return o if math.isfinite(o) else None
     if isinstance(o, dict):
-        return {k: nan_free(v) for k, v in o.items()}
+        return {(scrub(k) if isinstance(k, str) else k): clean(v) for k, v in o.items()}
     if isinstance(o, (list, tuple)):
-        return [nan_free(v) for v in o]
+        return [clean(v) for v in o]
     return o
 
 
 def dumps(obj) -> str:
-    return scrub(json.dumps(nan_free(obj), separators=(",", ":"), allow_nan=False, default=lambda x: None))
+    return json.dumps(clean(obj), separators=(",", ":"), allow_nan=False, default=lambda x: None)
 
 
 # -------------------------------------------------------------------------------------------------------------- columns
@@ -241,7 +255,7 @@ def index_row(run):
 # ---------------------------------------------------------------------------------------------------------------- write
 def write_bundle(run, path, findings=None):
     """`run` is the dict from `build_run`. Written to `<path>.tmp`, then renamed: no half-written bundle is left."""
-    run = nan_free(run)
+    run = clean(run)
     meta = run["meta"]
     if findings:
         meta["findings"] = findings
@@ -249,7 +263,7 @@ def write_bundle(run, path, findings=None):
         if findings.get("trl"):
             meta.setdefault("versions", {})["trl"] = findings["trl"]
     duration = meta["duration_s"]
-    sections, problems = {}, {}
+    sections, problems = {}, dict(run.get("build_problems") or {})
     tmp = path + ".tmp"
     with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
 
