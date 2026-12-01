@@ -9,7 +9,7 @@ with profile(trainer, "profiles/qwen-4gpu", pyspy=Steps(20, 40), kernels=Steps(3
 
 `profile(trainer, out, *, vllm_url=None, pyspy=None, kernels=None, cuda_sync=True, sidecar=True, build=True, name=None, notes=None, meta=None, pyspy_bin=None, tool_frames=None, auto=True)`
 
-- `out`: capture directory. The bundle is written next to it as `<out>.agprof`. A directory that already holds the capture of another run (a second run, a requeued job) is never appended to: the run is captured into `<out>.1`, `<out>.2`, ... with one warning. Refusing instead would cost a requeued job its profile, and raising would cost it its training. The context yields its config; `cfg.out` is the directory used.
+- `out`: capture directory. The bundle is written next to it as `<out>.agprof`. All ranks must run on one node. A directory that already holds the capture of another run (a second run, a requeued job) is never appended to: the run is captured into `<out>.1`, `<out>.2`, ... with one warning. Refusing instead would cost a requeued job its profile, and raising would cost it its training. The context yields its config; `cfg.out` is the directory used.
 - `auto`: automatic capture in the rollout child, see below.
 - `tool_frames`: see [TOOLS.md](TOOLS.md).
 - `vllm_url`: defaults to the URL the trainer was configured with.
@@ -113,12 +113,12 @@ Without `agprof exec`, everything else still works and the vLLM flames show "not
 
 ### Layers
 
-`auto=True` turns on `threads`, `waits` and `lag`: the layers that have run under TRL (one text-to-SQL run with a custom loop). `http`, `subprocess` and `wrap` have only run in the unit tests, so they are opt-in by name: `auto=["threads", "waits", "lag", "http"]`, or `auto={"http": True}` on top of the defaults. `auto=False` turns everything off. An unknown layer name raises.
+`auto=True` turns on `threads`, `waits` and `lag`: the layers that have run under TRL (one text-to-SQL run with a custom loop). `http`, `subprocess` and `wrap` have only run in the unit tests, so they are opt-in by name: `auto=["threads", "waits", "lag", "http"]`. `auto=False` turns everything off. An unknown layer name raises.
 
 | Layer | Default | What is patched | What it records |
 |---|---|---|---|
 | (always) | on | the loop hooks on `generate_one`, `generate_one_turn`, `_post`, `_execute_tool_calls` | per rollout: wall time, time inside generation requests, and the gaps before the first request, between requests and after the last one; one record per stock tool call |
-| `threads` | on | `asyncio.base_events.BaseEventLoop.run_in_executor` (so also `asyncio.to_thread`) | one tool record per call: `module.qualname` of the function (looking through `functools.partial` and `Context.run`), time queued for a worker thread, time running (it ends in the worker, so a busy event loop does not stretch it), error. An executor that is not a `ThreadPoolExecutor` (a process pool) gets the function unchanged and one record from submit to done, with no queued/running split. |
+| `threads` | on | `asyncio.base_events.BaseEventLoop.run_in_executor` (so also `asyncio.to_thread`) | one tool record per call: `module.qualname` of the function (looking through `functools.partial` and `Context.run`), time queued for a worker thread, time running (it ends in the worker, so a busy event loop does not stretch it), the exception's type on failure. An executor that is not a `ThreadPoolExecutor` (a process pool) gets the function unchanged and one record from submit to done, with no queued/running split. |
 | `waits` | on | `asyncio.Semaphore.__init__/acquire/release`, `asyncio.Lock.__init__/acquire`, `asyncio.Condition.wait`, `asyncio.Queue.get/put` | a `wait` record for each wait of 5 ms or more inside a rollout: what was waited on, where it was created (`file:line`), its initial permits, the number of waiters. Each task's held permits are tracked: a thread call started while holding permits gets that semaphore as its `pool`, the number held as `slots`, and the wait for those permits as its waiting time. The semaphore's initial value becomes the pool size. |
 | `lag` | on | a heartbeat task started in `setup()` | a `lag` record each time the event loop wakes a task that sleeps 0.1 s more than 50 ms late, covering the time the loop was blocked by code that did not yield |
 | `http` | off | `aiohttp.ClientSession._request`, `httpx.AsyncClient.send` (if httpx is already imported when the loop is built) | one tool record per request to a host other than the vLLM server, named `http METHOD host:port`; the path, with ids replaced by `{id}`, and the status are attributes. With aiohttp the record ends when the response headers arrive. |
@@ -140,7 +140,7 @@ Names come from code. A function defined in the training script is named `__mp_m
 ### No double counting
 
 - A record made while a manual `tool_span` is open in the same context is skipped and counted (`skipped_under_manual_span`). A task created inside a span stops being under it when the span closes.
-- When TRL runs a tool, the wrapper around the tool always writes the call's record. An automatic record made inside it (a thread-pool call) is marked `nested`: it is listed with the calls and adds to no total. If the tool opens a `tool_span`, the span is the record that counts and the wrapper's record is marked `outer`.
+- When TRL runs a tool, the wrapper around the tool always writes the call's record. An automatic record made inside it (a thread-pool call) is marked `nested`: it is listed with the calls and adds to no total. If the tool opens a `tool_span`, the span is the record that counts and the wrapper's record is marked `outer`; the tool's time outside the span is then in no total.
 - TRL handing a sync tool to its thread pool is not recorded a second time as a thread call (`skipped_trl_tool`).
 - With the `wrap` layer, a sync reward function or environment method that TRL runs in a thread is recorded once, by the thread layer, under the wrapped name.
 
@@ -156,7 +156,7 @@ Cost per call: `tests/test_auto.py::test_overhead_per_call` prints it. On a CPU 
 
 - A semaphore or lock created before the patches are installed has no creation site and no size: it shows as `Semaphore(?) created at ?`, with no pool size. This includes one created at module level in the training script or in a tool module. Create it in the loop's `setup()` or in the object that owns it.
 - Semaphores created on the same line (one per database, one per host) share one label, so they show as one pool of the size of one of them.
-- A permit released by another task than the one that acquired it stays counted as held by the acquirer.
+- A permit released by another task than the one that acquired it stays counted as held by the acquirer, whose later thread calls are then shown in that semaphore's pool.
 - Outside the `threads` layer nothing has a waiting phase or a pool: an HTTP request made under a semaphore is recorded with zero waiting, and the wait shows only in the waits table.
 - Awaiting another task or a future (for example a result another rollout is computing), `asyncio.Event`, `asyncio.sleep`: not recorded waits. They show up only as a gap in the rollout's phases.
 - `threading` locks and semaphores, and waits inside worker threads.

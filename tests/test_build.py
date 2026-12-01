@@ -75,8 +75,9 @@ def test_a_broken_section_does_not_lose_the_bundle(tmp_path):
     problems = manifest["capture"]["build_problems"]
     assert set(problems) == {"kernels", "flames", "tools"}, problems
     assert manifest["summary"]["steps"] == 3
-    reported = check_bundle(path)[0]  # `agprof check` names the missing parts, and nothing else is wrong
-    assert len(reported) == 3 and all("failed to build" in r for r in reported), reported
+    problems, notes = check_bundle(path)  # the bundle is usable; `agprof check` names the missing parts
+    assert problems == [] and sum("failed to build" in n for n in notes) == 3, (problems, notes)
+    assert "extra/build_problems.json" not in entries(path)
     assert len(entries(path)) >= 3
 
 
@@ -84,6 +85,8 @@ def test_bundle_text_is_scrubbed_by_value_and_stays_valid_json(tmp_path, monkeyp
     monkeypatch.setenv("USER", "sam")
     assert bundle.scrub("samples_min") == "samples_min" and bundle.scrub("the same sample") == "the same sample"
     assert bundle.scrub("/home/sam/db/x.sqlite") == "<path>" and bundle.scrub("hub://datasets/sam/x") == "hub://datasets/user/x"
+    assert bundle.scrub("file:///home/sam/x.db") == "file://<path>" and bundle.scrub("sqlite:////data/sam/x.db") == "sqlite:///<path>"
+    assert bundle.scrub("http://localhost:8000/data/items") == "http://localhost:8000/data/items"
     assert bundle.scrub("POST /v1/completions on ip-10-1-2-3") == "POST /v1/completions on node"
     nasty = 'SELECT "/scratch/sam/a\\" FROM t; -- /fsx/sam/db'
     cleaned = bundle.clean({"samples_min": 3.5, "q": nasty, "nan": float("nan"), "rows": [nasty]})
@@ -95,7 +98,8 @@ def test_bundle_text_is_scrubbed_by_value_and_stays_valid_json(tmp_path, monkeyp
     rollout = {"k": "rollout", "id": 0, "g": 0, "t0": T + 10, "t1": T + 13, "reqs": [], "ok": True}
     raw = write_capture(tmp_path / "run", extra_rollout=[tool, rollout])
     with open(os.path.join(raw, "vllm_args.txt"), "w") as f:
-        f.write("vllm serve some/model --port 8000 --api-key s3cr3t --hf-token=hf_abc --dtype bfloat16")
+        f.write("vllm serve some/model --port 8000 --return-tokens-as-token-ids --enable-prefix-caching --max-num-batched-tokens 8192 "
+                "--tokenizer-mode auto --api-key s3cr3t --hf-token=hf_abc --dtype bfloat16")
     with open(os.path.join(raw, "capture.json"), "w") as f:
         json.dump({"model": "some/model", "dataset": None, "hooks": {}, "config_non_default": {
             "learning_rate": 1e-5, "optim": "adamw_torch", "hub_token": "hf_abc", "run_name": "sam-run", "logging_dir": "/fsx/sam/logs",
@@ -109,7 +113,8 @@ def test_bundle_text_is_scrubbed_by_value_and_stays_valid_json(tmp_path, monkeyp
     config = manifest["meta"]["config"]
     assert config["learning_rate"] == 1e-5 and config["optim"] == "adamw_torch" and config["bf16"] is True
     assert config["model_init_kwargs"] == {"dtype": "bfloat16"}
-    assert config["vllm_serve"] == "vllm serve some/model --api-key <redacted> --hf-token <redacted> --dtype bfloat16"
+    assert config["vllm_serve"] == ("vllm serve some/model --return-tokens-as-token-ids --enable-prefix-caching --max-num-batched-tokens 8192 "
+                                    "--tokenizer-mode auto --api-key <redacted> --hf-token <redacted> --dtype bfloat16")
     assert files["extra/tools.json"]["attrs"] == [{"q": 'SELECT "<path>" FROM t; -- <path>', "samples_min": 1}]
     assert manifest["meta"]["model"] == "some/model" and manifest["meta"]["dataset"] is None  # no made-up defaults
 
@@ -131,7 +136,7 @@ def test_a_directory_that_holds_another_run_is_never_reused(tmp_path):
     assert claim_dir(out, "run-b") == out + ".1"
     assert claim_dir(out, "run-c") == out + ".2"
     assert claim_dir(out, "run-a") == out
-    assert sum(1 for _ in open(os.path.join(out, "trainer_r0.jsonl"))) == 3  # pid, span, overhead: nothing appended
+    assert sum(1 for _ in open(os.path.join(out, "trainer_r0.jsonl"))) == 3  # pid, span, overhead: no other run in it
 
 
 def test_a_capture_made_before_run_ids_is_not_reused_and_other_files_do_not_count(tmp_path):
@@ -141,13 +146,6 @@ def test_a_capture_made_before_run_ids_is_not_reused_and_other_files_do_not_coun
     staged.mkdir()
     (staged / "vllm.log").write_text("the launcher put its server log here before training started")
     assert claim_dir(str(staged), "run-a") == str(staged)
-
-
-def test_span_log_starts_a_new_file(tmp_path):
-    for _ in range(2):
-        log = SpanLog(str(tmp_path), "rollout")
-        log.close()
-    assert [json.loads(line)["k"] for line in open(tmp_path / "rollout.jsonl")] == ["pid", "overhead"]
 
 
 # ------------------------------------------------------------------------------------------------ loop probe

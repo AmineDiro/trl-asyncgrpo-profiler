@@ -502,12 +502,8 @@ def build_run(RAW, NAME, warmup_steps=5):
     qrecs = sorted((r for r in rollout if r["k"] == "q"), key=lambda r: r["t"])
     qt = [r["t"] for r in qrecs]
     queue = {k: [] for k in ("depth", "in_flight", "score_queue", "kv_cap", "token_allowance_left")}
-    # event-loop lag of the rollout worker: one `lag` record per late wake-up, covering the time the loop was blocked.
-    # (Captures made before those records existed carry a (max, mean) pair on each gauge record instead.)
+    # event-loop lag of the rollout worker: one `lag` record per late wake-up, covering the time the loop was blocked
     lag_recs = [r for r in rollout if r["k"] == "lag"]
-    has_lag = not lag_recs and any(isinstance(r.get("lag"), list) and r["lag"][0] is not None for r in qrecs)
-    if has_lag:
-        queue["loop_lag_s"] = []
     for t in ts:
         i = bisect.bisect_right(qt, t) - 1
         if i < 0 or t - qt[i] > 2.0:
@@ -520,9 +516,6 @@ def build_run(RAW, NAME, warmup_steps=5):
         queue["score_queue"].append(q["score_q"])
         queue["kv_cap"].append(q["kv_cap"])
         queue["token_allowance_left"].append(q["allowance"] - q["produced_tokens"])
-        if has_lag:
-            lag = q.get("lag")
-            queue["loop_lag_s"].append(round(lag[0], 4) if isinstance(lag, list) and lag[0] is not None else None)
     if lag_recs:
         # every sample inside a blocked interval (at least the first one after its start) shows how long it lasted
         lag = [None if v is None else 0.0 for v in queue["depth"]]
@@ -531,7 +524,6 @@ def build_run(RAW, NAME, warmup_steps=5):
             for i in range(i0, min(len(ts), max(i0 + 1, bisect.bisect_right(ts, r["t1"])))):
                 lag[i] = max(lag[i] or 0.0, round(r["t1"] - r["t0"], 4))
         queue["loop_lag_s"] = lag
-        has_lag = True
     series["queue"] = queue
 
     from .tools import build_http_errors, build_tools, build_waits
@@ -867,7 +859,8 @@ def build_run(RAW, NAME, warmup_steps=5):
     vllm_args = open(os.path.join(RAW, "vllm_args.txt")).read().strip() if os.path.exists(os.path.join(RAW, "vllm_args.txt")) else ""
     vllm_args = re.sub(r"--port \d+ ", "", vllm_args)
     # the value of any flag that names a secret never goes into a bundle
-    vllm_args = re.sub(r"(--[\w-]*(?:key|token|secret|password)[\w-]*)[ =]\S+", r"\1 <redacted>", vllm_args, flags=re.I)
+    # (the flag's name must end with the word, so --max-num-batched-tokens and --tokenizer-mode are left alone)
+    vllm_args = re.sub(r"(--[\w-]*(?:key|token|secret|password))[ =](?!--)\S+", r"\1 <redacted>", vllm_args, flags=re.I)
     attention = open(os.path.join(RAW, "vllm_attention")).read().strip() if os.path.exists(os.path.join(RAW, "vllm_attention")) else None
     config = public_config(train_meta.get("config_non_default") or {})
     config["vllm_serve"] = vllm_args
@@ -1000,7 +993,7 @@ def build_run(RAW, NAME, warmup_steps=5):
         summ["waits"] = {"count": waits["count"], "total_s": waits["total_s"], "top": waits["groups"][:5]}
     if auto_summ:
         summ["auto_capture"] = {k: v for k, v in auto_summ.items() if k != "k"}
-    if has_lag:
+    if lag_recs:
         lags = [v for v in queue["loop_lag_s"] if v is not None]
         summ["loop_lag_s"] = {"max": max(lags, default=None), "p99": sorted(lags)[int(0.99 * (len(lags) - 1))] if lags else None}
     if tool_summ:

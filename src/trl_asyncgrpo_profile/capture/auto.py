@@ -55,8 +55,8 @@ _TL = threading.local()  # .covered: the call running in this thread is already 
 
 
 def resolve_layers(auto):
-    """`profile(auto=...)` to a tuple of layer names. True: the default layers. False or None: none. A list of names,
-    or a dict `{layer: bool}` applied on top of the defaults. Unknown names raise."""
+    """`profile(auto=...)` to a tuple of layer names. True: the default layers. False or None: none. Or a list of
+    layer names. Unknown names raise."""
     if auto is True:
         return DEFAULT_LAYERS
     if auto is False or auto is None:
@@ -67,8 +67,6 @@ def resolve_layers(auto):
     unknown = [k for k in names if k not in LAYERS]
     if unknown:
         raise ValueError(f"unknown automatic capture layer(s) {unknown}. Layers: {', '.join(LAYERS)}")
-    if isinstance(auto, dict):
-        return tuple(k for k in LAYERS if auto.get(k, k in DEFAULT_LAYERS))
     return tuple(k for k in LAYERS if k in names)
 
 
@@ -273,7 +271,7 @@ def _thread_done(st, plan, box, fut):
         if cancelled:
             attrs["error"] = "cancelled"
         elif err is not None:
-            attrs["error"] = f"{type(err).__name__}: {err}"[:200]
+            attrs["error"] = type(err).__name__  # the type only: a message can carry a URL, a key, a host name
         _emit(st, name, tq, t0, t1, err is None and not cancelled, ctx, attrs, cov)
         st.cost_s += time.perf_counter() - c0
     except Exception:

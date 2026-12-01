@@ -129,8 +129,8 @@ def profile(trainer, out, *, vllm_url=None, pyspy=None, kernels=None, cuda_sync=
     `auto`: automatic capture of what rollouts do between generation requests (thread-pool calls, waits on asyncio
     locks and semaphores, HTTP calls to other hosts, subprocesses, reward functions and environments, event-loop lag),
     with no change to the user's code. True (default) turns on the layers that have run under TRL: threads, waits, lag.
-    http, subprocess and wrap are opt-in by name. Pass False for none, a list of layer names, or a dict
-    `{layer: bool}` applied on top of the defaults. An unknown name raises.
+    http, subprocess and wrap are opt-in by name: pass the list of layers wanted. False turns everything off. An
+    unknown name raises.
 
     `tool_frames`: substrings of stack frames that belong to tool code (module or function names), used by the viewer to
     filter the rollout worker's CPU stacks down to what tools do.
@@ -141,21 +141,22 @@ def profile(trainer, out, *, vllm_url=None, pyspy=None, kernels=None, cuda_sync=
     from .auto import resolve_layers
 
     layers = resolve_layers(auto)
-    asked = os.path.abspath(out)
-    # A directory that already holds a capture (a second run, a requeued job) is never appended to and never an
-    # error: the run is captured next to it. All ranks of one launch agree on the directory through the run id.
-    multi = trainer.accelerator.num_processes > 1
-    _ENTERED[0] += 1
-    out = claim_dir(asked, f"{os.uname().nodename}-{_process_id(os.getppid() if multi else os.getpid())}-{_ENTERED[0]}")
-    cfg = CaptureConfig(out=out, cuda_sync=cuda_sync, pyspy=pyspy, kernels=kernels, auto=layers,
-                        vllm_url=vllm_url or getattr(trainer.args, "vllm_server_base_url", None))
     rank = trainer.accelerator.process_index
     main = trainer.accelerator.is_main_process
-    if main and out != asked:
-        logger.warning(f"trl-asyncgrpo-profile: {asked} already holds a capture; this run is captured into {out}")
     worker = getattr(trainer, "rollout_worker", None)
     if main and worker is not None and getattr(worker, "_process", None) is not None:
         raise RuntimeError("profile() must be entered before trainer.train(): the rollout child has already started")
+    asked = os.path.abspath(out)
+    # A directory that already holds a capture (a second run, a requeued job) is never appended to and never an
+    # error: the run is captured next to it. All ranks of one launch on one node agree on the directory through the
+    # run id (the launcher's pid; multi-node capture is not supported).
+    multi = trainer.accelerator.num_processes > 1
+    _ENTERED[0] += 1
+    out = claim_dir(asked, f"{os.uname().nodename}-{_process_id(os.getppid() if multi else os.getpid())}-{_ENTERED[0]}")
+    if main and out != asked:
+        logger.warning(f"trl-asyncgrpo-profile: {asked} already holds a capture; this run is captured into {out}")
+    cfg = CaptureConfig(out=out, cuda_sync=cuda_sync, pyspy=pyspy, kernels=kernels, auto=layers,
+                        vllm_url=vllm_url or getattr(trainer.args, "vllm_server_base_url", None))
 
     status = probe(trainer, TRAINER_NAMES)
     wt = getattr(trainer, "weight_transfer", None)
@@ -183,7 +184,7 @@ def profile(trainer, out, *, vllm_url=None, pyspy=None, kernels=None, cuda_sync=
             else:
                 status["rollout_loop"] = "missing: rollout_worker._loop_cls"
                 logger.warning("trl-asyncgrpo-profile: the rollout loop is not profiled (rollout_worker._loop_cls not found)")
-            vllm_url = vllm_url or getattr(trainer.args, "vllm_server_base_url", None)
+            vllm_url = cfg.vllm_url
             with open(os.path.join(out, "capture.json"), "w") as f:
                 meta = {**(meta or {}), "tool_frames": [*DEFAULT_TOOL_FRAMES, *(tool_frames or [])]}
                 json.dump(_capture_meta(trainer, cfg, name or os.path.basename(out), vllm_url, status, notes, meta), f,

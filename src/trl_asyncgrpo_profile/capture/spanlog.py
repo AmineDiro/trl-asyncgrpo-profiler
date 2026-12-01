@@ -29,16 +29,15 @@ def claim_dir(out: str, run_id: str) -> str:
         try:
             owner = open(marker).read()
         except FileNotFoundError:
-            if any(f.endswith(".jsonl") or f == "capture.json" for f in os.listdir(d)):
-                owner = None  # a capture from before run ids existed
-            else:
-                try:
-                    with open(marker, "x") as f:
-                        f.write(run_id)
-                    return d
-                except FileExistsError:  # another process of this run, or of another one, was first: read what it wrote
-                    time.sleep(0.05)
-                    continue
+            if any(f.endswith(".jsonl") or f == "capture.json" for f in os.listdir(d)) and not os.path.exists(marker):
+                n += 1  # a capture from before run ids existed
+                continue
+            try:
+                with open(marker, "x") as f:
+                    f.write(run_id)
+                return d
+            except FileExistsError:  # another process, of this run or of another one, was first: read what it wrote
+                continue
         if owner == run_id:
             return d
         if owner == "" and waited < 40:  # created by another process an instant ago, not written yet
@@ -53,7 +52,9 @@ class SpanLog:
         os.makedirs(out, exist_ok=True)
         self.out = out
         self.lane = lane
-        self._f = open(os.path.join(out, f"{lane}.jsonl"), "w", buffering=1 << 16)
+        # append: the directory belongs to this run alone (claim_dir), and a second rollout worker of the same
+        # capture (two train() calls in one profile()) must not erase the first one's records
+        self._f = open(os.path.join(out, f"{lane}.jsonl"), "a", buffering=1 << 16)
         self._lock = threading.Lock()
         self.cost_s = 0.0  # time spent in this logger: the profiling overhead of the span records
         self.n = 0

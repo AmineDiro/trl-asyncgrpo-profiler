@@ -291,8 +291,8 @@ def attach(trainer, log, cfg, status, undo):
                 log.span("log", t0, t1, step=step)
                 if rank == 0:
                     log.rec("log", t=t1, step=step, logs=dict(logs))
-                if s.step_open is not None and s.step_open[0] == step:
-                    s.step_open[2] = t1  # the step's own log call is part of the step
+                if "loss" in logs and s.step_open is not None and s.step_open[0] == step:
+                    s.step_open[2] = t1  # the step's own log call is part of the step (not an eval or end-of-training one)
 
             guard(record)
             return out

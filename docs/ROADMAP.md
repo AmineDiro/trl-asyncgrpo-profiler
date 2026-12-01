@@ -33,7 +33,7 @@ The shape is sound: a base install with no dependencies, an import that loads no
 
 | # | Item | Why | Size | Status on 2026-12-01 |
 |---|---|---|---|---|
-| 1 | Refuse or rotate an existing capture directory on enter; open logs for writing, not appending | A second run or a Slurm requeue into the same directory mixes two runs into one bundle with wrong numbers | S | Done: a directory that holds another run is never reused, the run goes to `<out>.1`; logs are written from empty. Tested on CPU. |
+| 1 | Refuse or rotate an existing capture directory on enter; open logs for writing, not appending | A second run or a Slurm requeue into the same directory mixes two runs into one bundle with wrong numbers | S | Done: a directory that holds another run is never reused, the run goes to `<out>.1` (one node only). Tested on CPU. |
 | 2 | Write step spans and stop torch.profiler from `on_step_end`, not from the `log` wrap | With `logging_steps` above 1 the bundle has a fraction of the steps, and the kernel profiler keeps recording | S | Done in code, not yet run on a GPU: needs one run with `logging_steps` above 1. |
 | 3 | Replace the text-level `scrub()` with a walk over string values; redact secret-like vLLM flags; build `meta.config` from an allow-list | A short user name or a quoted path can corrupt a bundle's JSON; an API key on the vLLM command line would be published | M | Done. Tested on CPU. |
 | 4 | Make `SpanLog.rec` never raise; guard the remaining unguarded hook bodies; attach hooks inside the `try` of `profile()` | A full disk must not be able to stop training | S | Done. Tested on CPU for the record writer and the automatic hooks; the trainer-side changes need a GPU run. |

@@ -43,10 +43,10 @@ def _finite(x):
 class LoopHooks:
     def __init__(self, *args, **kwargs):
         cfg = self._agprof_cfg
-        layers = tuple(getattr(cfg, "auto", ()) or ())
+        layers = cfg.auto
         if layers:
             # before the loop builds its own semaphores and sessions, so they are seen from their creation
-            auto.install(layers, getattr(cfg, "vllm_url", None))
+            auto.install(layers, cfg.vllm_url)
         try:
             super().__init__(*args, **kwargs)
         except BaseException:
@@ -121,6 +121,11 @@ class LoopHooks:
 
             self._ag_heartbeat = asyncio.ensure_future(auto.heartbeat())
 
+    async def close(self):
+        if self.__dict__.get("_ag_heartbeat") is not None:
+            self._ag_heartbeat.cancel()
+        await super().close()
+
     async def generate_one(self, *args, **kwargs):
         group_id = kwargs.get("group_id", args[2] if len(args) > 2 else 0)
         reqs = []
@@ -194,7 +199,8 @@ class LoopHooks:
         # so a call counts as waiting from the end of the previous one (or from now) until its function starts.
         # The wrapper always writes the call's record. Records made while the tool ran are tied to it through the
         # cover marker: automatic ones (a thread-pool call) are marked as details of it, and a manual tool_span
-        # takes its place in the totals, so no time is counted twice and none is lost.
+        # takes its place in the totals (the tool's time outside the span is then not in them), so no time is
+        # counted twice.
         clock = {"free": time.time()}
 
         def wrap(name, tool):

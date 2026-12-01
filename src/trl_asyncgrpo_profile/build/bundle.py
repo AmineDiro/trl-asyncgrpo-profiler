@@ -27,7 +27,7 @@ ROWS_PER_CHUNK = {"spans": 250_000, "requests": 250_000, "series": 40_000}
 # Top-level directories whose paths are taken out of a bundle, plus the one the home directory is under.
 _ROOTS = {"fsx", "scratch", "admin", "tmp", "home", "Users", "mnt", "data", "opt", "var", "root", "workspace", "lustre", "gpfs", "nfs"}
 _ROOTS.add(os.path.expanduser("~").strip("/").split("/")[0])
-_PATH = re.compile(r"(?<![\w/])/(?:%s)/[^\s\"';:)]*" % "|".join(sorted(map(re.escape, _ROOTS - {""}))))
+_PATH = re.compile(r"(?<!\w)/(?:%s)/[^\s\"';:)]*" % "|".join(sorted(map(re.escape, _ROOTS - {""}))))
 _HOST = re.compile(r"\bip-\d+-\d+-\d+-\d+\b")
 
 
@@ -327,7 +327,7 @@ def write_bundle(run, path, findings=None):
             sections["kernels"] = {"entry": "kernels.json", "window": run["kernels"].get("window")}
         extras = {}
         for key, val in run.items():
-            if key in ("meta", "spans", "requests", "series", "steps", "flames", "kernels") or not val:
+            if key in ("meta", "spans", "requests", "series", "steps", "flames", "kernels", "build_problems") or not val:
                 continue
             extras[key] = f"extra/{key}.json"
             put_json(extras[key], val)

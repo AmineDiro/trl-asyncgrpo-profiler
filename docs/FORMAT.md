@@ -11,7 +11,7 @@ profiles/qwen-4gpu/
   run_id                  written by the first process to arrive: which run this directory belongs to. A directory
                           that holds another run is never reused; the next run goes to profiles/qwen-4gpu.1
   capture.json            written once on enter by rank 0: name, model, config, versions, hook status, collector settings
-  trainer_r0.jsonl        one file per process, written from empty (plus a .pid file each, used to name processes)
+  trainer_r0.jsonl        one file per process, append only (plus a .pid file each, used to name processes)
   trainer_r1.jsonl
   rollout.jsonl
   telemetry.jsonl         sidecar: GPU, process, host, vLLM samples
@@ -38,7 +38,7 @@ Rules:
   - `auto`: every 2 s, the automatic capture's layer status and counters (`records`, `dropped_rate_cap`, `dropped_global_cap`, `skipped_under_manual_span`, `skipped_trl_tool`, `hook_errors`, `not_restored`, ...) and `cost_s`, the time spent in its hooks. The builder keeps the last one.
   - `http_err`: one failed attempt inside TRL's `_retry`.
 - Writers buffer and flush at least every 2 s. A crash loses at most the last 2 s of one process.
-- The builder ignores a last line that does not parse, and any file that is missing. A part of the build that fails (the kernel trace, the CPU stacks, the tool tables) is left out and named in the manifest's `capture.build_problems`; a directory with no span from trainer rank 0 is an error.
+- The builder ignores a last line that does not parse, and any file that is missing. A part of the build that fails (the kernel trace, the CPU stacks, the tool tables) is left out and named in the manifest's `capture.build_problems` (`agprof check` lists it as a note); a directory with no span from trainer rank 0 is an error.
 - When the bundle is written, every string value is scrubbed: absolute paths under the usual roots and the home directory's root become `<path>`, the host name becomes `node`, the user name is replaced where it is a path component. `meta.config` holds the non-default training arguments that are numbers or booleans, plus text for a short list of keys (`optim`, `lr_scheduler_type`, ...); the value after a `vllm serve` flag whose name contains key, token, secret or password is replaced by `<redacted>`. This is a filter for the common cases, not a guarantee: read a bundle before publishing it.
 - Not built yet: rotation for long runs (close a file and open `rollout.0003.jsonl` every 64 MB, compress closed files). Today each process writes one file for the whole run.
 

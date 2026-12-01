@@ -388,7 +388,7 @@ function slotLayout() {
   // sorted times for counting calls waiting (per tool) and running at any instant
   const byName = T.names.map(() => ({ q: [], s: [] })), runS = [], runE = [];
   for (let i = 0; i < n; i++) {
-    if (T.t0[i] > T.tq[i]) { byName[T.name[i]].q.push(T.tq[i]); byName[T.name[i]].s.push(T.t0[i]); }
+    if (T.t0[i] > T.tq[i] && !tl.dup(i)) { byName[T.name[i]].q.push(T.tq[i]); byName[T.name[i]].s.push(T.t0[i]); }
     if (T.t1[i] > T.t0[i] && (A(i).slots ?? 1) !== 0 && !tl.dup(i)) { runS.push(T.t0[i]); runE.push(T.t1[i]); }
   }
   const num = (a, b) => a - b;

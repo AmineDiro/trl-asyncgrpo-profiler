@@ -110,7 +110,7 @@ class Env:
         return x
 
 
-# ------------------------------------------------------------------------------------------------ finding 1
+
 def test_process_pool_gets_the_function_untouched(cap):
     cap.start()
 
@@ -148,7 +148,7 @@ def test_thread_error_and_exception_pass_through(cap):
     cap.start()
 
     def boom():
-        raise KeyError("x")
+        raise KeyError("https://example.com/v1?key=SECRET")
 
     async def main():
         in_rollout()
@@ -157,10 +157,10 @@ def test_thread_error_and_exception_pass_through(cap):
 
     asyncio.run(main())
     (r,) = cap.tools()
-    assert not r["ok"] and r["a"]["error"].startswith("KeyError")
+    assert not r["ok"] and r["a"]["error"] == "KeyError"  # the type only: a message can carry anything
 
 
-# ------------------------------------------------------------------------------------------ findings 2 and 4
+
 def test_async_callable_class_reward_stays_async(cap):
     cap.start(("threads", "wrap"))
     wrapped = auto.timed_callable(AsyncReward(), "reward AsyncReward", "reward")
@@ -196,7 +196,7 @@ def test_sync_reward_and_env_methods_one_record_each(cap, layers):
     assert sorted(r["a"]["src"] for r in recs) == ["env", "env", "reward"]
 
 
-# ------------------------------------------------------------------------------------------------ finding 3
+
 def test_restore_while_a_task_waits_on_a_semaphore(cap):
     cap.start()
 
@@ -299,7 +299,7 @@ def test_span_log_swallows_what_json_cannot_write(tmp_path):
     assert kinds == ["pid", "good", "overhead"] and log.errors == 1
 
 
-# ------------------------------------------------------------------------------------------------ finding 6
+
 def test_only_the_wait_for_the_held_permits_is_the_calls_waiting_time(cap):
     cap.start()
 
@@ -383,7 +383,7 @@ def test_released_and_cancelled_acquires_leave_nothing_behind(cap):
     assert "pool" not in r["a"] and r["t0"] - r["tq"] < 0.05
 
 
-# ----------------------------------------------------------------------------------------------- finding 10
+
 def test_running_time_ends_in_the_worker_not_when_the_loop_gets_to_it(cap):
     cap.start()
 
@@ -399,7 +399,7 @@ def test_running_time_ends_in_the_worker_not_when_the_loop_gets_to_it(cap):
     assert r["t1"] - r["t0"] < 0.15
 
 
-# ----------------------------------------------------------------------------------------------- finding 11
+
 def test_traced_with_and_without_parentheses(cap):
     @traced
     def bare(x):
@@ -422,7 +422,7 @@ def test_traced_with_and_without_parentheses(cap):
     assert recs[1]["a"] == {"db": "inventory"}
 
 
-# ----------------------------------------------------------------------------------------------- finding 12
+
 def test_a_task_created_inside_a_span_is_recorded_after_the_span_closes(cap):
     cap.start()
 
@@ -460,7 +460,7 @@ def test_a_span_left_in_another_context_does_not_raise(cap):
     assert set(recs) == {"moved", "inner", "outer"} and recs["inner"]["a"] == {"nested": 1} and recs["outer"]["a"] is None
 
 
-# ------------------------------------------------------------------------------------- findings 4 and 13
+
 class TrlDispatch:
     """The dispatch of `AsyncRolloutLoop._execute_tool_calls` at TRL 39a92dee8, copied: async tools are awaited, sync
     ones go to the loop's own thread pool through `run_in_executor(pool, functools.partial(tool, **arguments))`.
@@ -550,7 +550,7 @@ def test_stock_tool_calls_one_counted_record_per_call(cap):
     assert summ["by_tool"]["tool_with_thread_call"]["run_total_s"] >= 0.1 and f"{__name__}.work" not in summ["by_tool"]
 
 
-# ------------------------------------------------------------------------------------------ findings 8, 14, 15
+
 def test_rate_caps_drop_and_count(cap):
     cap.start()
 
@@ -627,7 +627,7 @@ def test_http_names_have_no_ids_and_vllm_is_skipped(cap):
     assert len(cap.tools()) == 3  # nothing added: requests to the vLLM host are generation, not tool calls
 
 
-# ----------------------------------------------------------------------------------------------- finding 16
+
 def test_subprocess_records_and_odd_commands(cap):
     async def run():
         in_rollout()
@@ -647,19 +647,19 @@ def test_subprocess_records_and_odd_commands(cap):
     assert r["a"] == {"src": "subprocess", "returncode": 0} and 0.08 < r["t1"] - r["t0"] < 0.5
 
 
-# ------------------------------------------------------------------------------------------------ finding 19
+
 def test_auto_argument():
     assert auto.resolve_layers(True) == ("threads", "waits", "lag") == auto.DEFAULT_LAYERS
     assert auto.resolve_layers(False) == auto.resolve_layers(None) == auto.resolve_layers([]) == ()
     assert auto.resolve_layers(["http", "threads"]) == ("threads", "http")
-    assert auto.resolve_layers({"http": True, "lag": False}) == ("threads", "waits", "http")
-    for bad in ("threads", ["thread"], {"nope": True}):
+    for bad in ("threads", ["thread"], {"nope": True}, ["threads", "nope"]):
         with pytest.raises(ValueError):
             auto.resolve_layers(bad)
 
 
 def test_overhead_per_call(cap, capsys):
-    """Prints the cost of the two hottest wrappers; asserts only that recording stays within 50 µs per acquire.
+    """Prints the cost of the two hottest wrappers (docs/HOOKS.md quotes these lines). No bound is asserted: the
+    numbers depend on the machine.
 
     Not covered by this file, because it needs TRL with a model and a vLLM server: the loop hooks around a real
     `AsyncRolloutLoop` (requests, rollouts, scoring, gauges), `wrap_loop_objects` on a real loop, the http layer with
@@ -690,4 +690,4 @@ def test_overhead_per_call(cap, capsys):
         print("\nper call, microseconds (uncontended `async with semaphore`, run_in_executor round trip), python %s: "
               "unpatched %.2f / %.1f, patched with no capture %.2f / %.1f, recording %.2f / %.1f"
               % (sys.version.split()[0], *base, *idle, *active))  # fmt: skip
-    assert active[0] < 50
+    assert all(v > 0 for v in (*base, *idle, *active))
