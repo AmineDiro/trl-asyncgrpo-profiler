@@ -174,3 +174,17 @@ def test_loop_methods_are_probed_on_the_users_class(tmp_path):
     assert cls._agprof_methods["retries"] == "missing: _retry"
     assert cls._agprof_methods["requests"] == "missing: generate_one_turn"
     assert all(cls._agprof_methods[k] == "ok" for k in ("requests_post", "tools", "score", "backpressure"))
+
+
+def test_trainer_gpu_memory_reaches_the_steps_and_the_summary(tmp_path):
+    raw = write_capture(tmp_path / "run")
+    with open(os.path.join(raw, "trainer_r0.jsonl"), "a") as f:
+        for s, peak in ((1, 30.0), (2, 36.5), (3, 33.0)):
+            f.write(json.dumps({"k": "mem", "t": T + s * 10 + 9, "step": s, "alloc_gb": 12.0, "reserved_gb": 40.0, "peak_alloc_gb": peak,
+                                "peak_reserved_gb": 50.0, "retries": 0, "total_gb": 275.0}) + "\n")  # fmt: skip
+    run, _ = build_run(raw, "run")
+    assert [s["gpu_mem"]["trainer_r0"]["peak_alloc_gb"] for s in run["steps"]] == [30.0, 36.5, 33.0]
+    assert run["meta"]["trainer_gpu_mem"] == {"peak_alloc_gb": 36.5, "peak_reserved_gb": 50.0, "total_gb": 275.0, "alloc_retries": 0}
+    # a capture made before memory was recorded builds as before
+    old, _ = build_run(write_capture(tmp_path / "old"), "old")
+    assert old["meta"]["trainer_gpu_mem"] is None and "gpu_mem" not in old["steps"][0]

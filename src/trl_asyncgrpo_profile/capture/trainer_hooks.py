@@ -96,6 +96,7 @@ class _Callback(TrainerCallback):
                 s.step_open = [step, s.step_t0, time.time()]
             if s.prof is not None and step >= self.cfg.kernels.last - 1:
                 _stop_profiler(self.t, s, self.log, self.cfg, self.sync)
+            _gpu_memory(self.log, step)
             py = self.cfg.pyspy
             if py is None or not self.t.accelerator.is_main_process:
                 return
@@ -111,6 +112,20 @@ class _Callback(TrainerCallback):
 
     def on_train_end(self, args, state, control, **kwargs):
         _flush_step(self.s, self.log)
+
+
+def _gpu_memory(log, step):
+    """This rank's torch allocator numbers at the end of a step: what is in use, what is reserved, the peaks, and how
+    often the allocator had to free cached blocks and retry. Peaks are read, never reset: resetting would change what
+    the user's own code reads. They are peaks since the last reset by anyone (since the start if nobody resets)."""
+    if not torch.cuda.is_available():
+        return
+    st = torch.cuda.memory_stats()
+    gb = lambda k: round(st.get(k, 0) / 2**30, 3)  # noqa: E731
+    log.rec("mem", t=time.time(), step=step, alloc_gb=gb("allocated_bytes.all.current"),
+            reserved_gb=gb("reserved_bytes.all.current"), peak_alloc_gb=gb("allocated_bytes.all.peak"),
+            peak_reserved_gb=gb("reserved_bytes.all.peak"), retries=st.get("num_alloc_retries", 0),
+            total_gb=round(torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory / 2**30, 1))  # fmt: skip
 
 
 def _flush_step(s, log):

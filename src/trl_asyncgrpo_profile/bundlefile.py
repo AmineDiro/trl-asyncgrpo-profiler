@@ -113,6 +113,9 @@ def check_bundle(path):
         if fl:
             notes.append("flames: " + ", ".join(f"{k} {'ok' if v.get('ok') else 'missing'}" for k, v in fl.items()))
         notes.append(f"kernels: {cap['collectors']['kernels']}; hook errors: {cap.get('hook_errors')}")
+        gm = (m.get("meta") or {}).get("trainer_gpu_mem")
+        if gm:
+            notes.append(f"trainer GPU memory: peak {gm['peak_alloc_gb']:.1f} GB allocated, {gm['peak_reserved_gb']:.1f} GB reserved, of {gm['total_gb']:.0f} GB; allocator retries {gm['alloc_retries']}")
         if "findings.json" in names:
             f = json.loads(z.read("findings.json"))
             notes.append(f"findings: label {f.get('label')!r}, tag {f.get('tag')!r}, {len(f.get('items') or [])} item(s)")

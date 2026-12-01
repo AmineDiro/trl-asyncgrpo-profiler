@@ -124,6 +124,8 @@ def build_run(RAW, NAME, warmup_steps=5):
                 a[0], a[1] = min(a[0], r["t0"]), max(a[1], r["t1"])
         for step, (t0, t1) in parts.items():
             recs.append({"k": "span", "lane": lane, "name": "sync", "t0": t0, "t1": t1, "step": step, "attrs": {"derived": True}})
+    mem_by_step = {(lane, r["step"]): {k: r[k] for k in ("alloc_gb", "reserved_gb", "peak_alloc_gb", "peak_reserved_gb", "retries", "total_gb") if k in r}
+                   for lane, recs in trainer.items() for r in recs if r["k"] == "mem"}
     spans_raw = [r for recs in trainer.values() for r in recs if r["k"] == "span"]
     spans_raw += [r for r in rollout if r["k"] == "span"]
     r0 = trainer.get("trainer_r0", [])
@@ -285,6 +287,10 @@ def build_run(RAW, NAME, warmup_steps=5):
                 continue
             b = by_step[(lane, k)]
             row[lane] = {n: r3(b[n]) for n in ("fetch", "wait_data", "forward", "backward", "clip", "optimizer", "sync")}
+        # torch allocator numbers per rank at the end of the step (absent in captures made before they were recorded)
+        mem = {lane: m for lane in trainer for m in [mem_by_step.get((lane, k))] if m}
+        if mem:
+            row["gpu_mem"] = mem
         steps.append(row)
 
     # ---------------------------------------------------------------------------------------------------------------------
@@ -909,6 +915,9 @@ def build_run(RAW, NAME, warmup_steps=5):
             "vllm_scrape_errors": scrape_err,
             "torch_profiler": kernels is not None,
         },
+        # how much of each trainer GPU the training used: the largest peak any rank reported, against the device size
+        "trainer_gpu_mem": (lambda v: {"peak_alloc_gb": max(m["peak_alloc_gb"] for m in v), "peak_reserved_gb": max(m["peak_reserved_gb"] for m in v),
+                                       "total_gb": max(m.get("total_gb") or 0 for m in v), "alloc_retries": max(m.get("retries") or 0 for m in v)} if v else None)(list(mem_by_step.values())),
         "notes": list(cap.get("notes") or jload("../notes.json", [])),
     }
     if job.get("cpus") and job.get("ngpu"):
