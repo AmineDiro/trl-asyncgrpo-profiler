@@ -160,6 +160,13 @@ def build_run(RAW, NAME, warmup_steps=5):
             fate[s["req"]] = 1
         elif s["t"] <= last_step_end:
             fate[s["req"]] = 0
+    # A multi-turn rollout is several requests and one sample; the sample carries its last request's id. The earlier
+    # turns of the rollout share that request's fate.
+    for g in groups:
+        for reqs in g["reqs"]:
+            if reqs and reqs[-1] in fate:
+                for rid in reqs[:-1]:
+                    fate.setdefault(rid, fate[reqs[-1]])
     requests = []
     for rid, a in sorted(req0.items()):
         d = done.get(rid)
