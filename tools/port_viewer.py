@@ -167,5 +167,7 @@ h = sub(h, "/* run index */", '''.addbtn { border: 1px solid var(--line); border
 #dropzone span { font-size: 13px; color: var(--muted); }
 #runs .forget { margin-left: 8px; font-size: 11px; padding: 1px 6px; }
 /* run index */''')
+h = sub(h, "py-spy (CPU stacks) and torch.profiler (GPU kernels, rank 0).</p>",
+        'py-spy (CPU stacks) and torch.profiler (GPU kernels, rank 0). <a href="https://github.com/AmineDiro/trl-asyncgrpo-profiler/blob/main/docs/GUIDE.md" target="_blank" rel="noopener">How to read this page</a>.</p>')
 open("index.html", "w").write(h)
 print("viewer synced from", APP)
