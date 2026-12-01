@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from . import loop_hooks, trainer_hooks
 from .compat import TRAINER_NAMES, WEIGHT_TRANSFER_NAMES, probe
 from .ptrace import allow_ptrace
-from .spanlog import SpanLog
+from .spanlog import SpanLog, claim_dir
 
 
 logger = logging.getLogger("trl_asyncgrpo_profile")
@@ -92,6 +92,7 @@ def _capture_meta(trainer, cfg, name, vllm_url, status, notes, meta):
         "versions": versions,
         "world_size": trainer.accelerator.num_processes,
         "fsdp": str(trainer.accelerator.distributed_type),
+        "fsdp_version": getattr(getattr(trainer.accelerator.state, "fsdp_plugin", None), "fsdp_version", None),
         "mixed_precision": trainer.accelerator.mixed_precision,
     }
     if torch.cuda.is_available():
@@ -101,7 +102,16 @@ def _capture_meta(trainer, cfg, name, vllm_url, status, notes, meta):
     return out
 
 
-DEFAULT_TOOL_FRAMES = ["_execute_tool_calls", "sqlite"]
+DEFAULT_TOOL_FRAMES = ["_execute_tool_calls"]
+_ENTERED = [0]  # profile() calls in this process: the second run of one script gets a run id of its own
+
+
+def _process_id(pid):
+    """A pid with its start time, so a reused pid is not taken for the same process."""
+    try:
+        return f"{pid}-{open(f'/proc/{pid}/stat').read().rsplit(')', 1)[1].split()[19]}"
+    except Exception:
+        return str(pid)
 
 
 def _wait_for(paths, timeout):
@@ -128,15 +138,21 @@ def profile(trainer, out, *, vllm_url=None, pyspy=None, kernels=None, cuda_sync=
     Enter it after the trainer is built and before `train()`. Under `accelerate launch` every rank enters it; rank 0
     also owns the telemetry sidecar and the build.
     """
-    out = os.path.abspath(out)
     from .auto import resolve_layers
 
     layers = resolve_layers(auto)
+    asked = os.path.abspath(out)
+    # A directory that already holds a capture (a second run, a requeued job) is never appended to and never an
+    # error: the run is captured next to it. All ranks of one launch agree on the directory through the run id.
+    multi = trainer.accelerator.num_processes > 1
+    _ENTERED[0] += 1
+    out = claim_dir(asked, f"{os.uname().nodename}-{_process_id(os.getppid() if multi else os.getpid())}-{_ENTERED[0]}")
     cfg = CaptureConfig(out=out, cuda_sync=cuda_sync, pyspy=pyspy, kernels=kernels, auto=layers,
                         vllm_url=vllm_url or getattr(trainer.args, "vllm_server_base_url", None))
     rank = trainer.accelerator.process_index
     main = trainer.accelerator.is_main_process
-    os.makedirs(out, exist_ok=True)
+    if main and out != asked:
+        logger.warning(f"trl-asyncgrpo-profile: {asked} already holds a capture; this run is captured into {out}")
     worker = getattr(trainer, "rollout_worker", None)
     if main and worker is not None and getattr(worker, "_process", None) is not None:
         raise RuntimeError("profile() must be entered before trainer.train(): the rollout child has already started")
@@ -152,38 +168,48 @@ def profile(trainer, out, *, vllm_url=None, pyspy=None, kernels=None, cuda_sync=
     allow_ptrace()
     log = SpanLog(out, f"trainer_r{rank}")
     log.rec("hooks", status=status)
-    undo = trainer_hooks.attach(trainer, log, cfg, status)
-
+    undo = []
     side = None
-    if main:
-        if worker is not None and hasattr(worker, "_loop_cls"):
-            # The child is spawned in on_train_begin and calls loop_cls(**kwargs): any picklable callable works. The
-            # user's own loop class stays the base of the profiled one.
-            user_loop_cls = worker._loop_cls
-            worker._loop_cls = functools.partial(loop_hooks.build_profiled_loop, user_loop_cls, cfg)
-            undo.append(lambda: setattr(worker, "_loop_cls", user_loop_cls))
-            status["rollout_loop"] = "ok"
-        else:
-            status["rollout_loop"] = "missing: rollout_worker._loop_cls"
-            logger.warning("trl-asyncgrpo-profile: the rollout loop is not profiled (rollout_worker._loop_cls not found)")
-        vllm_url = vllm_url or getattr(trainer.args, "vllm_server_base_url", None)
-        with open(os.path.join(out, "capture.json"), "w") as f:
-            meta = {**(meta or {}), "tool_frames": [*DEFAULT_TOOL_FRAMES, *(tool_frames or [])]}
-            json.dump(_capture_meta(trainer, cfg, name or os.path.basename(out), vllm_url, status, notes, meta), f,
-                      indent=1, default=_json_default)  # fmt: skip
-        for stale in ("stop", "end.json", "pyspy_go", "pyspy_stop"):
-            if os.path.exists(os.path.join(out, stale)):
-                os.remove(os.path.join(out, stale))
-        if sidecar:
-            cmd = [sys.executable, "-m", "trl_asyncgrpo_profile.capture.sidecar", "--out", out, "--parent", str(os.getpid())]
-            if vllm_url:
-                cmd += ["--vllm-url", vllm_url]
-            if pyspy_bin or os.environ.get("AGPROF_PYSPY"):
-                cmd += ["--pyspy-bin", pyspy_bin or os.environ["AGPROF_PYSPY"]]
-            env = {k: v for k, v in os.environ.items() if k not in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT")}
-            env["CUDA_VISIBLE_DEVICES"] = ""  # NVML still sees the GPUs; the sidecar must never create a CUDA context
-            side = subprocess.Popen(cmd, env=env, start_new_session=True,
-                                    stdout=open(os.path.join(out, "sidecar.log"), "w"), stderr=subprocess.STDOUT)  # fmt: skip
+    try:
+        trainer_hooks.attach(trainer, log, cfg, status, undo)
+        if main:
+            if worker is not None and hasattr(worker, "_loop_cls"):
+                # The child is spawned in on_train_begin and calls loop_cls(**kwargs): any picklable callable works. The
+                # user's own loop class stays the base of the profiled one.
+                user_loop_cls = worker._loop_cls
+                worker._loop_cls = functools.partial(loop_hooks.build_profiled_loop, user_loop_cls, cfg)
+                undo.append(lambda: setattr(worker, "_loop_cls", user_loop_cls))
+                status["rollout_loop"] = "ok"
+            else:
+                status["rollout_loop"] = "missing: rollout_worker._loop_cls"
+                logger.warning("trl-asyncgrpo-profile: the rollout loop is not profiled (rollout_worker._loop_cls not found)")
+            vllm_url = vllm_url or getattr(trainer.args, "vllm_server_base_url", None)
+            with open(os.path.join(out, "capture.json"), "w") as f:
+                meta = {**(meta or {}), "tool_frames": [*DEFAULT_TOOL_FRAMES, *(tool_frames or [])]}
+                json.dump(_capture_meta(trainer, cfg, name or os.path.basename(out), vllm_url, status, notes, meta), f,
+                          indent=1, default=_json_default)  # fmt: skip
+            for stale in ("stop", "end.json", "pyspy_go", "pyspy_stop"):
+                if os.path.exists(os.path.join(out, stale)):
+                    os.remove(os.path.join(out, stale))
+            if sidecar:
+                cmd = [sys.executable, "-m", "trl_asyncgrpo_profile.capture.sidecar", "--out", out, "--parent", str(os.getpid())]
+                if vllm_url:
+                    cmd += ["--vllm-url", vllm_url]
+                if pyspy_bin or os.environ.get("AGPROF_PYSPY"):
+                    cmd += ["--pyspy-bin", pyspy_bin or os.environ["AGPROF_PYSPY"]]
+                env = {k: v for k, v in os.environ.items() if k not in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT")}
+                env["CUDA_VISIBLE_DEVICES"] = ""  # NVML still sees the GPUs; the sidecar must never create a CUDA context
+                side = subprocess.Popen(cmd, env=env, start_new_session=True,
+                                        stdout=open(os.path.join(out, "sidecar.log"), "w"), stderr=subprocess.STDOUT)  # fmt: skip
+    except BaseException:
+        # nothing stays attached to a trainer whose capture could not start
+        for fn in reversed(undo):
+            try:
+                fn()
+            except Exception:
+                pass
+        log.close()
+        raise
     try:
         yield cfg
     finally:

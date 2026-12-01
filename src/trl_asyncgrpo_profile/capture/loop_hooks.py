@@ -11,7 +11,7 @@ import itertools
 import time
 import threading
 
-from .compat import LOOP_NAMES, probe
+from .compat import LOOP_ATTRS, LOOP_METHODS, probe
 from .ptrace import allow_ptrace
 from .spanlog import SpanLog
 from . import auto, tools
@@ -24,10 +24,15 @@ import contextvars
 _in_turn: contextvars.ContextVar = contextvars.ContextVar("agprof_in_turn", default=False)
 
 
+def profiled_class(base_cls, cfg):
+    """The user's loop class with the hooks in front. The methods the hooks override are probed on `base_cls` here:
+    a hook whose method TRL renamed is never called, and its status must say so."""
+    return type("Profiled" + base_cls.__name__, (LoopHooks, base_cls), {"_agprof_cfg": cfg, "_agprof_methods": probe(base_cls, LOOP_METHODS)})
+
+
 def build_profiled_loop(base_cls, cfg, **loop_kwargs):
     """What the child calls in place of `loop_cls`. Module-level, so the spawned child can import it by name."""
-    cls = type("Profiled" + base_cls.__name__, (LoopHooks, base_cls), {"_agprof_cfg": cfg})
-    return cls(**loop_kwargs)
+    return profiled_class(base_cls, cfg)(**loop_kwargs)
 
 
 def _finite(x):
@@ -53,7 +58,7 @@ class LoopHooks:
         self._ag_by_completion = {}  # id(rollout.completion_ids) -> request ids of that rollout
         self._ag_rollouts = itertools.count()
         tools._activate(self._ag)
-        self._ag_status = probe(self, LOOP_NAMES)
+        self._ag_status = {**self._agprof_methods, **probe(self, LOOP_ATTRS)}
         if layers:
             st = auto.state()
             for layer, state in (st.status if st else {}).items():
@@ -116,7 +121,8 @@ class LoopHooks:
 
             self._ag_heartbeat = asyncio.ensure_future(auto.heartbeat())
 
-    async def generate_one(self, prompt, tools, group_id=0):
+    async def generate_one(self, *args, **kwargs):
+        group_id = kwargs.get("group_id", args[2] if len(args) > 2 else 0)
         reqs = []
         ro = next(self._ag_rollouts)
         token_r = _turn_reqs.set(reqs)
@@ -125,7 +131,7 @@ class LoopHooks:
         t0 = time.time()
         ok = False
         try:
-            rollout = await super().generate_one(prompt, tools, group_id=group_id)
+            rollout = await super().generate_one(*args, **kwargs)
             ok = True
         finally:
             _turn_reqs.reset(token_r)
@@ -183,7 +189,7 @@ class LoopHooks:
 
         return await super()._retry(attempt, *args, **kwargs)
 
-    async def _execute_tool_calls(self, tool_calls, tool_dict):
+    async def _execute_tool_calls(self, tool_calls, tool_dict, *args, **kwargs):
         # Stock tool calling: time every tool by wrapping the callables. Calls of one turn run one after the other,
         # so a call counts as waiting from the end of the previous one (or from now) until its function starts.
         # The wrapper always writes the call's record. Records made while the tool ran are tied to it through the
@@ -239,16 +245,16 @@ class LoopHooks:
         except Exception:
             self._ag.errors += 1
             wrapped = tool_dict
-        return await super()._execute_tool_calls(tool_calls, wrapped)
+        return await super()._execute_tool_calls(tool_calls, wrapped, *args, **kwargs)
 
-    async def generate_one_turn(self, prompt_ids):
+    async def generate_one_turn(self, prompt_ids, *args, **kwargs):
         rid = next(self._ag_ids)
         version = self.model_version
         t0 = time.time()
         self._ag.rec("req0", id=rid, t0=t0, p=len(prompt_ids), v=version, g=_group_of.get())
         token_t = _in_turn.set(True)
         try:
-            turn = await super().generate_one_turn(prompt_ids)
+            turn = await super().generate_one_turn(prompt_ids, *args, **kwargs)
         except BaseException as e:
             self._ag.rec("req_err", id=rid, t1=time.time(), err=type(e).__name__)
             raise
@@ -264,9 +270,9 @@ class LoopHooks:
             reqs.append(rid)
         return turn
 
-    async def _score_group(self, group):
+    async def _score_group(self, group, *args, **kwargs):
         t0 = time.time()
-        samples = await super()._score_group(group)
+        samples = await super()._score_group(group, *args, **kwargs)
         t1 = time.time()
         try:
             req_lists = [self._ag_by_completion.pop(id(ids), []) for ids in group.completions_ids]
@@ -289,10 +295,13 @@ class LoopHooks:
             self._ag.rec("hook_err", hook="score", err=repr(e))
         return samples
 
-    def _push_metrics(self, values):
-        now = time.time()
-        if "rollout/backpressure_s" in values:
-            self._ag.span("backpressure", now - values["rollout/backpressure_s"], now)
-        if "rollout/score_block_s" in values:
-            self._ag.span("score_block", now - values["rollout/score_block_s"], now)
-        super()._push_metrics(values)
+    def _push_metrics(self, values, *args, **kwargs):
+        try:
+            now = time.time()
+            if "rollout/backpressure_s" in values:
+                self._ag.span("backpressure", now - values["rollout/backpressure_s"], now)
+            if "rollout/score_block_s" in values:
+                self._ag.span("score_block", now - values["rollout/score_block_s"], now)
+        except Exception:
+            self._ag.errors += 1
+        return super()._push_metrics(values, *args, **kwargs)

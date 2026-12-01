@@ -14,12 +14,46 @@ def clean(v):
     return str(v)
 
 
+def claim_dir(out: str, run_id: str) -> str:
+    """
+    The directory this run captures into: `out`, or `out.1`, `out.2`, ... when `out` already holds the capture of
+    another run (a second run, or a requeued job, pointed at the same directory). Two runs appended to the same files
+    would be built into one bundle with wrong numbers. Every process of one run passes the same `run_id` and gets the
+    same directory; the first one to arrive writes the id into `<dir>/run_id`.
+    """
+    n = waited = 0
+    while True:
+        d = out if n == 0 else f"{out}.{n}"
+        os.makedirs(d, exist_ok=True)
+        marker = os.path.join(d, "run_id")
+        try:
+            owner = open(marker).read()
+        except FileNotFoundError:
+            if any(f.endswith(".jsonl") or f == "capture.json" for f in os.listdir(d)):
+                owner = None  # a capture from before run ids existed
+            else:
+                try:
+                    with open(marker, "x") as f:
+                        f.write(run_id)
+                    return d
+                except FileExistsError:  # another process of this run, or of another one, was first: read what it wrote
+                    time.sleep(0.05)
+                    continue
+        if owner == run_id:
+            return d
+        if owner == "" and waited < 40:  # created by another process an instant ago, not written yet
+            waited += 1
+            time.sleep(0.05)
+            continue
+        n += 1
+
+
 class SpanLog:
     def __init__(self, out: str, lane: str):
         os.makedirs(out, exist_ok=True)
         self.out = out
         self.lane = lane
-        self._f = open(os.path.join(out, f"{lane}.jsonl"), "a", buffering=1 << 16)
+        self._f = open(os.path.join(out, f"{lane}.jsonl"), "w", buffering=1 << 16)
         self._lock = threading.Lock()
         self.cost_s = 0.0  # time spent in this logger: the profiling overhead of the span records
         self.n = 0

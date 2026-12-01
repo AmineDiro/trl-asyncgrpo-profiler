@@ -11,13 +11,18 @@ TRAINER_NAMES = {
     "queue": ["rollout_queue", "model_version"],
 }
 WEIGHT_TRANSFER_NAMES = {"sync_pause": "pause", "sync_transfer": "send_weights", "sync_resume": "resume"}
-LOOP_NAMES = {
+# Methods the loop hooks override. Probed on the user's loop class, before the hooks are mixed in: the mixin defines
+# every one of these names itself, so a probe of the mixed class would always say "ok".
+LOOP_METHODS = {
     "requests": ["generate_one", "generate_one_turn"],
     "requests_post": ["_post"],
     "tools": ["_execute_tool_calls"],
     "retries": ["_retry"],
     "score": ["_score_group"],
     "backpressure": ["_push_metrics"],
+}
+# Attributes the loop sets in __init__: probed on the instance.
+LOOP_ATTRS = {
     "gauges": ["rollout_buffer", "_concurrency", "_groups_to_score", "_kv_cap", "_rollouts_unqueued",
                "_produced_tokens", "_token_allowance", "_tokens_per_rollout", "model_version"],  # fmt: skip
     "stop": ["_stop_event"],

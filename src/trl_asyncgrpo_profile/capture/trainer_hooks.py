@@ -20,7 +20,7 @@ from .compat import WEIGHT_TRANSFER_NAMES
 class _State:
     def __init__(self):
         self.step_t0 = None
-        self.last_logged_step = -1
+        self.step_open = None  # [step, t0, t1] of the step that ended last, not written yet
         self.prof = None
         self.prof_hooks = []
         self.prof_t0 = None
@@ -87,16 +87,36 @@ class _Callback(TrainerCallback):
             self.log.span("optimizer", self._t_opt, time.time(), step=state.global_step + 1)
 
     def on_step_end(self, args, state, control, **kwargs):
-        py = self.cfg.pyspy
-        if py is None or not self.t.accelerator.is_main_process:
-            return
-        # the sidecar starts py-spy when `pyspy_go` appears and stops it when `pyspy_stop` does
-        if not self.s.pyspy_go and state.global_step >= py.first - 1:
-            self.s.pyspy_go = True
-            _mark(self.cfg.out, "pyspy_go", state.global_step)
-        if not self.s.pyspy_stop and state.global_step >= py.last - 1:
-            self.s.pyspy_stop = True
-            _mark(self.cfg.out, "pyspy_stop", state.global_step)
+        # Step boundaries come from here, once per optimizer step whatever `logging_steps` is. The span is written
+        # when the next step starts (or training ends), so a `trainer.log` call that follows still falls inside it.
+        try:
+            s, step = self.s, state.global_step
+            if s.step_t0 is not None:
+                _flush_step(s, self.log)
+                s.step_open = [step, s.step_t0, time.time()]
+            if s.prof is not None and step >= self.cfg.kernels.last - 1:
+                _stop_profiler(self.t, s, self.log, self.cfg, self.sync)
+            py = self.cfg.pyspy
+            if py is None or not self.t.accelerator.is_main_process:
+                return
+            # the sidecar starts py-spy when `pyspy_go` appears and stops it when `pyspy_stop` does
+            if not s.pyspy_go and step >= py.first - 1:
+                s.pyspy_go = True
+                _mark(self.cfg.out, "pyspy_go", step)
+            if not s.pyspy_stop and step >= py.last - 1:
+                s.pyspy_stop = True
+                _mark(self.cfg.out, "pyspy_stop", step)
+        except Exception:
+            self.log.errors += 1
+
+    def on_train_end(self, args, state, control, **kwargs):
+        _flush_step(self.s, self.log)
+
+
+def _flush_step(s, log):
+    if s.step_open is not None:
+        (step, t0, t1), s.step_open = s.step_open, None
+        log.span("step", t0, t1, step=step)
 
 
 def _mark(out, name, step):
@@ -104,9 +124,9 @@ def _mark(out, name, step):
         f.write(f"{step} {time.time()}")
 
 
-def attach(trainer, log, cfg, status):
-    """Wrap the hook points that `status` reports as present. Returns the list of undo callables."""
-    undo = []
+def attach(trainer, log, cfg, status, undo):
+    """Wrap the hook points that `status` reports as present, adding what puts each one back to `undo` as it goes, so
+    the caller can undo a partial attach."""
     s = _State()
     rank = trainer.accelerator.process_index
     main = trainer.accelerator.is_main_process
@@ -136,6 +156,7 @@ def attach(trainer, log, cfg, status):
         def get_batch_samples(epoch_iterator, num_batches, device):
             step = next_step()
             t0 = time.time()
+            guard(lambda: _flush_step(s, log))
             s.step_t0 = t0
             if rank == 0 and cfg.kernels is not None and step == cfg.kernels.first:
                 guard(lambda: _start_profiler(trainer, s))
@@ -270,11 +291,8 @@ def attach(trainer, log, cfg, status):
                 log.span("log", t0, t1, step=step)
                 if rank == 0:
                     log.rec("log", t=t1, step=step, logs=dict(logs))
-                if step != s.last_logged_step and s.step_t0 is not None and "loss" in logs:
-                    log.span("step", s.step_t0, t1, step=step)
-                    s.last_logged_step = step
-                    if s.prof is not None and step >= cfg.kernels.last - 1:
-                        _stop_profiler(trainer, s, log, cfg, sync)
+                if s.step_open is not None and s.step_open[0] == step:
+                    s.step_open[2] = t1  # the step's own log call is part of the step
 
             guard(record)
             return out
@@ -290,7 +308,7 @@ def attach(trainer, log, cfg, status):
             guard(lambda: _stop_profiler(trainer, s, log, cfg, sync))
 
     undo.append(stop_open_profiler)
-    return undo
+    undo.append(lambda: _flush_step(s, log))  # an interrupted run: the last finished step is still written
 
 
 # -- torch.profiler ----------------------------------------------------------------------------------------------------
