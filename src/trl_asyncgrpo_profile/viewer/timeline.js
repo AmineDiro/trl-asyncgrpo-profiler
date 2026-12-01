@@ -147,6 +147,7 @@ function drawLanes() {
   $("#tl-legend").innerHTML = lg.map(([n]) => `<span><i style="background:${stageColor(n)}"></i>${stageLabel(n)}</span>`).join("")
     + (R.causeSeg?.length ? `<span class="sep">trainer waits because:</span>` + Object.values(CAUSES).map((c) => `<span><i style="background:var(${c.c})"></i>${c.label}</span>`).join("") : "")
     + `<span class="sep">rollouts running:</span><span><i style="background:${stageColor("generating")}"></i>requests generating</span><span><i class="hat"></i>new rollouts on hold (could run, not started)</span>`
+    + (R.tl ? `<span class="sep">tool calls:</span><span><i style="background:${cssv("--c-wait")}"></i>calls waiting for a slot (darker = more)</span><span><i style="background:${cssv("--c-score")}"></i>pool slots in use</span>` : "")
     + `<div class="tl-note"><b>Rollouts running lane.</b> Its height is how many rollouts may run at once. Orange is how many are running. Hatching is room for more that the worker is not using: it puts new rollouts on hold once queued and running rollouts already cover <code>max_staleness</code> training steps. Running rollouts keep generating, so orange and hatching show together. <b>Waiting because</b> is coloured only while the trainer waits for data. Hover any lane for what its colour means at that moment.</div>`;
 }
 // concurrent rollout slots: the worker's cap (max_concurrent_rollouts, lowered by the KV-cache controller)
