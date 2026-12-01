@@ -202,6 +202,12 @@ patch("drill.js", [
     if (R.tl) T("tools", "Tools", paneTools);
     T("wall", "Wall-time flame", (p) => paneWall(p, id));'''),
 ])
+_d = open("drill.js").read()
+_a = '''    for (const k of flameKeys(id)) T("cpu:" + k, "CPU stacks", (p) => paneCpu(p, k));
+    T("res", "Resources", (p) => paneResources(p, id));
+  } else if (id === "queue") {'''
+assert _d.count(_a) == 1
+open("drill.js", "w").write(_d.replace(_a, _a.replace('"CPU stacks"', '/native/.test(k) ? "CPU stacks (native frames)" : "CPU stacks"')))
 patch("story.js", [
     ('''    ].filter((x) => x[0] > 0.05).sort((a, b) => b[0] - a[0]).map((x) => x[1]);''',
      '''      toolFinding(S),

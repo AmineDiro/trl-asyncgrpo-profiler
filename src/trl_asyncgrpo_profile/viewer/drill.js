@@ -157,7 +157,7 @@ function renderDrill() {
     T("req", "Requests", (p) => paneRequests(p, null));
     if (R.tl) T("tools", "Tools", paneTools);
     T("wall", "Wall-time flame", (p) => paneWall(p, id));
-    for (const k of flameKeys(id)) T("cpu:" + k, "CPU stacks", (p) => paneCpu(p, k));
+    for (const k of flameKeys(id)) T("cpu:" + k, /native/.test(k) ? "CPU stacks (native frames)" : "CPU stacks", (p) => paneCpu(p, k));
     T("res", "Resources", (p) => paneResources(p, id));
   } else if (id === "queue") {
     title = "Rollout queue"; desc = "Multiprocessing queue between the rollout child and trainer rank 0. Depth near zero while the trainer waits means generation is the limit.";

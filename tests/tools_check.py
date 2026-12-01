@@ -6,18 +6,27 @@ from playwright.sync_api import sync_playwright
 
 out = Path(sys.argv[1]); out.mkdir(parents=True, exist_ok=True)
 PORT = 8767
-srv = subprocess.Popen([sys.executable, "-m", "trl_asyncgrpo_profile.cli", "view", sys.argv[2], "--port", str(PORT), "--no-browser"])
-for _ in range(240):
+# a URL instead of a bundle checks a published Space (HF_TOKEN in the environment for a private one)
+import os
+LIVE = sys.argv[2].startswith("http")
+URL = sys.argv[2] if LIVE else f"http://127.0.0.1:{PORT}/"
+AUTH = {"Authorization": "Bearer " + os.environ["HF_TOKEN"]} if LIVE and os.environ.get("HF_TOKEN") else {}
+FONTS = ("fonts.googleapis.com", "fonts.gstatic.com")
+class _No:
+    def terminate(self): pass
+srv = _No() if LIVE else subprocess.Popen([sys.executable, "-m", "trl_asyncgrpo_profile.cli", "view", sys.argv[2], "--port", str(PORT), "--no-browser"])
+for _ in range(0 if LIVE else 240):
     try: socket.create_connection(("127.0.0.1", PORT), timeout=1).close(); break
     except OSError: time.sleep(0.5)
 errors = []
 try:
     with sync_playwright() as p:
         b = p.chromium.launch(executable_path=str(next(Path.home().glob(".cache/ms-playwright/chromium_headless_shell-1187/*/headless_shell"))))
-        page = b.new_page(viewport={"width": 1500, "height": 1100})
-        page.on("console", lambda m: errors.append(f"[{m.type}] {m.text}") if m.type in ("error", "warning") else None)
+        page = b.new_context(viewport={"width": 1500, "height": 1100}, extra_http_headers=AUTH).new_page()
+        page.on("console", lambda m: errors.append(f"[{m.type}] {m.text}") if m.type in ("error", "warning") and not any(f in m.text + " " + (m.location or {}).get("url", "") for f in FONTS) else None)
         page.on("pageerror", lambda e: errors.append(f"[pageerror] {e}"))
-        page.goto(f"http://127.0.0.1:{PORT}/"); page.wait_for_function("(window.AGPROF_SHOWN || 0) >= 1", timeout=90000); page.wait_for_timeout(800)
+        t_nav = time.time(); page.goto(URL); page.wait_for_function("(window.AGPROF_SHOWN || 0) >= 1", timeout=120000)
+        print(f"first run drawn {time.time() - t_nav:.2f} s after navigation:", page.evaluate("R.meta.name")); page.wait_for_timeout(800)
         print("timing", page.evaluate("window.__timing"))
         print("tools:", page.evaluate("R.tl ? {calls: R.tl.n, names: R.tools.names, limit: R.tl.limit, rollouts: R.rollouts?.t0?.length} : null"))
         print("share in window:", page.evaluate("R.tl ? toolShare(STATS.w0, STATS.w1) : null"))
