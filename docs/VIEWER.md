@@ -5,22 +5,31 @@ One static page, three ways to give it bundles. No server-side code in any of th
 ## CLI
 
 ```bash
+agprof                                   # the command list, one example each
+agprof view [PATH...]                    # local viewer on every bundle under the paths (default: current directory)
+agprof view --repo me/profiles           # the same for a Hub dataset repo: pulled to ~/.cache/agprof, then served
+agprof ls [PATH...]                      # aligned table: run, tag, date, steps, step time, computing, starved, stale, tok/s, samples/min
+agprof check PATH...                     # validate: format, entries, sizes, row order, missing samples per signal, hook status, findings
+agprof annotate BUNDLE [FINDINGS.json] [--label L] [--tag T] [--show]
+agprof push BUNDLE... --repo me/profiles [--public] [--path-in-repo runs/]
+agprof pull --repo me/profiles [DEST]
 agprof exec -- vllm serve ...            # start vLLM so py-spy can attach to it (see HOOKS.md)
-agprof build profiles/qwen-4gpu          # capture dir -> profiles/qwen-4gpu.agprof (automatic at the end of profile())
-agprof check profiles/qwen-4gpu.agprof   # validate: format, entries, sizes, row order, missing samples per signal, hook status
-agprof ls profiles/                      # one line per bundle: name, steps, step time, computing, starved, stale, tok/s, samples/min
-agprof view profiles/                    # local viewer on every bundle under the path; opens the browser
+agprof build CAPTURE_DIR                 # capture dir -> .agprof (automatic at the end of profile())
 ```
 
-Without the package installed, `python -m trl_asyncgrpo_profile.cli <command>` is the same thing.
+Only `build` needs numpy and only `push`, `pull` and `view --repo` need huggingface_hub; everything else runs on the standard library, so `uvx --from git+https://github.com/AmineDiro/trl-asyncgrpo-profiler agprof view runs/` works on a machine with no ML packages. Importing `trl_asyncgrpo_profile` does not import the capture code (and with it torch) until `profile` or `Steps` is used.
 
-Not built yet: `agprof push` (upload to a Hub dataset repo and maintain its `index.json`) and `agprof annotate` (attach findings to an existing bundle; today a `findings.json` in the capture directory is picked up by `agprof build`).
+Expected failures (no bundle found, a file that is not a bundle, a missing extra, no access to a repo) print one line saying what to do and exit with code 2.
 
-`agprof view` is a small stdlib HTTP server: it serves the viewer files, an `index.json` made from the manifests it finds, and the bundles with Range support. It binds to localhost and picks a free port. On a cluster, `agprof view --port 8123` plus an SSH tunnel does the job; nothing leaves the machine.
+**`view`** is a small stdlib HTTP server: the viewer files, an `index.json` made from the manifests it finds, and the bundles with Range support. It binds to 127.0.0.1, port 8123, and picks another port if that one is taken. In an SSH session it prints the `ssh -N -L` line to run on your own machine and does not try to open a browser.
+
+**`annotate`** adds or replaces `findings.json` in a bundle and updates the manifest (`meta.findings`, `meta.label`, `summary.label`, `summary.tag`) so the run index shows the label and tag. The file has the prototype's schema: `label`, `tag`, `intro`, and `items`, each with a heading `h`, a paragraph `p`, and optionally `go` (`steps`, `layer`, `node`, `tab`) with a button text `btn`. `--label` and `--tag` change those two fields and keep the rest. The zip is rewritten to `<bundle>.tmp` and renamed, so an interrupted annotate leaves the bundle as it was.
+
+**`push`** creates the dataset repo if needed (private unless `--public`; an existing repo keeps its visibility), uploads the bundles under `runs/`, and rewrites `index.json` at the repo root in the same commit. The index has one row per `.agprof` in the repo: the manifest's `summary` plus `file`, the bundle's path in the repo. Bundles already in the repo are downloaded to read their manifests. Nothing is uploaded besides the bundles and the index, and bundles carry no host names, paths or user names from the training machine (see FORMAT.md). **`pull`** downloads the repo's bundles and index into a directory.
 
 ## Space
 
-Status: the page already runs from any static host (it only needs `index.html`, the `.js` files, and optionally an `index.json` plus bundles next to them). Drag and drop and `?run=<url>` work. The Space itself is not deployed, and `?repo=` with Hub sign-in is not built.
+Status: the page already runs from any static host (it only needs `index.html`, the `.js` files, and optionally an `index.json` plus bundles next to them). Adding files and `?run=<url>` work, and runs switch in place without a page reload. The Space itself is not deployed, and `?repo=` with Hub sign-in in the browser is not built; until then `agprof view --repo` covers Hub-hosted runs from the command line.
 
 A static Space serving the same viewer files. Three sources of runs:
 
@@ -30,7 +39,7 @@ A static Space serving the same viewer files. Three sources of runs:
 
 The page URL keeps the selected run, window and layer, so a view can be shared as a link when the run is on the Hub.
 
-`index.json` in a repo is a list of `{file, manifest.meta, manifest.summary, capture.complete}`. `agprof push` rewrites it on every upload. If it is missing or stale the viewer falls back to listing the repo's `.agprof` files and reading each manifest, which is slower but always right.
+`index.json` in a repo is the list `agprof push` writes: each bundle's `summary` plus its `file` path. The planned `?repo=` mode reads it, and would fall back to listing the repo's `.agprof` files and reading each manifest when it is missing.
 
 ## Loading
 

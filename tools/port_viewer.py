@@ -167,5 +167,57 @@ h = sub(h, "/* run index */", '''.addbtn { border: 1px solid var(--line); border
 #dropzone span { font-size: 13px; color: var(--muted); }
 #runs .forget { margin-left: 8px; font-size: 11px; padding: 1px 6px; }
 /* run index */''')
+h = sub(h, "py-spy (CPU stacks) and torch.profiler (GPU kernels, rank 0).</p>",
+        'py-spy (CPU stacks) and torch.profiler (GPU kernels, rank 0). <a href="https://github.com/AmineDiro/trl-asyncgrpo-profiler/blob/main/docs/GUIDE.md" target="_blank" rel="noopener">How to read this page</a>.</p>')
 open("index.html", "w").write(h)
+# ---------------------------------------------------------------- tool calls (tools.js is the library's own file)
+def patch(path, pairs):
+    t = open(path).read()
+    for a, b in pairs:
+        t = sub(t, a, b)
+    open(path, "w").write(t)
+
+
+patch("timeline.js", [
+    ('''  rows.push({ id: "rollout", label: "rollouts running", h: 72, kind: "rollout" });''',
+     '''  rows.push({ id: "rollout", label: "rollouts running", h: 72, kind: "rollout" });
+  if (R.tl && R.series.tools) rows.push({ id: "tools", label: "tool calls", h: 70, kind: "tools" });'''),
+    ('''    } else if (r.kind === "series") drawArea(ctx, X, r.arr, r, v0, v1, cssv(r.c));''',
+     '''    } else if (r.kind === "tools") drawToolsLane(ctx, X, r, v0, v1, clipL, w);
+    else if (r.kind === "series") drawArea(ctx, X, r.arr, r, v0, v1, cssv(r.c));'''),
+    ('''  if (r.kind === "rollout") {
+    const st = stateAt(t), out''', '''  if (r.kind === "tools") return toolsLaneTip(card, t, k);
+  if (r.kind === "rollout") {
+    const st = stateAt(t), out'''),
+    ('''<span><i class="hat"></i>new rollouts on hold (could run, not started)</span>`''',
+     '''<span><i class="hat"></i>new rollouts on hold (could run, not started)</span>`
+    + (R.tl ? `<span class="sep">tool calls:</span><span><i style="background:${cssv("--c-wait")}"></i>calls waiting for a slot (darker = more)</span><span><i style="background:${cssv("--c-score")}"></i>pool slots in use</span>` : "")'''),
+])
+patch("drill.js", [
+    ('''    T("req", "Requests", (p) => paneRequests(p, null));
+    T("wall", "Wall-time flame", (p) => paneWall(p, id));''', '''    T("req", "Requests", (p) => paneRequests(p, null));
+    if (R.tl) T("tools", "Tools", paneTools);
+    T("wall", "Wall-time flame", (p) => paneWall(p, id));'''),
+])
+patch("story.js", [
+    ('''    ].filter((x) => x[0] > 0.05).sort((a, b) => b[0] - a[0]).map((x) => x[1]);''',
+     '''      toolFinding(S),
+    ].filter((x) => x && x[0] > 0.05).sort((a, b) => b[0] - a[0]).map((x) => x[1]);'''),
+])
+patch("core.js", [
+    ('''  R.procIds = Object.keys(run.series?.proc || {});''', '''  R.procIds = Object.keys(run.series?.proc || {});
+  prepTools();'''),
+])
+patch("index.html", [
+    ('<script src="drill.js"></script>', '<script src="drill.js"></script>\n<script src="tools.js"></script>'),
+    ("/* run index */", """/* tool calls */
+.th { margin: 16px 0 6px; font-size: 14px; } .th .small { font-weight: 400; margin-left: 8px; }
+.tbar { display: flex; height: 18px; border-radius: 4px; overflow: hidden; background: var(--soft); min-width: 2px; } .tbar.s { height: 12px; } .tbar i { display: block; min-width: 1px; }
+.ttab { border-collapse: collapse; width: 100%; font-size: 13px; } .ttab th, .ttab td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.ttab th { color: var(--muted); font-weight: 500; white-space: nowrap; } .ttab th.sortable { cursor: pointer; } .ttab b.r, .ttab .r { color: var(--heat3); }
+.ttab.calls tbody tr { cursor: pointer; } .ttab.calls tbody tr:hover, .ttab tr.cur { background: var(--soft); }
+.ttab td.q { max-width: 420px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12px; } .ttab td.q.open { white-space: pre-wrap; overflow-wrap: anywhere; }
+.trow span { white-space: nowrap; } .trow { display: grid; grid-template-columns: 300px 1fr; gap: 10px; align-items: center; padding: 3px 0; cursor: pointer; } .trow:hover { background: var(--soft); }
+/* run index */"""),
+])
 print("viewer synced from", APP)

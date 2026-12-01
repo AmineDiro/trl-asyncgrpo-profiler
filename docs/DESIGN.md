@@ -80,14 +80,16 @@ src/trl_asyncgrpo_profile/
     inject/sitecustomize.py   same, for processes started with `agprof exec`
   build/
     legacy.py          capture dir -> run dict (the prototype's builder as a function)
-    bundle.py          run dict -> .agprof: columns, chunks, overview, manifest; check
+    bundle.py          run dict -> .agprof: columns, chunks, overview, manifest (needs numpy)
+  bundlefile.py        read, check and annotate bundles with the standard library only
+  hub.py               push / pull against a Hub dataset repo
   viewer/              static page (no build step, no framework); reader.js reads bundles
-  cli.py               agprof exec | build | check | ls | view
+  cli.py               agprof view | ls | check | annotate | push | pull | exec | build
 examples/              a real training script and its Slurm job
 tests/                 build + viewer check on a capture, run on Slurm
 ```
 
-Dependencies: `numpy`, `psutil`, `nvidia-ml-py` (and `trl` with `torch` in the training process). The `[flames]` extra adds `py-spy`. The build step needs numpy only.
+The base install has no dependencies: the commands that look at bundles use the standard library. Extras: `[capture]` (numpy, psutil, nvidia-ml-py) for `profile()` and `agprof build`, in the training environment next to `trl` and `torch`; `[flames]` (py-spy); `[hub]` (huggingface_hub) for push, pull and `view --repo`; `[all]`.
 
 ## Milestones
 

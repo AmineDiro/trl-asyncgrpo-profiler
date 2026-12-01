@@ -1,17 +1,23 @@
 """Open bundles in the real viewer (headless Chromium), click through every panel, fail on any console error.
 
-    python view_check.py <shots_dir> <bundle_or_dir> [<bundle_or_dir> ...]
+    python view_check.py <shots_dir> <agprof view arguments: bundles, directories, --repo USER/NAME>
 
-Starts `agprof view` on the paths, loads the first run, exercises layers, drilldown tabs, findings and the timeline,
-then adds the first bundle through the file picker (the drag-and-drop path) and checks it comes back as a local run.
+Starts `agprof view` with the arguments, loads the first run, exercises layers, drilldown tabs, findings and the
+timeline, switches runs, then adds a bundle through the file picker (the code path drag and drop uses) and checks it
+is listed as a local run, survives a reload and can be forgotten.
+
+Environment: ADD_FILE = bundle for the file-picker test (default: the first bundle among the arguments, skipped if
+none); EXPECT = JSON {"label", "tag", "finding", "intro"} of texts the page must show for the first run.
 """
-import os, subprocess, sys, time
+import json, os, subprocess, sys, time
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 
 out = Path(sys.argv[1]); out.mkdir(parents=True, exist_ok=True)
 paths = sys.argv[2:]
-first = next(str(p) for a in paths for p in ([Path(a)] if a.endswith(".agprof") else sorted(Path(a).rglob("*.agprof"))))
+local = [str(p) for a in paths if not a.startswith("--") and os.path.exists(a) for p in ([Path(a)] if a.endswith(".agprof") else sorted(Path(a).rglob("*.agprof")))]
+first = os.environ.get("ADD_FILE") or (local[0] if local else None)
+expect = json.loads(os.environ.get("EXPECT", "{}"))
 PORT = 8765
 srv = subprocess.Popen([sys.executable, "-m", "trl_asyncgrpo_profile.cli", "view", *paths, "--port", str(PORT), "--no-browser"])
 import socket
@@ -33,6 +39,11 @@ try:
                 print("timing", page.evaluate("window.__timing"))
                 n_runs = page.locator("#runs tbody tr").count()
                 print("runs in index", n_runs, "| header:", page.locator("#lede").inner_text()[:200].replace("\n", " "))
+                text = page.locator("body").inner_text()
+                for what, want in expect.items():
+                    ok = want in text
+                    print(f"page shows {what} {want!r}: {ok}")
+                    if not ok: errors.append(f"{what} {want!r} is not on the page")
                 print("capture note:", page.locator("#capnote").inner_text() if page.locator("#capnote").is_visible() else "none")
                 page.click("#maptoggle"); page.wait_for_timeout(400)
                 for l in ["blocking", "waste", "cpu", "gpu", "mem", "net"]:
@@ -46,6 +57,16 @@ try:
                         page.locator("#drill").screenshot(path=str(out / f"drill-{node}-{i}.png"))
                 for i in range(page.locator("#d-pick button").count()):
                     page.locator("#d-pick button").nth(i).click(); page.wait_for_timeout(300)
+                if page.locator('#d-pick button[data-n="__gpu"]').count():   # GPU kernels: model map, metric switch, a layer open
+                    page.locator('#d-pick button[data-n="__gpu"]').click(); page.wait_for_timeout(400)
+                    for m in ("forward", "recompute", "backward", "total"):
+                        page.locator(f'#km-metric button[data-m="{m}"]').click(); page.wait_for_timeout(150)
+                    page.locator(".kb.lay").nth(5).click(); page.wait_for_timeout(400)
+                    page.locator(".kb.lay").nth(9).hover(); page.wait_for_timeout(200)
+                    page.locator("#drill .klay").screenshot(path=str(out / "kernels-map.png"))
+                    page.locator("#km-next").click(); page.wait_for_timeout(250); page.locator("#km-prev").click(); page.wait_for_timeout(250)
+                    print("model map: layer open:", page.locator(".kdetail h4").first.inner_text(), "| submodule blocks:", page.locator(".kmods .km").count())
+                    page.locator("#km-close").click(); page.wait_for_timeout(200); page.mouse.move(0, 0)
                 for i in range(page.locator("#rank button").count()):
                     page.locator("#rank button").nth(i).click(); page.wait_for_timeout(700)
                     page.locator("#drill").screenshot(path=str(out / f"find-{i}-drill.png"))
@@ -65,6 +86,7 @@ try:
                     print("switched to", page.evaluate("R.meta.name"), page.evaluate("window.__timing"))
                     page.screenshot(path=str(out / f"switch-{i}.png"), full_page=True)
                 # the drop path: same code as drag and drop, through the file input
+                if first is None: page.close(); continue
                 page.set_input_files("#addfile", first); k += 1
                 page.wait_for_function(shown(k), timeout=60000); page.wait_for_timeout(600)
                 print("local runs after adding a file:", page.locator("#runs .forget").count(), "| url:", page.url)

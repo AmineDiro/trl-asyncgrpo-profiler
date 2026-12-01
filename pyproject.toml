@@ -8,10 +8,16 @@ version = "0.1.0"
 description = "Profile a TRL AsyncGRPOTrainer run and see where the time goes"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["numpy", "psutil", "nvidia-ml-py"]
+dependencies = []
 
 [project.optional-dependencies]
+capture = ["numpy", "psutil", "nvidia-ml-py"]
 flames = ["py-spy"]
+hub = ["huggingface_hub>=0.30"]
+all = ["trl-asyncgrpo-profile[capture,flames,hub]"]
+
+[project.urls]
+Repository = "https://github.com/AmineDiro/trl-asyncgrpo-profiler"
 
 [project.scripts]
 agprof = "trl_asyncgrpo_profile.cli:main"

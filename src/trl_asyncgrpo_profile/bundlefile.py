@@ -1,0 +1,166 @@
+"""
+Read, check and annotate `.agprof` bundles with the standard library only (see docs/FORMAT.md), so the commands that
+look at bundles run on a machine without numpy or any ML package. Writing a bundle from a capture is in `build/`.
+"""
+
+import array
+import json
+import os
+import zipfile
+
+
+FORMAT = 1
+TYPECODES = {"f64": "d", "f32": "f", "i32": "i", "u32": "I", "u8": "B"}
+
+
+class Fail(Exception):
+    """An expected failure: the message is one line telling the user what to do. The CLI prints it without a traceback."""
+
+
+def open_bundle(path):
+    if not os.path.exists(path):
+        raise Fail(f"{path}: no such file")
+    try:
+        z = zipfile.ZipFile(path)
+    except zipfile.BadZipFile:
+        raise Fail(f"{path}: not a .agprof bundle (not a zip file)") from None
+    if "manifest.json" not in z.namelist():
+        z.close()
+        raise Fail(f"{path}: not a .agprof bundle (no manifest.json inside)")
+    return z
+
+
+def read_manifest(path):
+    with open_bundle(path) as z:
+        return json.loads(z.read("manifest.json"))
+
+
+def read_findings(path):
+    with open_bundle(path) as z:
+        return json.loads(z.read("findings.json")) if "findings.json" in z.namelist() else None
+
+
+def index_row(path, file=None):
+    """The bundle's row in a run index: the manifest's summary plus where the file is."""
+    row = dict(read_manifest(path)["summary"])
+    row["file"] = file or os.path.basename(path)
+    return row
+
+
+def unpack(buf, schema, rows):
+    """Columns sit end to end, each padded to 8 bytes."""
+    out, off = {}, 0
+    for c in schema:
+        a = array.array(TYPECODES[c["dtype"]])
+        a.frombytes(buf[off : off + rows * a.itemsize])
+        out[c["name"]] = a
+        off += rows * a.itemsize
+        off += -off % 8
+    return out
+
+
+def check_bundle(path):
+    """Validate a bundle. Returns (problems, notes): problems make the bundle unusable or misleading, notes inform."""
+    problems, notes = [], []
+    with open_bundle(path) as z:
+        bad = z.testzip()
+        if bad:
+            problems.append(f"corrupt entry {bad}")
+        names = set(z.namelist())
+        m = json.loads(z.read("manifest.json"))
+        if m.get("format") != FORMAT:
+            problems.append(f"format {m.get('format')}, this tool reads {FORMAT}")
+        for info in z.infolist():
+            if info.file_size > 64 << 20:
+                problems.append(f"{info.filename} is {info.file_size >> 20} MB (limit 64)")
+        if z.getinfo("manifest.json").file_size > 200_000:
+            notes.append(f"manifest is {z.getinfo('manifest.json').file_size // 1000} KB (target under 50)")
+        S = m["sections"]
+        for sec in ("spans", "requests", "series"):
+            if sec not in S:
+                notes.append(f"section {sec}: not captured")
+                continue
+            rows = 0
+            for c in S[sec]["chunks"]:
+                if c["entry"] not in names:
+                    problems.append(f"missing entry {c['entry']}")
+                    continue
+                t = unpack(z.read(c["entry"]), S[sec]["cols"], c["rows"])
+                rows += c["rows"]
+                first = t[S[sec]["cols"][0]["name"]]
+                if any(b < a for a, b in zip(first, first[1:])):
+                    problems.append(f"{c['entry']}: rows not sorted by time")
+                if sec == "series" and c["rows"]:
+                    for col in S[sec]["cols"][1:]:
+                        frac = sum(1 for x in t[col["name"]] if x != x) / c["rows"]
+                        if frac > 0.2:
+                            notes.append(f"series {col['name']}: {frac:.0%} of samples missing")
+            notes.append(f"section {sec}: {rows} rows in {len(S[sec]['chunks'])} chunk(s)")
+        for sec in ("overview", "steps", "kernels"):
+            if sec in S and S[sec]["entry"] not in names:
+                problems.append(f"missing entry {S[sec]['entry']}")
+        for f in (S.get("flames") or {}).values():
+            if f["entry"] not in names:
+                problems.append(f"missing entry {f['entry']}")
+        cap = m["capture"]
+        if cap.get("complete") is False:
+            notes.append("capture is incomplete (the run was interrupted)")
+        for hook, state in (cap.get("hooks") or {}).items():
+            notes.append(f"hook {hook}: {state}")
+        for sec, err in (cap.get("build_problems") or {}).items():
+            problems.append(f"section {sec} failed to build: {err}")
+        fl = cap["collectors"].get("flames")
+        if fl:
+            notes.append("flames: " + ", ".join(f"{k} {'ok' if v.get('ok') else 'missing'}" for k, v in fl.items()))
+        notes.append(f"kernels: {cap['collectors']['kernels']}; hook errors: {cap.get('hook_errors')}")
+        if "findings.json" in names:
+            f = json.loads(z.read("findings.json"))
+            notes.append(f"findings: label {f.get('label')!r}, tag {f.get('tag')!r}, {len(f.get('items') or [])} item(s)")
+    return problems, notes
+
+
+def validate_findings(f):
+    """Same schema as the prototype's findings.json: label, tag, intro, items of {h, p, go, btn}."""
+    if not isinstance(f, dict):
+        raise Fail("findings must be a JSON object with label, tag, intro and items")
+    for key in ("label", "tag", "intro"):
+        if key in f and not isinstance(f[key], str):
+            raise Fail(f"findings: '{key}' must be a string")
+    items = f.get("items", [])
+    if not isinstance(items, list):
+        raise Fail("findings: 'items' must be a list")
+    for i, it in enumerate(items):
+        if not isinstance(it, dict) or not isinstance(it.get("h"), str) or not isinstance(it.get("p"), str):
+            raise Fail(f"findings: item {i + 1} needs a heading 'h' and a paragraph 'p'")
+        if "go" in it and not isinstance(it["go"], dict):
+            raise Fail(f"findings: item {i + 1}: 'go' must be an object (steps, layer, node)")
+    return f
+
+
+def annotate_bundle(path, findings):
+    """Put `findings` into the bundle (replacing any) and update the manifest so the run index shows label and tag.
+
+    The zip is rewritten to `<path>.tmp` and renamed, so an interrupted annotate leaves the bundle as it was.
+    """
+    validate_findings(findings)
+    tmp = path + ".tmp"
+    with open_bundle(path) as src:
+        manifest = json.loads(src.read("manifest.json"))
+        meta = manifest["meta"]
+        meta["findings"] = findings
+        if findings.get("label"):
+            meta["label"] = findings["label"]
+            manifest["summary"]["label"] = findings["label"]
+        else:
+            meta.pop("label", None)
+            manifest["summary"]["label"] = meta["name"]
+        manifest["summary"]["tag"] = findings.get("tag", "")
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as dst:
+            for info in src.infolist():
+                if info.filename not in ("manifest.json", "findings.json"):
+                    dst.writestr(info.filename, src.read(info.filename))
+            dump = lambda o: json.dumps(o, separators=(",", ":"), allow_nan=False)  # noqa: E731
+            dst.writestr("findings.json", dump(findings))
+            dst.writestr("manifest.json", dump(manifest))
+    os.replace(tmp, path)
+    return manifest

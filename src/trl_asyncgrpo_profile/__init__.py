@@ -1,14 +1,17 @@
+"""Profile a TRL AsyncGRPOTrainer run: `with profile(trainer, "profiles/my-run"): trainer.train()`."""
+
 from .capture.tools import capture_active, record_tool, set_tool_limit, tool_span
 
 
-__all__ = ["Steps", "profile", "tool_span", "record_tool", "set_tool_limit", "capture_active"]
 __version__ = "0.1.0"
+__all__ = ["Steps", "profile", "tool_span", "record_tool", "set_tool_limit", "capture_active"]
 
 
 def __getattr__(name):
-    # `profile` pulls in torch and transformers; tool code that only wants `tool_span` should not pay for that
+    # The capture code imports torch and transformers. Loading it only when asked keeps `agprof ls`, `view`, `push`
+    # and the rest usable, and fast, on a machine with no ML stack, and keeps `tool_span` cheap to import from tools.
     if name in ("Steps", "profile"):
         from .capture import context
 
         return getattr(context, name)
-    raise AttributeError(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
