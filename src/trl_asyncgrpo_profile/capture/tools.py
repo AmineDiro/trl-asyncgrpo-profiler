@@ -25,6 +25,8 @@ _LOG = None  # the rollout child's SpanLog while a capture is active
 rollout_of: contextvars.ContextVar = contextvars.ContextVar("agprof_rollout", default=None)
 group_of: contextvars.ContextVar = contextvars.ContextVar("agprof_group", default=None)
 turn_reqs: contextvars.ContextVar = contextvars.ContextVar("agprof_turn_reqs", default=None)
+# > 0 while a manual tool_span is open in this context: automatic capture skips what the span already covers
+manual_depth: contextvars.ContextVar = contextvars.ContextVar("agprof_manual_depth", default=0)
 
 
 def _activate(log):
@@ -92,6 +94,7 @@ def tool_span(name, **attrs):
         yield _NOOP
         return
     sp = ToolSpan(name, attrs)
+    token = manual_depth.set(manual_depth.get() + 1)
     try:
         yield sp
     except BaseException as e:
@@ -99,5 +102,6 @@ def tool_span(name, **attrs):
         sp.attrs.setdefault("error", type(e).__name__)
         raise
     finally:
+        manual_depth.reset(token)
         t1 = time.time()
         record_tool(sp.name, sp.t_queued, sp.t_start if sp.t_start is not None else sp.t_queued, t1, sp.ok, **sp.attrs)

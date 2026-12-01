@@ -35,6 +35,8 @@ class CaptureConfig:  # picklable: it travels to the spawned rollout child
     cuda_sync: bool = True
     pyspy: Steps | None = None
     kernels: Steps | None = None
+    auto: tuple = ()  # automatic capture layers on in the rollout child (see capture/auto.py)
+    vllm_url: str | None = None
 
 
 def _json_default(v):
@@ -110,9 +112,14 @@ def _wait_for(paths, timeout):
 
 @contextlib.contextmanager
 def profile(trainer, out, *, vllm_url=None, pyspy=None, kernels=None, cuda_sync=True, sidecar=True, build=True,
-            name=None, notes=None, meta=None, pyspy_bin=None, tool_frames=None):  # fmt: skip
+            name=None, notes=None, meta=None, pyspy_bin=None, tool_frames=None, auto=True):  # fmt: skip
     """
     Capture everything `trainer.train()` does inside the block into the directory `out`, then build `<out>.agprof`.
+
+    `auto`: automatic capture of what rollouts do between generation requests (thread-pool calls, waits on asyncio
+    locks and semaphores, HTTP calls to other hosts, subprocesses, reward functions and environments, event-loop lag),
+    with no change to the user's code. True (default) turns every layer on; pass False, a list of layer names or a
+    dict `{layer: bool}` to choose. Layers: threads, waits, http, subprocess, wrap, lag.
 
     `tool_frames`: substrings of stack frames that belong to tool code (module or function names), used by the viewer to
     filter the rollout worker's CPU stacks down to what tools do.
@@ -121,7 +128,19 @@ def profile(trainer, out, *, vllm_url=None, pyspy=None, kernels=None, cuda_sync=
     also owns the telemetry sidecar and the build.
     """
     out = os.path.abspath(out)
-    cfg = CaptureConfig(out=out, cuda_sync=cuda_sync, pyspy=pyspy, kernels=kernels)
+    from .auto import LAYERS
+
+    # auto=True: every layer; False: none; or an iterable of layer names, or a dict {layer: bool}
+    if auto is True:
+        layers = LAYERS
+    elif not auto:
+        layers = ()
+    elif isinstance(auto, dict):
+        layers = tuple(k for k in LAYERS if auto.get(k, True))
+    else:
+        layers = tuple(k for k in LAYERS if k in set(auto))
+    cfg = CaptureConfig(out=out, cuda_sync=cuda_sync, pyspy=pyspy, kernels=kernels, auto=layers,
+                        vllm_url=vllm_url or getattr(trainer.args, "vllm_server_base_url", None))
     rank = trainer.accelerator.process_index
     main = trainer.accelerator.is_main_process
     os.makedirs(out, exist_ok=True)

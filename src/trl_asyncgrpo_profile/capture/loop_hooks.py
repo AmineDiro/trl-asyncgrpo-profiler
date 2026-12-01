@@ -14,7 +14,8 @@ import threading
 from .compat import LOOP_NAMES, probe
 from .ptrace import allow_ptrace
 from .spanlog import SpanLog
-from . import tools
+from . import auto, tools
+from . import tools as _tools_mod
 from .tools import group_of as _group_of
 from .tools import rollout_of as _rollout_of
 from .tools import turn_reqs as _turn_reqs
@@ -37,6 +38,11 @@ def _finite(x):
 
 class LoopHooks:
     def __init__(self, *args, **kwargs):
+        cfg = self._agprof_cfg
+        layers = tuple(getattr(cfg, "auto", ()) or ())
+        if layers:
+            # before the loop builds its own semaphores and sessions, so they are seen from their creation
+            auto.install(layers, getattr(cfg, "vllm_url", None))
         super().__init__(*args, **kwargs)
         allow_ptrace()
         self._ag = SpanLog(self._agprof_cfg.out, "rollout")
@@ -45,6 +51,13 @@ class LoopHooks:
         self._ag_rollouts = itertools.count()
         tools._activate(self._ag)
         self._ag_status = probe(self, LOOP_NAMES)
+        if layers:
+            st = auto.state()
+            for layer, state in (st.status if st else {}).items():
+                self._ag_status[f"auto.{layer}"] = state
+            if "wrap" in layers:
+                for what, state in auto.wrap_loop_objects(self).items():
+                    self._ag_status[f"auto.wrap.{what}"] = state
         self._ag.rec("hooks", status=self._ag_status)
         if self._ag_status["gauges"] == "ok":
             threading.Thread(target=self._ag_gauges, daemon=True, name="agprof-gauges").start()
@@ -54,6 +67,9 @@ class LoopHooks:
     def _ag_close_at_stop(self):
         while not self._stop_event.is_set():
             time.sleep(0.5)
+        if auto.state() is not None:
+            self._ag.rec("auto", **auto.summary())
+            auto.restore()
         self._ag.close()
         open(f"{self._ag.out}/rollout.done", "w").close()
 
@@ -72,10 +88,18 @@ class LoopHooks:
                     allowance=self._token_allowance.value,
                     tokens_per_rollout=self._tokens_per_rollout,
                     version=self.model_version,
+                    lag=auto.take_lag() if auto.state() is not None else None,
                 )
             except Exception as e:  # never kill the child over a gauge
                 self._ag.rec("q_err", t=time.time(), err=repr(e))
             time.sleep(0.5)
+
+    async def setup(self):
+        await super().setup()
+        if auto.state() is not None and "lag" in auto.state().layers:
+            import asyncio
+
+            self._ag_heartbeat = asyncio.ensure_future(auto.heartbeat())
 
     async def generate_one(self, prompt, tools, group_id=0):
         reqs = []

@@ -182,7 +182,8 @@ patch("timeline.js", [
     ('''  rows.push({ id: "rollout", label: "rollouts running", h: 72, kind: "rollout" });''',
      '''  rows.push({ id: "rollout", label: "rollouts running", h: 72, kind: "rollout" });
   if (R.tl && R.series.tools) rows.push({ id: "tools", label: "tool calls", h: 104, kind: "tools" });
-  if (R.http_errors?.rows?.length) rows.push({ id: "httperr", label: "failed requests", h: 16, kind: "httperr" });'''),
+  if (R.http_errors?.rows?.length) rows.push({ id: "httperr", label: "failed requests", h: 16, kind: "httperr" });
+  if (R.series.queue?.loop_lag_s?.some((v) => v > 0.05)) rows.push({ id: "looplag", label: "event loop lag", h: 26, kind: "heat", arr: R.series.queue.loop_lag_s, c: "--c-wait", max: 1 });'''),
     ('''    } else if (r.kind === "series") drawArea(ctx, X, r.arr, r, v0, v1, cssv(r.c));''',
      '''    } else if (r.kind === "tools") drawToolsLane(ctx, X, r, v0, v1, clipL, w);
     else if (r.kind === "httperr") drawHttpErrLane(ctx, X, r, v0, v1);
@@ -197,6 +198,10 @@ patch("timeline.js", [
     + (R.tl ? `<span class="sep">tool calls:</span><span><i style="background:${cssv("--c-score")}"></i>calls running</span><span><i style="background:${cssv("--c-wait")}"></i>calls waiting for a slot</span><span><i style="background:${cssv("--c-pause")}"></i>one call takes every slot</span>`
       + `<div class="tl-note" style="border-left-color:var(--c-wait)"><b>Tool calls lane.</b> Bottom band: calls running, up to the pool size (dashed line). Above it: calls waiting for a slot, on their own scale; the label gives the largest number. The strip along the top marks a call that takes every slot: hatched while it collects them, solid while it runs. While it is there no other call can start, so the waiting band grows.</div>` : "")'''),
 ])
+_t = open("timeline.js").read()
+_u = '''const unit = r.id === "queue" ? " samples waiting for the trainer" :'''
+assert _t.count(_u) == 1
+open("timeline.js", "w").write(_t.replace(_u, '''const unit = r.id === "looplag" ? " s: the rollout worker's event loop was blocked this long (code that did not yield)" : r.id === "queue" ? " samples waiting for the trainer" :'''))
 patch("drill.js", [
     ('''    T("req", "Requests", (p) => paneRequests(p, null));
     T("wall", "Wall-time flame", (p) => paneWall(p, id));''', '''    T("req", "Requests", (p) => paneRequests(p, null));

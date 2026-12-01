@@ -9,6 +9,23 @@ def _q(v, q):
     return round(v[min(len(v) - 1, int(q * len(v)))], 3) if v else None
 
 
+def build_waits(rollout, T0, END):
+    """Waits on asyncio locks, semaphores, conditions and queues inside rollouts, grouped by what was waited on."""
+    recs = [r for r in rollout if r["k"] == "wait" and r["t1"] >= T0 and r["t0"] <= END]
+    if not recs:
+        return None
+    by = collections.defaultdict(list)
+    for r in recs:
+        by[(r["what"], r.get("site") or "?", r.get("n"))].append(r)
+    groups = []
+    for (what, site, n), rs in by.items():
+        d = [r["t1"] - r["t0"] for r in rs]
+        groups.append({"what": what, "site": site, "permits": n, "count": len(rs), "total_s": round(sum(d), 2), "p50_s": _q(d, 0.5),
+                       "p90_s": _q(d, 0.9), "max_s": round(max(d), 3), "max_waiters": max((r.get("waiters") or 0) for r in rs)})  # fmt: skip
+    groups.sort(key=lambda g: -g["total_s"])
+    return {"groups": groups[:40], "count": len(recs), "total_s": round(sum(r["t1"] - r["t0"] for r in recs), 1)}
+
+
 def build_http_errors(rollout, T0, END):
     """Failed HTTP attempts the rollout loop retried: [t, error index, label index] rows, or None when none recorded."""
     recs = sorted((r for r in rollout if r["k"] == "http_err" and T0 <= r["t"] <= END), key=lambda r: r["t"])
@@ -87,7 +104,8 @@ def build_tools(rollout, req_done, T0, END, ts):
     for r in recs:
         if r.get("ro") is not None:
             by_ro[r["ro"]].append(r)
-    rollouts = {k: [] for k in ("id", "g", "t0", "t1", "gen_s", "n_req", "n_tools", "wait_s", "run_s", "ok", "gen")}
+    rollouts = {k: [] for k in ("id", "g", "t0", "t1", "gen_s", "n_req", "n_tools", "wait_s", "run_s", "ok", "gen",
+                                "pre_s", "between_s", "post_s")}
     per_name = {n: {"wait": [], "run": [], "fail": 0} for n in names}
     for r in recs:
         per_name[r["name"]]["wait"].append(r["t0"] - r["tq"])
@@ -111,6 +129,17 @@ def build_tools(rollout, req_done, T0, END, ts):
         rollouts["wait_s"].append(round(sum(v[0] for v in split.values()), 3))
         rollouts["run_s"].append(round(sum(v[1] for v in split.values()), 3))
         rollouts["ok"].append(1 if r.get("ok", True) else 0)
+        # gaps around the generation requests: before the first, between consecutive ones, after the last
+        turns = sorted((req_done[i]["t0"], req_done[i]["t1"]) for i in r.get("reqs") or [] if i in req_done)
+        if turns:
+            pre = max(0.0, turns[0][0] - r["t0"])
+            post = max(0.0, r["t1"] - turns[-1][1])
+            between = sum(max(0.0, b[0] - a[1]) for a, b in zip(turns, turns[1:]))
+        else:
+            pre, between, post = max(0.0, r["t1"] - r["t0"]), 0.0, 0.0
+        rollouts["pre_s"].append(round(pre, 3))
+        rollouts["between_s"].append(round(between, 3))
+        rollouts["post_s"].append(round(post, 3))
         # its generation turns, as flat [t0, t1, t0, t1, ...]
         rollouts["gen"].append([rel(x) for i in r.get("reqs") or [] if i in req_done for x in (req_done[i]["t0"], req_done[i]["t1"])])
         ro_split.append({ni[n]: [round(v[0], 3), round(v[1], 3)] for n, v in split.items()})
@@ -121,6 +150,13 @@ def build_tools(rollout, req_done, T0, END, ts):
     if ro_recs:
         gen, wait, run = sum(rollouts["gen_s"]), sum(rollouts["wait_s"]), sum(rollouts["run_s"])
         summ["calls_per_rollout"] = round(sum(rollouts["n_tools"]) / len(ro_recs), 2)
+        # known for any loop, with or without tool records
+        summ["rollout_phases"] = {
+            "generate": round(gen / wall, 4) if wall else None,
+            "before_first_turn": round(sum(rollouts["pre_s"]) / wall, 4) if wall else None,
+            "between_turns": round(sum(rollouts["between_s"]) / wall, 4) if wall else None,
+            "after_last_turn": round(sum(rollouts["post_s"]) / wall, 4) if wall else None,
+        }
         summ["rollout_wall_s_mean"] = round(wall / len(ro_recs), 2)
         summ["rollout_time_share"] = {
             "generate": round(gen / wall, 4) if wall else None,

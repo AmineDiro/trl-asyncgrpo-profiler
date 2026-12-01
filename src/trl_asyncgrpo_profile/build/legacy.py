@@ -455,6 +455,9 @@ def build_run(RAW, NAME, warmup_steps=5):
     qrecs = sorted((r for r in rollout if r["k"] == "q"), key=lambda r: r["t"])
     qt = [r["t"] for r in qrecs]
     queue = {k: [] for k in ("depth", "in_flight", "score_queue", "kv_cap", "token_allowance_left")}
+    has_lag = any(isinstance(r.get("lag"), list) and r["lag"][0] is not None for r in qrecs)
+    if has_lag:
+        queue["loop_lag_s"] = []
     for t in ts:
         i = bisect.bisect_right(qt, t) - 1
         if i < 0 or t - qt[i] > 2.0:
@@ -467,9 +470,15 @@ def build_run(RAW, NAME, warmup_steps=5):
         queue["score_queue"].append(q["score_q"])
         queue["kv_cap"].append(q["kv_cap"])
         queue["token_allowance_left"].append(q["allowance"] - q["produced_tokens"])
+        if has_lag:
+            lag = q.get("lag")
+            queue["loop_lag_s"].append(round(lag[0], 4) if isinstance(lag, list) and lag[0] is not None else None)
     series["queue"] = queue
 
-    from .tools import build_http_errors, build_tools
+    from .tools import build_http_errors, build_tools, build_waits
+
+    waits = build_waits(rollout, T0, END)
+    auto_summ = next((r for r in reversed(rollout) if r["k"] == "auto"), None)
 
     http_errors, http_summ = build_http_errors(rollout, T0, END)
 
@@ -847,7 +856,7 @@ def build_run(RAW, NAME, warmup_steps=5):
     meta["host"] = {k: job.get(k) for k in ("cpus", "mem_mb", "ngpu", "api_servers")}
 
     meta["tool_frames"] = tool_frames
-    run = {"http_errors": http_errors, "tools": tools, "rollouts": rollouts, "meta": meta, "health_probes": health_probes, "health_probes_keepalive": health_probes_keepalive, "spans": spans, "requests": requests, "steps": steps, "series": series, "flames": flames, "kernels": kernels}
+    run = {"waits": waits, "http_errors": http_errors, "tools": tools, "rollouts": rollouts, "meta": meta, "health_probes": health_probes, "health_probes_keepalive": health_probes_keepalive, "spans": spans, "requests": requests, "steps": steps, "series": series, "flames": flames, "kernels": kernels}
 
     # ---------------------------------------------------------------------------------------------------------------------
     # Summary
@@ -918,6 +927,13 @@ def build_run(RAW, NAME, warmup_steps=5):
     summ["series_null_frac"] = {k: v for k, v in _null_frac({k: v for k, v in series.items() if k != "t"}).items()}
     if http_summ:
         summ["http_errors"] = http_summ
+    if waits:
+        summ["waits"] = {"count": waits["count"], "total_s": waits["total_s"], "top": waits["groups"][:5]}
+    if auto_summ:
+        summ["auto_capture"] = {k: v for k, v in auto_summ.items() if k != "k"}
+    if has_lag:
+        lags = [v for v in queue["loop_lag_s"] if v is not None]
+        summ["loop_lag_s"] = {"max": max(lags, default=None), "p99": sorted(lags)[int(0.99 * (len(lags) - 1))] if lags else None}
     if tool_summ:
         summ["tools"] = tool_summ
     meta["summary"] = summ

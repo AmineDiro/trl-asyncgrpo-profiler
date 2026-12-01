@@ -10,6 +10,7 @@ function tlRows() {
   rows.push({ id: "rollout", label: "rollouts running", h: 72, kind: "rollout" });
   if (R.tl && R.series.tools) rows.push({ id: "tools", label: "tool calls", h: 104, kind: "tools" });
   if (R.http_errors?.rows?.length) rows.push({ id: "httperr", label: "failed requests", h: 16, kind: "httperr" });
+  if (R.series.queue?.loop_lag_s?.some((v) => v > 0.05)) rows.push({ id: "looplag", label: "event loop lag", h: 26, kind: "heat", arr: R.series.queue.loop_lag_s, c: "--c-wait", max: 1 });
   if (R.series.queue?.depth) rows.push({ id: "queue", label: "queue depth", h: 40, kind: "series", arr: R.series.queue.depth, c: "--c-score" });
   const gpuRow = (g, key, lab, c, max) => R.series.gpu?.[g]?.[key] && rows.push({ id: `gpu${g}.${key}`, label: lab, h: 26, kind: "heat", arr: R.series.gpu[g][key], c, max });
   const gpus = Object.keys(R.series.gpu || {}).sort((a, b) => +a - +b);
@@ -252,7 +253,7 @@ function laneTip(hv) {
   }
   const v = r.arr?.[k];
   if (!tel || v == null) return card(cssv("--soft"), "no sample here", "");
-  const unit = r.id === "queue" ? " samples waiting for the trainer" : r.id === "acceptq" ? " connections waiting to be accepted" : r.id === "conns" ? " open connections" : /^health/.test(r.id) ? " s to answer /health" : /util$/.test(r.id) ? "% GPU utilization" : /^proc\./.test(r.id) ? "% of one core" : /mem_gb$/.test(r.id) ? " GB" : "";
+  const unit = r.id === "looplag" ? " s: the rollout worker's event loop was blocked this long (code that did not yield)" : r.id === "queue" ? " samples waiting for the trainer" : r.id === "acceptq" ? " connections waiting to be accepted" : r.id === "conns" ? " open connections" : /^health/.test(r.id) ? " s to answer /health" : /util$/.test(r.id) ? "% GPU utilization" : /^proc\./.test(r.id) ? "% of one core" : /mem_gb$/.test(r.id) ? " GB" : "";
   return card(cssv(r.c), `${fmtN(v)}${unit}`, "");
 }
 // precomputed once: for every moment the trainer waits on data, what the rest of the system was doing
