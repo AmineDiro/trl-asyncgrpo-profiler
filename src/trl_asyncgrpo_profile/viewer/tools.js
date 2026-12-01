@@ -413,7 +413,7 @@ function waitedBehind(i) {
 function slotView(host, pane) {
   const tl = R.tl, { T, A } = tl, sl = slotLayout(), S = STATS;
   if (!TOOLS.sv || TOOLS.svWin !== S.w0 + ":" + S.w1) { TOOLS.sv = [S.w0, S.w1]; TOOLS.svWin = S.w0 + ":" + S.w1; }
-  const RH = 16, AH = 110, GAP = 26, L = 62, nrows = sl.rows.length, H = AH + GAP + nrows * RH + 22;
+  const nrows = sl.rows.length, RH = nrows > 40 ? 9 : 16, AH = 110, GAP = 26, L = 62, H = AH + GAP + nrows * RH + 22;   // many slots: thinner rows
   host.innerHTML = `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:4px 0 6px"><span class="seg"><button id="sv-out" title="Zoom out">−</button><button id="sv-in" title="Zoom in">+</button><button id="sv-reset" title="Back to the drilldown window">Reset</button></span><span class="small mono" id="sv-range"></span><span class="small">drag to zoom · wheel to zoom · double-click to reset · click a bar to open the call</span></div>
     <div style="position:relative"><canvas id="sv-c" style="width:100%;cursor:crosshair"></canvas><div id="sv-sel" style="position:absolute;top:0;height:${H - 20}px;background:color-mix(in srgb, var(--ink) 12%, transparent);border-left:1px solid var(--ink);border-right:1px solid var(--ink);pointer-events:none" hidden></div></div>
     <div class="legend" style="border:0;padding:4px 0">${T.names.map((nm, k) => `<span><i style="background:${toolColor(k)}"></i>${esc(nm)}</span>`).join("")}<span><i style="background:${hatchCss(cssv("--heat3"))}"></i>a call collecting every slot: it holds some and waits for the rest, nothing else can start</span><span><i style="background:transparent;border-top:2px solid var(--ink);height:0;margin-top:5px"></i>calls running</span></div>`;
@@ -456,14 +456,14 @@ function slotView(host, pane) {
     for (let r = 0; r < nrows; r++) {
       const y = top + r * RH;
       ctx.fillStyle = cssv("--soft"); ctx.fillRect(L, y + 1, W - L - 6, RH - 2);
-      ctx.fillStyle = cssv("--muted"); ctx.fillText(sl.labels[r], 4, y + RH / 2);
+      ctx.fillStyle = cssv("--muted"); if (RH >= 12 || r % 4 === 0) ctx.fillText(sl.labels[r], 4, y + RH / 2);
       const row = sl.rows[r];
       let lo = 0, hi = row.length; while (lo < hi) { const m = (lo + hi) >> 1; if (T.t1[row[m]] < a) lo = m + 1; else hi = m; }
       for (let j = Math.max(0, lo - 2); j < row.length; j++) {
         const i = row[j]; if (T.t0[i] > b) break; if (T.t1[i] < a) continue;
         const x0 = Math.max(L, X(T.t0[i])), x1 = Math.min(W - 6, X(T.t1[i])), ww = Math.max(1, x1 - x0);
         ctx.fillStyle = toolColor(T.name[i]); ctx.globalAlpha = T.ok[i] ? 0.92 : 0.55; ctx.fillRect(x0, y + 1.5, ww, RH - 3); ctx.globalAlpha = 1;
-        if (ww > 70) { const at = A(i), lbl = `${T.names[T.name[i]]}${at.db ? " · " + at.db : ""}`, mc = Math.floor((ww - 6) / 6.4); ctx.fillStyle = cssv("--panel"); ctx.fillText(lbl.length > mc ? lbl.slice(0, Math.max(0, mc - 1)) + "…" : lbl, x0 + 3, y + RH / 2 + 0.5); }
+        if (ww > 70 && RH >= 12) { const at = A(i), lbl = `${T.names[T.name[i]]}${at.db ? " · " + at.db : ""}`, mc = Math.floor((ww - 6) / 6.4); ctx.fillStyle = cssv("--panel"); ctx.fillText(lbl.length > mc ? lbl.slice(0, Math.max(0, mc - 1)) + "…" : lbl, x0 + 3, y + RH / 2 + 0.5); }
       }
     }
     // calls that take every slot. Collecting periods (several such calls can queue behind each other) are merged
