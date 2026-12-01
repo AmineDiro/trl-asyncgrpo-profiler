@@ -1,49 +1,89 @@
-"""
-agprof: command line for trl-asyncgrpo-profile.
-
-    agprof exec -- vllm serve ...       start a command so py-spy can attach to its Python processes
-    agprof build <capture_dir>          capture dir -> <capture_dir>.agprof
-    agprof check <bundle>               validate a bundle
-    agprof ls <path>...                 one line per bundle
-    agprof view <path>...               local viewer over every bundle under the paths
-"""
+"""agprof: command line for trl-asyncgrpo-profile. Only `build` needs numpy; nothing here imports trl or torch."""
 
 import argparse
-import http.server
+import errno
 import json
-import mimetypes
 import os
-import re
 import sys
-import webbrowser
 
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 VIEWER = os.path.join(HERE, "viewer")
 INJECT = os.path.join(HERE, "capture", "inject")
 
+OVERVIEW = """agprof: profile TRL AsyncGRPOTrainer runs and look at where the time goes.
 
-def find_bundles(paths):
+Look at runs
+  agprof view [PATH...]                  open the viewer on every .agprof under the paths
+                                           agprof view runs/
+  agprof view --repo USER/NAME           the same for bundles kept in a Hub dataset repo
+                                           agprof view --repo me/profiles
+  agprof ls [PATH...]                    one line of headline numbers per bundle
+                                           agprof ls runs/
+  agprof check PATH...                   validate bundles and list what was not captured
+                                           agprof check runs/a.agprof
+
+Share and annotate
+  agprof push BUNDLE... --repo USER/NAME upload to a (private) Hub dataset repo
+                                           agprof push runs/*.agprof --repo me/profiles
+  agprof pull --repo USER/NAME [DEST]    download a repo's bundles
+                                           agprof pull --repo me/profiles runs/
+  agprof annotate BUNDLE [FINDINGS.json] attach written findings, a label, a tag
+                                           agprof annotate a.agprof --label "8 GPUs" --tag fix
+
+Capture (in the training environment)
+  agprof exec -- COMMAND                 start vLLM so its CPU stacks can be sampled
+                                           agprof exec -- vllm serve MODEL --port 8000
+  agprof build CAPTURE_DIR               capture directory -> .agprof (profile() does this itself)
+                                           agprof build profiles/my-run
+
+`agprof COMMAND --help` explains each one.
+In the training script: with profile(trainer, "profiles/my-run"): trainer.train()
+"""
+
+
+def _fail(msg):
+    from .bundlefile import Fail
+
+    raise Fail(msg)
+
+
+def find_bundles(paths, must=True):
     out = []
     for p in paths:
         if os.path.isdir(p):
             for root, _, files in os.walk(p):
                 out += [os.path.join(root, f) for f in sorted(files) if f.endswith(".agprof")]
-        elif p.endswith(".agprof"):
+        elif os.path.exists(p):
             out.append(p)
+        else:
+            _fail(f"{p}: no such file or directory")
+    if must and not out:
+        _fail(f"no .agprof bundles under {', '.join(paths)} (profile() writes one next to its capture directory; `agprof build DIR` makes one from a capture)")
     return out
 
 
+# ----------------------------------------------------------------------------------------------------------------- exec
 def cmd_exec(args):
     cmd = args.cmd[1:] if args.cmd[:1] == ["--"] else args.cmd
     if not cmd:
-        sys.exit("usage: agprof exec -- <command>")
+        _fail("usage: agprof exec -- COMMAND [ARGS...]   e.g. agprof exec -- vllm serve MODEL --port 8000")
     os.environ["PYTHONPATH"] = INJECT + (os.pathsep + os.environ["PYTHONPATH"] if os.environ.get("PYTHONPATH") else "")
-    os.execvp(cmd[0], cmd)
+    try:
+        os.execvp(cmd[0], cmd)
+    except FileNotFoundError:
+        _fail(f"{cmd[0]}: command not found")
 
 
+# ---------------------------------------------------------------------------------------------------------------- build
 def cmd_build(args):
-    from .build.bundle import build_bundle, check_bundle
+    if not os.path.isdir(args.capture_dir):
+        _fail(f"{args.capture_dir}: not a capture directory")
+    try:
+        from .build.bundle import build_bundle
+    except ImportError as e:
+        _fail(f'agprof build needs numpy ({e.name} is missing): pip install "trl-asyncgrpo-profile[capture]"')
+    from .bundlefile import check_bundle
 
     path, manifest, summ = build_bundle(args.capture_dir, args.out, name=args.name, also_json=args.json)
     print(f"wrote {path}: {os.path.getsize(path) / 1e6:.2f} MB")
@@ -57,8 +97,9 @@ def cmd_build(args):
     return 1 if problems else 0
 
 
+# ---------------------------------------------------------------------------------------------------------------- check
 def cmd_check(args):
-    from .build.bundle import check_bundle
+    from .bundlefile import check_bundle
 
     rc = 0
     for path in find_bundles(args.paths):
@@ -72,36 +113,51 @@ def cmd_check(args):
     return rc
 
 
-def _fmt(v, suffix="", scale=1.0, nd=1):
-    return "–" if v is None else f"{v * scale:.{nd}f}{suffix}"
+# ------------------------------------------------------------------------------------------------------------------- ls
+def _table(rows):
+    def f(v, suffix="", scale=1.0, nd=1):
+        return "-" if v is None else f"{v * scale:.{nd}f}{suffix}"
+
+    head = ["run", "tag", "date (UTC)", "steps", "step s", "computing", "starved", "stale", "tok/s", "samples/min"]
+    body = [
+        [str(s.get("label") or s.get("name", "?")), s.get("tag") or "", s.get("date", ""), str(s.get("steps", "")),
+         f(s.get("step_mean"), nd=2), f(s.get("busy"), "%", 100, 0), f(s.get("wait"), "%", 100, 0),
+         f(s.get("stale_tok"), "%", 100, 0), f(s.get("tok_s"), nd=0), f(s.get("samples_min"), nd=0)]
+        for s in rows
+    ]  # fmt: skip
+    width = [max(len(r[i]) for r in [head, *body]) for i in range(len(head))]
+    lines = []
+    for r in [head, *body]:
+        lines.append("  ".join(c.ljust(w) if i < 3 else c.rjust(w) for i, (c, w) in enumerate(zip(r, width))).rstrip())
+    return "\n".join(lines)
 
 
 def cmd_ls(args):
-    from .build.bundle import read_manifest
+    from .bundlefile import read_manifest
 
-    print(f"{'run':40} {'steps':>5} {'step s':>7} {'compute':>8} {'starved':>8} {'stale':>6} {'tok/s':>8} {'samples/min':>11}")
-    for path in find_bundles(args.paths):
-        s = read_manifest(path)["summary"]
-        print(f"{s['name'][:40]:40} {s['steps']:>5} {_fmt(s.get('step_mean'), nd=2):>7} {_fmt(s.get('busy'), '%', 100, 0):>8} "
-              f"{_fmt(s.get('wait'), '%', 100, 0):>8} {_fmt(s.get('stale_tok'), '%', 100, 0):>6} {_fmt(s.get('tok_s'), nd=0):>8} "
-              f"{_fmt(s.get('samples_min'), nd=0):>11}")  # fmt: skip
+    print(_table([read_manifest(p)["summary"] for p in find_bundles(args.paths)]))
     return 0
 
 
+# ----------------------------------------------------------------------------------------------------------------- view
 def make_index(bundles):
-    from .build.bundle import read_manifest
+    from .bundlefile import Fail, index_row
 
     rows = []
     for i, path in enumerate(bundles):
         try:
-            rows.append({**read_manifest(path)["summary"], "file": f"b/{i}/{os.path.basename(path)}"})
-        except Exception as e:  # noqa: BLE001
-            print(f"skipping {path}: {e!r}", file=sys.stderr)
+            rows.append(index_row(path, f"b/{i}/{os.path.basename(path)}"))
+        except Fail as e:
+            print(f"skipping {e}", file=sys.stderr)
     rows.sort(key=lambda r: r.get("date", ""), reverse=True)
     return rows
 
 
 def make_handler(bundles):
+    import http.server
+    import mimetypes
+    import re
+
     index = json.dumps(make_index(bundles)).encode()
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -110,10 +166,10 @@ def make_handler(bundles):
         def log_message(self, *a):
             pass
 
-        def _send(self, body, ctype, status=200, extra=None):
+        def _send(self, body, ctype, status=200, extra=None, length=None):
             self.send_response(status)
             self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Length", str(len(body) if length is None else length))
             self.send_header("Cache-Control", "no-cache")
             for k, v in (extra or {}).items():
                 self.send_header(k, v)
@@ -133,9 +189,11 @@ def make_handler(bundles):
                 if a > b:
                     return self._send(b"", ctype, 416, {"Content-Range": f"bytes */{size}"})
                 status, extra["Content-Range"] = 206, f"bytes {a}-{b}/{size}"
+            if self.command == "HEAD":
+                return self._send(b"", ctype, status, extra, length=b - a + 1)
             with open(path, "rb") as f:
                 f.seek(a)
-                self._send(f.read(b - a + 1) if self.command != "HEAD" else b"\0" * (b - a + 1), ctype, status, extra)
+                self._send(f.read(b - a + 1), ctype, status, extra)
 
         def do_GET(self):
             path = self.path.split("?")[0]
@@ -156,11 +214,43 @@ def make_handler(bundles):
 
 
 def cmd_view(args):
-    bundles = find_bundles(args.paths)
-    server = http.server.ThreadingHTTPServer((args.host, args.port), make_handler(bundles))
-    url = f"http://{args.host}:{server.server_address[1]}/"
-    print(f"{len(bundles)} bundle(s) at {url}  (Ctrl-C to stop; drop more .agprof files on the page)", flush=True)
-    if not args.no_browser:
+    import http.server
+
+    paths = list(args.paths)
+    if args.repo:
+        from . import hub
+
+        dest = hub.cache_dir(args.repo)
+        print(f"pulling {args.repo} ...", flush=True)
+        hub.pull(args.repo, dest)
+        paths.append(dest)
+    if not paths:
+        paths = ["."]
+    bundles = find_bundles(paths, must=False)
+    handler = make_handler(bundles)
+    try:
+        server = http.server.ThreadingHTTPServer((args.host, args.port), handler)
+    except OSError as e:
+        if e.errno != errno.EADDRINUSE:
+            raise
+        server = http.server.ThreadingHTTPServer((args.host, 0), handler)
+        print(f"port {args.port} is in use, using {server.server_address[1]} instead")
+    port = server.server_address[1]
+    url = f"http://{args.host}:{port}/"
+    if bundles:
+        print(f"{len(bundles)} run{'s' if len(bundles) != 1 else ''} at {url}")
+    else:
+        print(f"no .agprof bundles under {', '.join(paths)}: the page at {url} opens empty, drop .agprof files on it")
+    remote = bool(os.environ.get("SSH_CONNECTION"))
+    if remote and args.host in ("127.0.0.1", "localhost"):
+        import getpass
+        import socket
+
+        print(f"this is a remote shell. On your own machine run:\n  ssh -N -L {port}:127.0.0.1:{port} {getpass.getuser()}@{socket.getfqdn()}\nthen open {url}")
+    print("Ctrl-C to stop", flush=True)
+    if not args.no_browser and not remote:
+        import webbrowser
+
         try:
             webbrowser.open(url)
         except Exception:  # noqa: BLE001
@@ -168,38 +258,153 @@ def cmd_view(args):
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        pass
+        print()
     return 0
 
 
-def main(argv=None):
-    ap = argparse.ArgumentParser(prog="agprof", description="Profile and view TRL AsyncGRPOTrainer runs.")
-    sub = ap.add_subparsers(dest="command", required=True)
-    p = sub.add_parser("exec", help="run a command so py-spy can attach to its Python processes")
-    p.add_argument("cmd", nargs=argparse.REMAINDER)
-    p.set_defaults(fn=cmd_exec)
-    p = sub.add_parser("build", help="capture directory -> .agprof bundle")
-    p.add_argument("capture_dir")
-    p.add_argument("-o", "--out")
-    p.add_argument("--name")
+# ------------------------------------------------------------------------------------------------------------------ hub
+def cmd_push(args):
+    from . import hub
+
+    bundles = find_bundles(args.bundles)
+    rows = hub.push(bundles, args.repo, private=not args.public, path_in_repo=args.path_in_repo)
+    print(f"pushed {len(bundles)} bundle{'s' if len(bundles) != 1 else ''} to https://huggingface.co/datasets/{args.repo} ({len(rows)} in its index)")
+    print(f"look at them from anywhere with: agprof view --repo {args.repo}")
+    return 0
+
+
+def cmd_pull(args):
+    from . import hub
+
+    dest = args.dest or args.repo.split("/")[-1]
+    hub.pull(args.repo, dest)
+    n = len(find_bundles([dest], must=False))
+    print(f"{n} bundle{'s' if n != 1 else ''} in {dest.rstrip('/')}/ (agprof view {dest})")
+    return 0
+
+
+# ------------------------------------------------------------------------------------------------------------- annotate
+def cmd_annotate(args):
+    from .bundlefile import annotate_bundle, read_findings
+
+    current = read_findings(args.bundle)
+    if args.show:
+        if current is None:
+            print(f"{args.bundle}: no findings")
+        else:
+            print(json.dumps(current, indent=2, ensure_ascii=False))
+        return 0
+    if args.findings is None and args.label is None and args.tag is None:
+        _fail("give a findings JSON file, or --label / --tag, or --show")
+    if args.findings is not None:
+        try:
+            with open(args.findings) as f:
+                findings = json.load(f)
+        except FileNotFoundError:
+            _fail(f"{args.findings}: no such file")
+        except json.JSONDecodeError as e:
+            _fail(f"{args.findings}: not valid JSON ({e})")
+    else:
+        findings = dict(current or {})
+    if args.label is not None:
+        findings["label"] = args.label
+    if args.tag is not None:
+        findings["tag"] = args.tag
+    m = annotate_bundle(args.bundle, findings)
+    print(f"{args.bundle}: label {m['summary']['label']!r}, tag {m['summary']['tag']!r}, {len(findings.get('items') or [])} finding(s)")
+    return 0
+
+
+# ----------------------------------------------------------------------------------------------------------------- main
+def parser():
+    ap = argparse.ArgumentParser(prog="agprof", description="Profile TRL AsyncGRPOTrainer runs and look at where the time goes.")
+    sub = ap.add_subparsers(dest="command", metavar="COMMAND")
+
+    def add(name, fn, help, epilog):
+        p = sub.add_parser(name, help=help, description=help[0].upper() + help[1:] + ".", epilog=epilog,
+                           formatter_class=argparse.RawDescriptionHelpFormatter)  # fmt: skip
+        p.set_defaults(fn=fn)
+        return p
+
+    p = add("view", cmd_view, "open the viewer on bundles from disk or from a Hub dataset repo",
+            "examples:\n  agprof view                      every .agprof under the current directory\n  agprof view runs/ a.agprof\n"
+            "  agprof view --repo me/profiles   bundles pushed with `agprof push`\n\nThe page is served from this machine only. "
+            "Over SSH the command prints the `ssh -L` line to reach it.\nMore files can be dropped on the page.")  # fmt: skip
+    p.add_argument("paths", nargs="*", metavar="PATH", help="bundles or directories to search (default: the current directory)")
+    p.add_argument("--repo", metavar="USER/NAME", help="also show the bundles of this Hub dataset repo (needs the [hub] extra)")
+    p.add_argument("--port", type=int, default=8123, help="port to serve on (default 8123; another one is picked if it is taken)")
+    p.add_argument("--host", default="127.0.0.1", help="address to bind (default 127.0.0.1: this machine only)")
+    p.add_argument("--no-browser", action="store_true", help="do not try to open a browser")
+
+    p = add("ls", cmd_ls, "one line of headline numbers per bundle",
+            "example:\n  agprof ls runs/\n\nNumbers are over each run's steady window: mean step time, share of time the trainer\n"
+            "computes and waits for rollouts, share of generated tokens dropped as stale, generated tokens/s,\ntrained samples/min.")  # fmt: skip
+    p.add_argument("paths", nargs="*", default=["."], metavar="PATH", help="bundles or directories (default: the current directory)")
+
+    p = add("check", cmd_check, "validate bundles and list what was not captured",
+            "example:\n  agprof check runs/my-run.agprof\n\nExit code 1 if a bundle is corrupt or misleading. Notes list interrupted captures,\n"
+            "hooks that did not attach, missing CPU stacks, and signals with many missing samples.")  # fmt: skip
+    p.add_argument("paths", nargs="+", metavar="PATH", help="bundles or directories")
+
+    p = add("push", cmd_push, "upload bundles to a Hub dataset repo and update its index.json",
+            "example:\n  agprof push runs/*.agprof --repo me/asyncgrpo-profiles\n\nThe repo is created private if it does not exist. "
+            "Needs the [hub] extra and a Hub login\n(`hf auth login` or HF_TOKEN).")  # fmt: skip
+    p.add_argument("bundles", nargs="+", metavar="BUNDLE", help="bundles or directories")
+    p.add_argument("--repo", required=True, metavar="USER/NAME", help="dataset repo to push to")
+    vis = p.add_mutually_exclusive_group()
+    vis.add_argument("--private", action="store_true", help="create the repo private (the default)")
+    vis.add_argument("--public", action="store_true", help="create the repo public (an existing repo keeps its visibility)")
+    p.add_argument("--path-in-repo", default="runs/", metavar="DIR", help="folder in the repo for the bundles (default runs/)")
+
+    p = add("pull", cmd_pull, "download the bundles of a Hub dataset repo",
+            "example:\n  agprof pull --repo me/asyncgrpo-profiles runs/\n  agprof view runs/")  # fmt: skip
+    p.add_argument("dest", nargs="?", metavar="DEST", help="directory to download into (default: the repo's name)")
+    p.add_argument("--repo", required=True, metavar="USER/NAME", help="dataset repo to pull from")
+
+    p = add("annotate", cmd_annotate, "attach written findings, a label or a tag to a bundle",
+            'examples:\n  agprof annotate a.agprof findings.json\n  agprof annotate a.agprof --label "8 GPUs, DP=6" --tag fix\n'
+            "  agprof annotate a.agprof --show\n\nfindings.json:\n  {\"label\": \"...\", \"tag\": \"...\", \"intro\": \"...\",\n"
+            "   \"items\": [{\"h\": \"heading\", \"p\": \"text\", \"btn\": \"button text\",\n"
+            "              \"go\": {\"steps\": [a, b], \"layer\": \"blocking\", \"node\": \"sync\"}}]}\n\n"
+            "The viewer shows the items as the ranked findings and the label and tag in the run list.\nThe bundle is rewritten in place.")  # fmt: skip
+    p.add_argument("bundle", metavar="BUNDLE")
+    p.add_argument("findings", nargs="?", metavar="FINDINGS.json", help="findings to attach (replaces what the bundle has)")
+    p.add_argument("--label", help="name shown in the run list (kept with the bundle's other findings)")
+    p.add_argument("--tag", help="short tag shown next to the label, e.g. baseline, fix")
+    p.add_argument("--show", action="store_true", help="print the bundle's findings and change nothing")
+
+    p = add("exec", cmd_exec, "run a command so py-spy can attach to its Python processes",
+            "example:\n  agprof exec -- vllm serve MODEL --port 8000\n\nOnly adds a directory to PYTHONPATH and runs the command. "
+            "Use it to start vLLM when you\nprofile with pyspy=Steps(...); without it everything else is still captured.")  # fmt: skip
+    p.add_argument("cmd", nargs=argparse.REMAINDER, metavar="-- COMMAND")
+
+    p = add("build", cmd_build, "turn a capture directory into a .agprof bundle",
+            "example:\n  agprof build profiles/my-run\n\nprofile() runs this when training ends. Run it by hand on a capture "
+            "whose run was\ninterrupted. A findings.json in the capture directory is attached. Needs numpy ([capture] extra).")  # fmt: skip
+    p.add_argument("capture_dir", metavar="CAPTURE_DIR")
+    p.add_argument("-o", "--out", metavar="FILE", help="bundle to write (default CAPTURE_DIR.agprof)")
+    p.add_argument("--name", help="run name (default: the one in the capture)")
     p.add_argument("--json", action="store_true", help="also write the run as one JSON file")
-    p.add_argument("--summary", help="write the builder's summary numbers to this JSON file")
-    p.set_defaults(fn=cmd_build)
-    p = sub.add_parser("check", help="validate bundles")
-    p.add_argument("paths", nargs="+")
-    p.set_defaults(fn=cmd_check)
-    p = sub.add_parser("ls", help="one line per bundle")
-    p.add_argument("paths", nargs="+")
-    p.set_defaults(fn=cmd_ls)
-    p = sub.add_parser("view", help="local viewer")
-    p.add_argument("paths", nargs="*", default=["."])
-    p.add_argument("--port", type=int, default=0)
-    p.add_argument("--host", default="127.0.0.1")
-    p.add_argument("--no-browser", action="store_true")
-    p.set_defaults(fn=cmd_view)
-    args = ap.parse_args(argv)
-    sys.exit(args.fn(args) or 0)
+    p.add_argument("--summary", metavar="FILE", help="write the builder's summary numbers to this JSON file")
+    return ap
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if not argv:
+        print(OVERVIEW, end="")
+        return 0
+    args = parser().parse_args(argv)
+    from .bundlefile import Fail
+
+    try:
+        return args.fn(args) or 0
+    except Fail as e:
+        print(f"agprof: {e}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

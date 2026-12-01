@@ -13,10 +13,10 @@ import zipfile
 
 import numpy as np
 
+from ..bundlefile import FORMAT, check_bundle, read_manifest  # noqa: F401
 from .legacy import build_run
 
 
-FORMAT = 1
 BUCKETS = 4096
 INT_NONE = -(2**31)
 DTYPES = {"f64": "<f8", "f32": "<f4", "i32": "<i4", "u32": "<u4", "u8": "u1"}
@@ -368,68 +368,3 @@ def build_bundle(capture_dir, path=None, name=None, findings=None, also_json=Fal
             f.write(dumps(run))
     manifest = write_bundle(run, path, findings)
     return path, manifest, summ
-
-
-# ----------------------------------------------------------------------------------------------------------------- read
-def read_manifest(path):
-    with zipfile.ZipFile(path) as z:
-        return json.loads(z.read("manifest.json"))
-
-
-def check_bundle(path):
-    """Validate a bundle. Returns (problems, notes): problems make the bundle unusable or misleading, notes inform."""
-    problems, notes = [], []
-    with zipfile.ZipFile(path) as z:
-        bad = z.testzip()
-        if bad:
-            problems.append(f"corrupt entry {bad}")
-        names = set(z.namelist())
-        if "manifest.json" not in names:
-            return ["no manifest.json"], notes
-        m = json.loads(z.read("manifest.json"))
-        if m.get("format") != FORMAT:
-            problems.append(f"format {m.get('format')}, this tool reads {FORMAT}")
-        for info in z.infolist():
-            if info.file_size > 64 << 20:
-                problems.append(f"{info.filename} is {info.file_size >> 20} MB (limit 64)")
-        if "manifest.json" in names and z.getinfo("manifest.json").file_size > 200_000:
-            notes.append(f"manifest is {z.getinfo('manifest.json').file_size // 1000} KB (target under 50)")
-        S = m["sections"]
-        for sec in ("spans", "requests", "series"):
-            if sec not in S:
-                notes.append(f"section {sec}: not captured")
-                continue
-            rows = 0
-            for c in S[sec]["chunks"]:
-                if c["entry"] not in names:
-                    problems.append(f"missing entry {c['entry']}")
-                    continue
-                t = unpack(z.read(c["entry"]), S[sec]["cols"], c["rows"])
-                rows += c["rows"]
-                first = t[S[sec]["cols"][0]["name"]]
-                if len(first) > 1 and np.any(np.diff(first) < 0):
-                    problems.append(f"{c['entry']}: rows not sorted by time")
-                if sec == "series":
-                    for col in S[sec]["cols"][1:]:
-                        frac = float(np.mean(np.isnan(t[col["name"]]))) if c["rows"] else 0.0
-                        if frac > 0.2:
-                            notes.append(f"series {col['name']}: {frac:.0%} of samples missing")
-            notes.append(f"section {sec}: {rows} rows in {len(S[sec]['chunks'])} chunk(s)")
-        for sec in ("overview", "steps", "kernels"):
-            if sec in S and S[sec]["entry"] not in names:
-                problems.append(f"missing entry {S[sec]['entry']}")
-        for proc, f in (S.get("flames") or {}).items():
-            if f["entry"] not in names:
-                problems.append(f"missing entry {f['entry']}")
-        cap = m["capture"]
-        if cap.get("complete") is False:
-            notes.append("capture is incomplete (the run was interrupted)")
-        for hook, state in (cap.get("hooks") or {}).items():
-            notes.append(f"hook {hook}: {state}")
-        for sec, err in (cap.get("build_problems") or {}).items():
-            problems.append(f"section {sec} failed to build: {err}")
-        fl = cap["collectors"].get("flames")
-        if fl:
-            notes.append(f"flames: {json.dumps(fl)[:300]}")
-        notes.append(f"kernels: {cap['collectors']['kernels']}; hook errors: {cap.get('hook_errors')}")
-    return problems, notes
