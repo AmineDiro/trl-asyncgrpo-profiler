@@ -233,6 +233,8 @@ A vertical band of the same colour in the right chart is a wave of requests that
 
 **Wall-time flame**, **CPU stacks**, **Resources**: as for the trainer, for the rollout child process. The Resources tab adds loopback traffic.
 
+**Tools**: present when the run recorded tool calls. See [Tool calls](#tool-calls).
+
 ### Rollout queue
 
 **Depth and staleness.** Queue depth and requests in flight over the window. Red shading on the depth chart marks trainer rank 0 waiting for data. Depth near zero while the trainer waits means generation is the limit; a queue that stays deep means the trainer is.
@@ -268,6 +270,58 @@ A vertical band of the same colour in the right chart is a wave of requests that
 Every lane's wall time in the window side by side, as one flame. Click a block to zoom in.
 
 ![Whole system](../figures/drill-system.png)
+
+## Tool calls
+
+These parts appear only when the run recorded tool calls: TRL's stock tool calling records them by itself, and code that runs its own episode records them with `tool_span()` (see [TOOLS.md](TOOLS.md)). A tool call has two phases. **Waiting**: from the moment the rollout asks for the call until it starts running, for example while it queues for a slot in a pool. **Running**: the call itself.
+
+The screenshots in this section are from a text-to-SQL run on BIRD databases: Qwen3.5-9B, 4 GPUs (2 vLLM engines, 2 trainer ranks, LoRA), 256 rollouts at once, 30 steps. Each rollout is up to 6 generation turns with a SQLite tool between them, then a graded answer. Tool calls, gold queries and grading share a pool of 16 slots. They are regenerated with `tools/figures_tools.py`.
+
+### The tool calls lane
+
+![Tool calls lane](../figures/tools-lane.png)
+
+On the timeline, under "rollouts running":
+
+- **Red strip**: calls waiting. Darker means more of them; the label gives the largest number seen.
+- **Green area**: pool slots in use, against the pool size (dashed line) when the code declared one with `set_tool_limit()`. Without a declared size the area is scaled to its own maximum.
+- A call can hold more than one slot (the `slots` attribute). The hover card says so when it happens.
+
+What a problem looks like: a dark red strip over a green area that sits at the ceiling means the pool is the limit. A dark red strip over a green area that is full while only one call runs is one call holding the whole pool: in the run above, a grading retry that takes all 16 slots. Above it, "rollouts running" stays full (the rollouts are alive, waiting on their tool), the vLLM lanes empty out, and the trainer lane turns red (waiting for data).
+
+A second thin lane, **failed requests**, has one red tick per HTTP attempt to vLLM that failed and was retried by the rollout worker. TRL retries these inside its request helper, so they do not show up as failed requests anywhere else.
+
+### Rollout worker → Tools
+
+**Overview.** Where rollout wall time goes in the window (generating, waiting for a tool slot, running tools, other), then one row per tool with its call count, failures, and the median, 90th percentile and maximum of both phases. "Calls over time" draws each call as a bar, hatched while waiting and solid while running. "Slowest rollouts" splits the longest rollouts the same way; click one to open it.
+
+![Tools overview](../figures/tools-overview.png)
+
+**Tool time flame.** The wall seconds of every call in the window, summed: tool → waiting or running → database → query shape (the query with its literals removed). The levels below the phase come from the attributes the instrumented code passes (`db`, `fp`); without them the last level is the outcome. Hover a block for its seconds, number of calls, mean and longest call. This is elapsed time, not CPU time: 16 calls waiting for one second count as 16 seconds.
+
+![Tool time flame](../figures/tools-flame.png)
+
+**CPU stacks in tool code.** The py-spy samples of the rollout worker and its threads, cut down to the stacks that pass through tool code (the frames named in `profile(tool_frames=[...])`); each stack starts at its first tool frame. This is what the tools do while they run. "Whole process" shows every stack. "with native frames" switches to the second sampler (`AGPROF_PYSPY_NATIVE=1`), which also unwinds C code, at 20 Hz. Frames of a stripped binary show as addresses.
+
+![CPU stacks in tool code](../figures/tools-cpu.png)
+
+**Calls.** One row per call: when it was asked for, tool, database, time waited, time run, outcome, rollout and group, the generation turn it followed, rows returned, and the query. Click a column to sort, use the two filters to narrow by tool and outcome, click the query to read it in full. A click anywhere else on a row moves the timeline to that call and outlines it on the tool calls lane. The table shows the first 200 calls by the current sort.
+
+![Calls](../figures/tools-calls.png)
+
+**One rollout.** One episode from start to finish: its generation turns and its tool calls on a small gantt (hatched = waiting), then the same as a list. It opens on the longest rollout of the window; type an id, step with previous and next, or come from "Slowest rollouts".
+
+![One rollout](../figures/tools-rollout.png)
+
+### Reading it
+
+| You see | It means |
+|---|---|
+| "waiting for a tool slot" is a large share of rollout time, the green area is at the ceiling | The pool is too small for the number of rollouts, or a few slow calls occupy it. Sort Calls by "Ran" to find them. |
+| Long waits while one call runs and holds every slot | An exclusive call drains the pool. Every other call waits for it to collect the slots and then to finish. |
+| "running tools" is the large share | The tools themselves are slow. The tool time flame says which tool, database and query shape; the CPU stacks say what the code does. |
+| Many calls with outcome `error` or `timeout` | Filter Calls by outcome. Errors returned to the model are normal in tool use; timeouts hold a slot for the whole timeout. |
+| vLLM lanes empty while "rollouts running" is full | Rollouts are alive but not generating: check the tool calls lane at that moment. |
 
 ## About this run
 
