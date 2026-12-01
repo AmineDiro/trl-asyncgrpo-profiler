@@ -2,29 +2,37 @@
 Automatic capture in the rollout child: what a rollout does between generation requests, recorded without any call
 to `tool_span` in the user's code.
 
-While a capture is active these are patched in the rollout child (and only there):
+While a capture is active these are patched in the rollout child (and only there), one group per layer:
 
-- `BaseEventLoop.run_in_executor` (so also `asyncio.to_thread`): one tool record per call, named after the function
-  (`module.qualname`), with the time queued for a worker thread and the time running.
-- `asyncio.Semaphore.__init__/acquire/release`, `asyncio.Lock.acquire`, `asyncio.Condition.wait`,
-  `asyncio.Queue.get/put`: waits longer than a threshold inside a rollout become `wait` records; semaphores remember
+- `threads`: `BaseEventLoop.run_in_executor` (so also `asyncio.to_thread`). One tool record per call, named after the
+  function (`module.qualname`), with the time queued for a worker thread and the time running. An executor that is
+  not a thread pool gets the function unchanged and one record from submit to done.
+- `waits`: `asyncio.Semaphore.__init__/acquire/release`, `asyncio.Lock.__init__/acquire`, `asyncio.Condition.wait`,
+  `asyncio.Queue.get/put`. Waits longer than a threshold inside a rollout become `wait` records; semaphores remember
   where they were created and how many permits they started with; each task's held permits are tracked, so a thread
   call started while holding permits is attributed to that semaphore as its pool (`pool`, `slots`), and the wait for
-  the permits counts as the call's waiting time.
-- `aiohttp.ClientSession._request` and `httpx.AsyncClient.send`: one record per request to a host other than the vLLM
-  server.
-- `asyncio.create_subprocess_exec/shell`: one record per subprocess, until it exits.
-- a heartbeat task measures how late the event loop wakes it up (loop lag).
+  those permits counts as the call's waiting time.
+- `lag`: a heartbeat task writes a `lag` record each time the event loop wakes it late.
+- `http` (opt-in): `aiohttp.ClientSession._request` and `httpx.AsyncClient.send`, one record per request to a host
+  other than the vLLM server.
+- `subprocess` (opt-in): `asyncio.create_subprocess_exec/shell`, one record per subprocess, until it exits.
+- `wrap` (opt-in): the reward functions and the environments' `reset` / `get_reward` handed to the trainer.
 
-Records made while a manual `tool_span` is open in the same context are skipped (and counted), so a hand-instrumented
-call is not counted twice. Everything is restored by `restore()`.
+Rules every hook follows: the wrapped call runs exactly once, with its own arguments, return value and exceptions;
+the bookkeeping around it sits in `try/except` and can only add to an error counter; with no capture active the
+wrappers pass straight through. Records made while a manual `tool_span` is open in the same context are skipped (and
+counted). `restore()` puts back every attribute that is still the one installed here.
 """
 
 import asyncio
+import concurrent.futures
 import contextvars
 import functools
+import inspect
 import os
+import re
 import sys
+import threading
 import time
 import weakref
 from urllib.parse import urlparse
@@ -32,28 +40,52 @@ from urllib.parse import urlparse
 from . import tools as T
 
 
-LAYERS = ("threads", "waits", "http", "subprocess", "wrap", "lag")
+LAYERS = ("threads", "waits", "lag", "http", "subprocess", "wrap")
+DEFAULT_LAYERS = ("threads", "waits", "lag")  # what `auto=True` turns on: the layers that have run under TRL
 WAIT_THRESHOLD_S = 0.005
+LAG_THRESHOLD_S = 0.05
 MAX_RECORDS_PER_S = 500  # per record name (function, wait site, host): one hot name cannot crowd out the others
+MAX_RECORDS_PER_S_TOTAL = 2000  # over all automatic records
+MAX_NAMES = 4096  # rate-cap buckets kept; beyond this the table is emptied
+ENV_METHODS = ("reset", "get_reward")  # the environment methods TRL calls by name; the others are tools
 
 _STATE = None
 _HERE = os.path.dirname(os.path.abspath(__file__))
+_TL = threading.local()  # .covered: the call running in this thread is already being recorded by the thread layer
+
+
+def resolve_layers(auto):
+    """`profile(auto=...)` to a tuple of layer names. True: the default layers. False or None: none. A list of names,
+    or a dict `{layer: bool}` applied on top of the defaults. Unknown names raise."""
+    if auto is True:
+        return DEFAULT_LAYERS
+    if auto is False or auto is None:
+        return ()
+    if isinstance(auto, str):
+        raise ValueError(f"auto={auto!r}: pass a list of layer names, for example auto=[{auto!r}]. Layers: {', '.join(LAYERS)}")
+    names = list(auto)
+    unknown = [k for k in names if k not in LAYERS]
+    if unknown:
+        raise ValueError(f"unknown automatic capture layer(s) {unknown}. Layers: {', '.join(LAYERS)}")
+    if isinstance(auto, dict):
+        return tuple(k for k in LAYERS if auto.get(k, k in DEFAULT_LAYERS))
+    return tuple(k for k in LAYERS if k in names)
 
 
 class _State:
     def __init__(self, layers, vllm_url):
         self.layers = set(layers)
-        self.vllm = urlparse(vllm_url).netloc if vllm_url else None
-        self.undo = []
-        self.tasks = weakref.WeakKeyDictionary()  # task -> {"held": {id(sem): count}, "sem": {id: sem}, "wait_t0": t}
-        self.cost_s = 0.0  # time spent in the wrappers' own bookkeeping
+        self.vllm = _host_key(vllm_url) if vllm_url else None
+        self.undo = []  # (object, attribute, original, ours)
+        self.tasks = weakref.WeakKeyDictionary()  # task -> {id(sem): [sem, permits held, t asked, waited, used]}
+        self.cost_s = 0.0  # time spent in the hooks' own bookkeeping
         self.counts = {"thread_calls": 0, "acquires": 0, "waits": 0, "http": 0, "subprocess": 0, "wrapped_calls": 0,
-                       "records": 0, "dropped_rate_cap": 0, "skipped_under_manual_span": 0}  # fmt: skip
+                       "records": 0, "dropped_rate_cap": 0, "dropped_global_cap": 0, "skipped_under_manual_span": 0,
+                       "skipped_trl_tool": 0, "hook_errors": 0, "not_restored": 0}  # fmt: skip
         self.buckets = {}  # record name -> [second, count]
-        self.pools = {}  # id(sem) -> label already announced with tool_limit
+        self.total = [0.0, 0]  # [second, count] over all names
+        self.pools = {}  # pool label -> size already written as a tool_limit record
         self.lag_max = 0.0
-        self.lag_sum = 0.0
-        self.lag_n = 0
         self.status = {}
 
 
@@ -61,17 +93,35 @@ def state():
     return _STATE
 
 
-def _allow(name):
-    """Rate cap: at most MAX_RECORDS_PER_S automatic records per name in any one second; the rest are counted and
-    dropped, so a tight loop of tiny calls cannot flood the log."""
-    st = _STATE
+def _err(st):
+    try:
+        st.counts["hook_errors"] += 1
+        log = T._LOG
+        if log is not None:
+            log.errors += 1
+    except Exception:
+        pass
+
+
+def _allow(st, name):
+    """Rate caps: MAX_RECORDS_PER_S records per name and MAX_RECORDS_PER_S_TOTAL over all names in any one second;
+    the rest are counted and dropped, so a tight loop of tiny calls cannot flood the log."""
     now = time.time()
+    tot = st.total
+    if now - tot[0] >= 1.0:
+        tot[0], tot[1] = now, 0
     b = st.buckets.get(name)
     if b is None or now - b[0] >= 1.0:
+        if b is None and len(st.buckets) >= MAX_NAMES:
+            st.buckets.clear()
         b = st.buckets[name] = [now, 0]
     b[1] += 1
     if b[1] > MAX_RECORDS_PER_S:
         st.counts["dropped_rate_cap"] += 1
+        return False
+    tot[1] += 1
+    if tot[1] > MAX_RECORDS_PER_S_TOTAL:
+        st.counts["dropped_global_cap"] += 1
         return False
     st.counts["records"] += 1
     return True
@@ -91,8 +141,8 @@ def _site(depth):
     return "?"
 
 
-def name_of(func):
-    """`module.qualname` of what a callable really runs: looks through functools.partial and Context.run."""
+def _unwrap(func):
+    """What a callable really runs: looks through functools.partial and Context.run."""
     f = func
     for _ in range(8):
         if isinstance(f, functools.partial):
@@ -101,47 +151,31 @@ def name_of(func):
                 f = f.args[0]
             else:
                 f = inner
-        elif hasattr(f, "__wrapped__") and not hasattr(f, "__qualname__"):
-            f = f.__wrapped__
         else:
             break
+    return f
+
+
+def name_of(func):
+    """`module.qualname` of what a callable really runs."""
+    f = _unwrap(func)
     mod = getattr(f, "__module__", None) or ""
     qn = getattr(f, "__qualname__", None) or getattr(f, "__name__", None) or type(f).__name__
     return f"{mod}.{qn}" if mod and mod != "builtins" else qn
 
 
-def _task_state():
+def is_async_callable(fn):
+    """Whether calling `fn` returns a coroutine: a coroutine function, a partial of one, or an instance whose
+    `__call__` is one (the forms TRL accepts for reward functions)."""
+    f = _unwrap(fn)
+    return inspect.iscoroutinefunction(f) or inspect.iscoroutinefunction(getattr(f, "__call__", None))
+
+
+def _cur_task():
     try:
-        task = asyncio.current_task()
+        return asyncio.current_task()
     except RuntimeError:
         return None
-    if task is None:
-        return None
-    st = _STATE.tasks.get(task)
-    if st is None:
-        st = _STATE.tasks[task] = {"held": {}, "sem": {}, "wait_t0": None}
-    return st
-
-
-def _sem_label(sem):
-    n = getattr(sem, "_ag_n", None)
-    return f"Semaphore({n if n is not None else '?'}) created at {getattr(sem, '_ag_site', '?')}"
-
-
-def _pool_of(ts):
-    """The semaphore this task holds most permits of, as (label, permits held, initial permits), or None."""
-    if not ts or not ts["held"]:
-        return None
-    key = max(ts["held"], key=ts["held"].get)
-    sem = ts["sem"].get(key)
-    if sem is None:
-        return None
-    label = _sem_label(sem)
-    st = _STATE
-    if key not in st.pools and getattr(sem, "_ag_n", None):
-        st.pools[key] = label
-        T._LOG.rec("tool_limit", pool=label, n=int(sem._ag_n), t=time.time(), auto=True)
-    return label, ts["held"][key], getattr(sem, "_ag_n", None)
 
 
 def _ctx():
@@ -149,11 +183,40 @@ def _ctx():
     return T.rollout_of.get(), T.group_of.get(), (len(reqs) if reqs is not None else None)
 
 
-def _emit_tool(name, tq, t0, t1, ok, ctx, attrs):
-    T._covered()
-    if not _allow(name):
+def _sem_label(sem):
+    n = getattr(sem, "_ag_n", None)
+    return f"Semaphore({n if n is not None else '?'}) created at {getattr(sem, '_ag_site', '?')}"
+
+
+def _sem_pool(st, attrs):
+    """If the current task holds semaphore permits, make the semaphore it holds most permits of the call's pool.
+    Returns the time the task asked for those permits when it had to wait for them and no call has used that wait
+    yet, else None."""
+    task = _cur_task()
+    held = st.tasks.get(task) if task is not None else None
+    if not held:
+        return None
+    e = max(held.values(), key=lambda e: e[1])
+    sem = e[0]
+    label = _sem_label(sem)
+    n = getattr(sem, "_ag_n", None)
+    if n and st.pools.get(label) != n:
+        st.pools[label] = n
+        T._LOG.rec("tool_limit", pool=label, n=int(n), t=time.time(), auto=True)
+    attrs["pool"], attrs["slots"] = label, e[1]
+    first, e[4] = not e[4], True
+    return e[2] if first and e[3] else None
+
+
+def _emit(st, name, tq, t0, t1, ok, ctx, attrs, cov):
+    """One automatic record. `cov`: the cover marker of the call it was made under, read when the call started."""
+    log = T._LOG
+    if log is None:
         return
-    T._LOG.rec("tool", name=name, tq=tq, t0=t0, t1=t1, ok=bool(ok), ro=ctx[0], g=ctx[1], turn=ctx[2], a=attrs)
+    T.cover_note(cov, attrs, tq, t0)
+    if not _allow(st, name):
+        return
+    log.rec("tool", name=name, tq=tq, t0=t0, t1=t1, ok=bool(ok), ro=ctx[0], g=ctx[1], turn=ctx[2], a=attrs)
 
 
 def _active():
@@ -163,85 +226,161 @@ def _active():
 def _patch(obj, attr, new):
     old = getattr(obj, attr)
     setattr(obj, attr, new)
-    _STATE.undo.append((obj, attr, old))
+    _STATE.undo.append((obj, attr, old, new))
     return old
 
 
 # ------------------------------------------------------------------------------------------------- threads
 SKIP_THREAD_NAMES = ("socket.getaddrinfo", "socket.getnameinfo")
+_NO_SPLIT = [None, None]  # executors that are not thread pools: no start time, the whole call counts as running
+
+
+def _thread_plan(st, func):
+    """None when the call is not recorded here, else what the done callback needs."""
+    c0 = time.perf_counter()
+    inner = _unwrap(func)
+    if getattr(inner, "_ag_tool", False):
+        # TRL handing a tool to its thread pool: that call is recorded by the wrapper around the tool
+        st.counts["skipped_trl_tool"] += 1
+        return None
+    name = name_of(inner)
+    if name in SKIP_THREAD_NAMES:
+        return None
+    if T.manual_open():
+        st.counts["skipped_under_manual_span"] += 1
+        return None
+    st.counts["thread_calls"] += 1
+    attrs = {"src": "thread"}
+    wrapped = getattr(inner, "_ag_wrapped", None)  # a reward function or environment method wrapped by the wrap layer
+    if wrapped is not None:
+        name, attrs["src"] = wrapped
+    tq = time.time()
+    asked = _sem_pool(st, attrs)
+    if asked is not None:
+        tq = min(tq, asked)  # the wait for the permits is this call's waiting time
+    st.cost_s += time.perf_counter() - c0
+    return name, attrs, tq, _ctx(), T.cover.get(), wrapped is not None
+
+
+def _thread_done(st, plan, box, fut):
+    try:
+        c0 = time.perf_counter()
+        name, attrs, tq, ctx, cov, _ = plan
+        t1 = box[1] if box[1] is not None else time.time()  # stamped in the worker: no event-loop delay in it
+        t0 = box[0] if box[0] is not None else (tq if box is _NO_SPLIT else t1)
+        cancelled = fut.cancelled()
+        err = None if cancelled else fut.exception()
+        if cancelled:
+            attrs["error"] = "cancelled"
+        elif err is not None:
+            attrs["error"] = f"{type(err).__name__}: {err}"[:200]
+        _emit(st, name, tq, t0, t1, err is None and not cancelled, ctx, attrs, cov)
+        st.cost_s += time.perf_counter() - c0
+    except Exception:
+        _err(st)
 
 
 def _install_threads():
     from asyncio import base_events
 
     orig = base_events.BaseEventLoop.run_in_executor
+    TPE = concurrent.futures.ThreadPoolExecutor
 
     def run_in_executor(self, executor, func, *args):
-        if not _active():
-            return orig(self, executor, func, *args)
         st = _STATE
-        c0 = time.perf_counter()
-        name = name_of(func)
-        if name in SKIP_THREAD_NAMES:
+        if st is None or T._LOG is None:
             return orig(self, executor, func, *args)
-        if T.manual_depth.get() > 0 or getattr(getattr(func, "func", func), "_ag_tool", False):
-            # under a manual span, or TRL handing a tool to its thread pool: that call is recorded where it is wrapped
-            st.counts["skipped_under_manual_span"] += 1
+        plan = None
+        try:
+            plan = _thread_plan(st, func)
+        except Exception:
+            _err(st)
+        if plan is None:
             return orig(self, executor, func, *args)
-        st.counts["thread_calls"] += 1
-        ts = _task_state()
-        pool = _pool_of(ts)
-        tq = time.time()
-        attrs = {"src": "thread"}
-        if T.current_tool.get() is not None:
-            attrs["tool"] = T.current_tool.get()
-        if pool is not None:
-            attrs["pool"], attrs["slots"] = pool[0], pool[1]
-            if ts["wait_t0"] is not None:
-                tq = min(tq, ts["wait_t0"])  # the wait for the permits is this call's waiting time
-        if ts is not None:
-            ts["wait_t0"] = None
-        ctx = _ctx()
-        box = [None]
+        if executor is None or isinstance(executor, TPE):
+            box = [None, None]
+            covered = plan[5]
 
-        def timed(*a):
-            box[0] = time.time()
-            return func(*a)
+            def timed(*a):
+                box[0] = time.time()
+                if covered:
+                    _TL.covered = True
+                try:
+                    return func(*a)
+                finally:
+                    if covered:
+                        _TL.covered = False
+                    box[1] = time.time()
 
-        fut = orig(self, executor, timed, *args)
-
-        def done(f):
-            try:
-                t1 = time.time()
-                err = None if f.cancelled() else f.exception()
-                if err is not None:
-                    attrs["error"] = f"{type(err).__name__}: {err}"[:200]
-                if f.cancelled():
-                    attrs["error"] = "cancelled"
-                _emit_tool(name, tq, box[0] if box[0] is not None else t1, t1, err is None and not f.cancelled(), ctx, attrs)
-            except Exception:
-                T._LOG.errors += 1
-
-        fut.add_done_callback(done)
-        st.cost_s += time.perf_counter() - c0
+            fut = orig(self, executor, timed, *args)
+        else:
+            # a process pool or any other executor: the function must reach it untouched (it may be pickled)
+            box = _NO_SPLIT
+            fut = orig(self, executor, func, *args)
+        try:
+            fut.add_done_callback(functools.partial(_thread_done, st, plan, box))
+        except Exception:
+            _err(st)
         return fut
 
     _patch(base_events.BaseEventLoop, "run_in_executor", run_in_executor)
 
 
 # --------------------------------------------------------------------------------------------------- waits
-def _wait_record(what, obj, t0, waiters, site=None):
-    st = _STATE
-    t1 = time.time()
-    if t1 - t0 < WAIT_THRESHOLD_S or T.rollout_of.get() is None:
-        return
-    st.counts["waits"] += 1
-    site = site or getattr(obj, "_ag_site", None) or "?"
-    if not _allow(what + site):
-        return
-    ctx = _ctx()
-    T._LOG.rec("wait", what=what, site=site, n=getattr(obj, "_ag_n", None),
-               t0=t0, t1=t1, waiters=waiters, ro=ctx[0], g=ctx[1], turn=ctx[2])  # fmt: skip
+def _wait_record(st, what, obj, t0, waiters, by_caller=False):
+    try:
+        t1 = time.time()
+        if t1 - t0 < WAIT_THRESHOLD_S or T.rollout_of.get() is None:
+            return
+        log = T._LOG
+        if log is None:
+            return
+        st.counts["waits"] += 1
+        site = _site(3) if by_caller else getattr(obj, "_ag_site", None) or "?"
+        if not _allow(st, what + site):
+            return
+        ctx = _ctx()
+        log.rec("wait", what=what, site=site, n=getattr(obj, "_ag_n", None), t0=t0, t1=t1, waiters=waiters,
+                ro=ctx[0], g=ctx[1], turn=ctx[2])  # fmt: skip
+    except Exception:
+        _err(st)
+
+
+def _sem_before(st, sem):
+    st.counts["acquires"] += 1
+    return time.time(), sem.locked(), len(getattr(sem, "_waiters", None) or ())
+
+
+def _sem_after(st, sem, pre):
+    c0 = time.perf_counter()
+    t_asked, waited, waiters = pre
+    task = _cur_task()
+    if task is not None:
+        held = st.tasks.get(task)
+        if held is None:
+            held = st.tasks[task] = {}
+        e = held.get(id(sem))
+        if e is None:
+            # the time asked is kept per semaphore, and only for the permits held now: a wait on something else, or
+            # an earlier one, never becomes the waiting time of a call made under this semaphore
+            held[id(sem)] = [sem, 1, t_asked, waited, False]
+        else:
+            e[1] += 1
+            e[3] = e[3] or waited
+    if waited:
+        _wait_record(st, "Semaphore", sem, t_asked, waiters)
+    st.cost_s += time.perf_counter() - c0
+
+
+def _sem_release(st, sem):
+    task = _cur_task()
+    held = st.tasks.get(task) if task is not None else None
+    if held:
+        e = held.get(id(sem))
+        if e is not None:
+            e[1] -= 1
+            if e[1] <= 0:
+                del held[id(sem)]
 
 
 def _install_waits():
@@ -250,46 +389,36 @@ def _install_waits():
 
     def init(self, value=1, *a, **kw):
         sem_init(self, value, *a, **kw)
-        self._ag_n = value
-        self._ag_site = _site(2)
+        try:
+            self._ag_n = value
+            self._ag_site = _site(2)
+        except Exception:
+            pass
 
     async def acquire(self):
-        if not _active():
-            return await sem_acquire(self)
         st = _STATE
-        c0 = time.perf_counter()
-        st.counts["acquires"] += 1
-        ts = _task_state()
-        t0 = time.time()
-        if ts is not None and ts["wait_t0"] is None:
-            ts["wait_t0"] = t0
-        would_wait = self.locked()
-        waiters = len(getattr(self, "_waiters", None) or ())
-        st.cost_s += time.perf_counter() - c0
+        if st is None or T._LOG is None:
+            return await sem_acquire(self)
+        pre = None
+        try:
+            pre = _sem_before(st, self)
+        except Exception:
+            _err(st)
         out = await sem_acquire(self)
-        c0 = time.perf_counter()
-        if ts is not None:
-            key = id(self)
-            ts["held"][key] = ts["held"].get(key, 0) + 1
-            ts["sem"][key] = self
-        if would_wait:
-            _wait_record("Semaphore", self, t0, waiters)
-        st.cost_s += time.perf_counter() - c0
+        if pre is not None:
+            try:
+                _sem_after(st, self, pre)
+            except Exception:
+                _err(st)
         return out
 
     def release(self):
-        if _active():
-            ts = _task_state()
-            if ts is not None:
-                key = id(self)
-                n = ts["held"].get(key, 0)
-                if n <= 1:
-                    ts["held"].pop(key, None)
-                    ts["sem"].pop(key, None)
-                else:
-                    ts["held"][key] = n - 1
-                if not ts["held"]:
-                    ts["wait_t0"] = None
+        st = _STATE
+        if st is not None:
+            try:
+                _sem_release(st, self)
+            except Exception:
+                _err(st)
         return sem_release(self)
 
     _patch(Sem, "__init__", init)
@@ -300,18 +429,19 @@ def _install_waits():
 
     def linit(self, *a, **kw):
         lock_init(self, *a, **kw)
-        self._ag_site = _site(2)
+        try:
+            self._ag_site = _site(2)
+        except Exception:
+            pass
 
     async def lacquire(self):
-        if not _active() or not self.locked():
+        st = _STATE
+        if st is None or T._LOG is None or not self.locked():
             return await lock_acquire(self)
-        ts = _task_state()
         t0 = time.time()
-        if ts is not None and ts["wait_t0"] is None:
-            ts["wait_t0"] = t0
         waiters = len(getattr(self, "_waiters", None) or ())
         out = await lock_acquire(self)
-        _wait_record("Lock", self, t0, waiters)
+        _wait_record(st, "Lock", self, t0, waiters)
         return out
 
     _patch(Lock, "__init__", linit)
@@ -320,11 +450,12 @@ def _install_waits():
     cond_wait = Cond.wait
 
     async def cwait(self):
-        if not _active():
+        st = _STATE
+        if st is None or T._LOG is None:
             return await cond_wait(self)
         t0 = time.time()
         out = await cond_wait(self)
-        _wait_record("Condition", self, t0, len(getattr(self, "_waiters", None) or ()), site=_site(2))
+        _wait_record(st, "Condition", self, t0, len(getattr(self, "_waiters", None) or ()), by_caller=True)
         return out
 
     _patch(Cond, "wait", cwait)
@@ -332,19 +463,21 @@ def _install_waits():
     q_get, q_put = Queue.get, Queue.put
 
     async def get(self):
-        if not _active() or not self.empty():
+        st = _STATE
+        if st is None or T._LOG is None or not self.empty():
             return await q_get(self)
         t0 = time.time()
         out = await q_get(self)
-        _wait_record("Queue.get", self, t0, len(getattr(self, "_getters", None) or ()), site=_site(2))
+        _wait_record(st, "Queue.get", self, t0, len(getattr(self, "_getters", None) or ()), by_caller=True)
         return out
 
     async def put(self, item):
-        if not _active() or not self.full():
+        st = _STATE
+        if st is None or T._LOG is None or not self.full():
             return await q_put(self, item)
         t0 = time.time()
         out = await q_put(self, item)
-        _wait_record("Queue.put", self, t0, len(getattr(self, "_putters", None) or ()), site=_site(2))
+        _wait_record(st, "Queue.put", self, t0, len(getattr(self, "_putters", None) or ()), by_caller=True)
         return out
 
     _patch(Queue, "get", get)
@@ -352,136 +485,212 @@ def _install_waits():
 
 
 # ---------------------------------------------------------------------------------------------------- http
-def _http_name(method, url):
+_ID_SEGMENT = re.compile(r"^(\d+|[0-9a-fA-F]{8,}|[0-9a-fA-F]{8}-[0-9a-fA-F-]{27}|.{40,})$")
+
+
+def _host_key(url):
+    """`host:port` of a URL, with the names of this machine folded into one."""
     u = urlparse(str(url))
-    seg = [s for s in u.path.split("/") if s][:2]
-    return f"http {method} {u.netloc}/{'/'.join(seg)}", u.netloc
+    host = (u.hostname or "").lower()
+    if host in ("127.0.0.1", "0.0.0.0", "::1"):
+        host = "localhost"
+    return f"{host}:{u.port}" if u.port else host
+
+
+def _http_plan(st, method, url):
+    key = _host_key(url)
+    if key == st.vllm:
+        return None
+    if T.manual_open():
+        st.counts["skipped_under_manual_span"] += 1
+        return None
+    st.counts["http"] += 1
+    path = "/".join("{id}" if _ID_SEGMENT.match(s) else s for s in urlparse(str(url)).path.split("/")[:6])
+    # the name has no path: ids in paths would make one name per id, which no rate cap can bound
+    return f"http {str(method).upper()} {key}", {"src": "http", "path": path[:200]}, time.time(), _ctx(), T.cover.get()
+
+
+def _http_done(st, plan, status, exc):
+    try:
+        name, attrs, t0, ctx, cov = plan
+        if exc is not None:
+            attrs["error"] = type(exc).__name__
+        if status is not None:
+            attrs["status"] = status
+        _emit(st, name, t0, t0, time.time(), exc is None and status is not None and status < 400, ctx, attrs, cov)
+    except Exception:
+        _err(st)
+
+
+def _http_wrapper(orig, method_of, url_of, status_attr):
+    async def send(self, *args, **kw):
+        st = _STATE
+        plan = None
+        if st is not None and T._LOG is not None:
+            try:
+                plan = _http_plan(st, method_of(args, kw), url_of(args, kw))
+            except Exception:
+                _err(st)
+        if plan is None:
+            return await orig(self, *args, **kw)
+        try:
+            resp = await orig(self, *args, **kw)
+        except BaseException as e:
+            _http_done(st, plan, None, e)
+            raise
+        _http_done(st, plan, getattr(resp, status_attr, None), None)
+        return resp
+
+    return send
 
 
 def _install_http():
+    ok = False
     try:
         import aiohttp
 
-        orig = aiohttp.ClientSession._request
-
-        async def _request(self, method, str_or_url, **kw):
-            if not _active():
-                return await orig(self, method, str_or_url, **kw)
-            name, host = _http_name(method, str_or_url)
-            if host == _STATE.vllm or T.manual_depth.get() > 0:
-                return await orig(self, method, str_or_url, **kw)
-            _STATE.counts["http"] += 1
-            t0, ctx, ok, attrs = time.time(), _ctx(), False, {"src": "http"}
-            try:
-                resp = await orig(self, method, str_or_url, **kw)
-                attrs["status"] = resp.status
-                ok = resp.status < 400
-                return resp
-            except BaseException as e:
-                attrs["error"] = type(e).__name__
-                raise
-            finally:
-                _emit_tool(name, t0, t0, time.time(), ok, ctx, attrs)
-
-        _patch(aiohttp.ClientSession, "_request", _request)
+        # the record ends when the response headers arrive: the caller reads the body afterwards
+        new = _http_wrapper(aiohttp.ClientSession._request, lambda a, kw: a[0] if a else kw.get("method"),
+                            lambda a, kw: a[1] if len(a) > 1 else kw.get("str_or_url"), "status")  # fmt: skip
+        _patch(aiohttp.ClientSession, "_request", new)
         _STATE.status["http_aiohttp"] = "ok"
+        ok = True
     except Exception as e:  # noqa: BLE001
         _STATE.status["http_aiohttp"] = f"off: {e!r}"
     if "httpx" not in sys.modules:
-        _STATE.status["http_httpx"] = "off: httpx not imported"
-        return
-    try:
-        import httpx
+        _STATE.status["http_httpx"] = "off: httpx was not imported when the rollout loop was built"
+    else:
+        try:
+            import httpx
 
-        osend = httpx.AsyncClient.send
-
-        async def send(self, request, **kw):
-            if not _active():
-                return await osend(self, request, **kw)
-            name, host = _http_name(request.method, request.url)
-            if host == _STATE.vllm or T.manual_depth.get() > 0:
-                return await osend(self, request, **kw)
-            _STATE.counts["http"] += 1
-            t0, ctx, ok, attrs = time.time(), _ctx(), False, {"src": "http"}
-            try:
-                resp = await osend(self, request, **kw)
-                attrs["status"] = resp.status_code
-                ok = resp.status_code < 400
-                return resp
-            except BaseException as e:
-                attrs["error"] = type(e).__name__
-                raise
-            finally:
-                _emit_tool(name, t0, t0, time.time(), ok, ctx, attrs)
-
-        _patch(httpx.AsyncClient, "send", send)
-        _STATE.status["http_httpx"] = "ok"
-    except Exception as e:  # noqa: BLE001
-        _STATE.status["http_httpx"] = f"off: {e!r}"
+            req = lambda a, kw: a[0] if a else kw.get("request")  # noqa: E731
+            new = _http_wrapper(httpx.AsyncClient.send, lambda a, kw: req(a, kw).method, lambda a, kw: req(a, kw).url, "status_code")
+            _patch(httpx.AsyncClient, "send", new)
+            _STATE.status["http_httpx"] = "ok"
+            ok = True
+        except Exception as e:  # noqa: BLE001
+            _STATE.status["http_httpx"] = f"off: {e!r}"
+    _STATE.status["http"] = "ok" if ok else "off: no client patched"
 
 
 # ---------------------------------------------------------------------------------------------- subprocess
+def _subprocess_plan(st, args, kw):
+    if T.manual_open():
+        st.counts["skipped_under_manual_span"] += 1
+        return None
+    st.counts["subprocess"] += 1
+    prog = args[0] if args else kw.get("program", kw.get("cmd", "?"))
+    words = os.fsdecode(prog).split() if isinstance(prog, (str, bytes, os.PathLike)) else []
+    return "subprocess " + (os.path.basename(words[0]) if words else "?"), {"src": "subprocess"}, time.time(), _ctx(), T.cover.get()
+
+
+async def _subprocess_watch(st, plan, proc):
+    try:
+        rc = await proc.wait()
+        name, attrs, t0, ctx, cov = plan
+        attrs["returncode"] = rc
+        _emit(st, name, t0, t0, time.time(), rc == 0, ctx, attrs, cov)
+    except Exception:
+        _err(st)
+
+
 def _install_subprocess():
-    def wrap(orig, name_from):
+    def wrap(orig):
         async def create(*args, **kw):
+            st = _STATE
+            plan = None
+            if st is not None and T._LOG is not None:
+                try:
+                    plan = _subprocess_plan(st, args, kw)
+                except Exception:
+                    _err(st)
             proc = await orig(*args, **kw)
-            if _active() and T.manual_depth.get() == 0:
-                _STATE.counts["subprocess"] += 1
-                t0, ctx = time.time(), _ctx()
-                name = "subprocess " + os.path.basename(str(name_from(args)).split()[0] if args else "?")
-
-                async def watch():
-                    try:
-                        rc = await proc.wait()
-                        _emit_tool(name, t0, t0, time.time(), rc == 0, ctx, {"src": "subprocess", "returncode": rc})
-                    except Exception:
-                        pass
-
-                asyncio.ensure_future(watch())
+            if plan is not None:
+                try:
+                    asyncio.ensure_future(_subprocess_watch(st, plan, proc))  # the record ends when the process exits
+                except Exception:
+                    _err(st)
             return proc
 
         return create
 
-    _patch(asyncio, "create_subprocess_exec", wrap(asyncio.create_subprocess_exec, lambda a: a[0]))
-    _patch(asyncio, "create_subprocess_shell", wrap(asyncio.create_subprocess_shell, lambda a: a[0]))
+    _patch(asyncio, "create_subprocess_exec", wrap(asyncio.create_subprocess_exec))
+    _patch(asyncio, "create_subprocess_shell", wrap(asyncio.create_subprocess_shell))
 
 
 # -------------------------------------------------------------------------------------------- wrap callables
 def timed_callable(fn, name, src="wrap"):
-    """`fn` with one tool record per call. Keeps `fn`'s name and whether it is a coroutine function."""
-    import inspect
-
-    if inspect.iscoroutinefunction(fn):
+    """`fn` with one tool record per call. Keeps `fn`'s name and whether calling it returns a coroutine. A sync
+    callable that the thread layer is already recording (TRL runs sync reward functions and environment methods in
+    threads) is recorded there, under `name`, and not a second time here."""
+    if is_async_callable(fn):
 
         @functools.wraps(fn)
         async def wrapper(*a, **kw):
-            if not _active() or T.manual_depth.get() > 0:
+            st = _STATE
+            if st is None or T._LOG is None or T.manual_open():
                 return await fn(*a, **kw)
-            _STATE.counts["wrapped_calls"] += 1
-            t0, ctx, ok = time.time(), _ctx(), False
+            marker, t0, ctx, cov = None, time.time(), None, None
+            try:
+                st.counts["wrapped_calls"] += 1
+                ctx, cov = _ctx(), T.cover.get()
+                marker = T.new_cover(name)
+                T.cover.set(marker)  # records made inside (thread calls, tool spans) are tied to this call
+            except Exception:
+                _err(st)
+            ok = False
             try:
                 out = await fn(*a, **kw)
                 ok = True
                 return out
             finally:
-                _emit_tool(name, t0, t0, time.time(), ok, ctx, {"src": src})
+                try:
+                    if marker is not None:
+                        T.cover.set(cov)
+                        _emit(st, name, t0, t0, time.time(), ok, ctx, T.cover_attrs(marker, {"src": src}), cov)
+                except Exception:
+                    _err(st)
 
     else:
 
         @functools.wraps(fn)
         def wrapper(*a, **kw):
-            if not _active() or T.manual_depth.get() > 0:
+            st = _STATE
+            if st is None or T._LOG is None or getattr(_TL, "covered", False) or T.manual_open():
                 return fn(*a, **kw)
-            _STATE.counts["wrapped_calls"] += 1
-            t0, ctx, ok = time.time(), _ctx(), False
+            t0, ctx, cov = time.time(), None, None
+            try:
+                st.counts["wrapped_calls"] += 1
+                ctx, cov = _ctx(), T.cover.get()
+            except Exception:
+                _err(st)
+            ok = False
             try:
                 out = fn(*a, **kw)
                 ok = True
                 return out
             finally:
-                _emit_tool(name, t0, t0, time.time(), ok, ctx, {"src": src})
+                try:
+                    if ctx is not None:
+                        _emit(st, name, t0, t0, time.time(), ok, ctx, {"src": src}, cov)
+                except Exception:
+                    _err(st)
 
+        wrapper._ag_wrapped = (name, src)
     return wrapper
+
+
+def _wrap_env(env):
+    for meth in ENV_METHODS:
+        fn = getattr(env, meth, None)
+        if callable(fn) and not hasattr(fn, "_ag_env"):
+            try:
+                new = timed_callable(fn, f"env {type(env).__name__}.{meth}", "env")
+                new._ag_env = True
+                setattr(env, meth, new)
+            except Exception:
+                pass
+    return env
 
 
 def wrap_loop_objects(loop):
@@ -502,19 +711,11 @@ def wrap_loop_objects(loop):
         facs = getattr(loop, "environment_factories", None)
         if facs:
             for key, factory in list(facs.items()):
-
-                def make(factory=factory, key=key):
-                    env = factory()
-                    for meth in ("reset", "step", "get_reward", "close"):
-                        fn = getattr(env, meth, None)
-                        if callable(fn):
-                            try:
-                                setattr(env, meth, timed_callable(fn, f"env {type(env).__name__}.{meth}", "env"))
-                            except Exception:
-                                pass
-                    return env
-
-                facs[key] = make
+                facs[key] = functools.partial(lambda factory, *a, **kw: _wrap_env(factory(*a, **kw)), factory)
+            # the instances TRL built while it probed the environments, before this ran
+            for envs in (getattr(loop, "_environment_pool", None) or {}).values():
+                for env in envs:
+                    _wrap_env(env)
             out["environments"] = f"ok: {len(facs)}"
         else:
             out["environments"] = "off: no environment_factory"
@@ -525,25 +726,22 @@ def wrap_loop_objects(loop):
 
 # ------------------------------------------------------------------------------------------------ loop lag
 async def heartbeat(period=0.1):
-    """How late the event loop wakes a sleeping task: time the loop was blocked by code that did not yield."""
+    """How late the event loop wakes a sleeping task: time the loop was blocked by code that did not yield. Each late
+    wake-up is written as a `lag` record covering the time the loop was blocked."""
     st = _STATE
     while _STATE is st and st is not None:
         t = time.perf_counter()
         await asyncio.sleep(period)
-        lag = max(0.0, time.perf_counter() - t - period)
-        st.lag_max = max(st.lag_max, lag)
-        st.lag_sum += lag
-        st.lag_n += 1
-
-
-def take_lag():
-    """(max, mean) loop lag in seconds since the last call, or (None, None) when the heartbeat has not run."""
-    st = _STATE
-    if st is None or not st.lag_n:
-        return None, None
-    out = (st.lag_max, st.lag_sum / st.lag_n)
-    st.lag_max, st.lag_sum, st.lag_n = 0.0, 0.0, 0
-    return out
+        try:
+            lag = time.perf_counter() - t - period
+            if lag > st.lag_max:
+                st.lag_max = lag
+            log = T._LOG
+            if lag >= LAG_THRESHOLD_S and log is not None:
+                now = time.time()
+                log.rec("lag", t0=now - lag, t1=now)
+        except Exception:
+            _err(st)
 
 
 # ----------------------------------------------------------------------------------------- install/restore
@@ -564,6 +762,8 @@ def install(layers, vllm_url=None):
             _STATE.status.setdefault(layer, "ok")
         except Exception as e:  # noqa: BLE001
             _STATE.status[layer] = f"off: {e!r}"
+    for layer in ("lag", "wrap"):
+        _STATE.status[layer] = "ok" if layer in _STATE.layers else "off"
     return _STATE
 
 
@@ -571,18 +771,25 @@ def summary():
     st = _STATE
     if st is None:
         return None
-    return {"layers": st.status, "counts": dict(st.counts), "cost_s": round(st.cost_s, 4), "wait_threshold_s": WAIT_THRESHOLD_S,
-            "max_records_per_s": MAX_RECORDS_PER_S}  # fmt: skip
+    return {"layers": dict(st.status), "counts": dict(st.counts), "cost_s": round(st.cost_s, 4), "lag_max_s": round(st.lag_max, 4),
+            "wait_threshold_s": WAIT_THRESHOLD_S, "max_records_per_s": MAX_RECORDS_PER_S,
+            "max_records_per_s_total": MAX_RECORDS_PER_S_TOTAL, "t": time.time()}  # fmt: skip
 
 
 def restore():
+    """Put back every attribute that is still the one installed here. One that something else replaced since is left
+    alone and counted: our wrapper under it passes straight through from now on. Returns the state it ended."""
     global _STATE
     st = _STATE
     if st is None:
-        return
-    for obj, attr, old in reversed(st.undo):
+        return None
+    _STATE = None
+    for obj, attr, old, new in reversed(st.undo):
         try:
-            setattr(obj, attr, old)
+            if vars(obj).get(attr) is new:
+                setattr(obj, attr, old)
+            else:
+                st.counts["not_restored"] += 1
         except Exception:
             pass
-    _STATE = None
+    return st

@@ -118,8 +118,9 @@ def profile(trainer, out, *, vllm_url=None, pyspy=None, kernels=None, cuda_sync=
 
     `auto`: automatic capture of what rollouts do between generation requests (thread-pool calls, waits on asyncio
     locks and semaphores, HTTP calls to other hosts, subprocesses, reward functions and environments, event-loop lag),
-    with no change to the user's code. True (default) turns every layer on; pass False, a list of layer names or a
-    dict `{layer: bool}` to choose. Layers: threads, waits, http, subprocess, wrap, lag.
+    with no change to the user's code. True (default) turns on the layers that have run under TRL: threads, waits, lag.
+    http, subprocess and wrap are opt-in by name. Pass False for none, a list of layer names, or a dict
+    `{layer: bool}` applied on top of the defaults. An unknown name raises.
 
     `tool_frames`: substrings of stack frames that belong to tool code (module or function names), used by the viewer to
     filter the rollout worker's CPU stacks down to what tools do.
@@ -128,17 +129,9 @@ def profile(trainer, out, *, vllm_url=None, pyspy=None, kernels=None, cuda_sync=
     also owns the telemetry sidecar and the build.
     """
     out = os.path.abspath(out)
-    from .auto import LAYERS
+    from .auto import resolve_layers
 
-    # auto=True: every layer; False: none; or an iterable of layer names, or a dict {layer: bool}
-    if auto is True:
-        layers = LAYERS
-    elif not auto:
-        layers = ()
-    elif isinstance(auto, dict):
-        layers = tuple(k for k in LAYERS if auto.get(k, True))
-    else:
-        layers = tuple(k for k in LAYERS if k in set(auto))
+    layers = resolve_layers(auto)
     cfg = CaptureConfig(out=out, cuda_sync=cuda_sync, pyspy=pyspy, kernels=kernels, auto=layers,
                         vllm_url=vllm_url or getattr(trainer.args, "vllm_server_base_url", None))
     rank = trainer.accelerator.process_index

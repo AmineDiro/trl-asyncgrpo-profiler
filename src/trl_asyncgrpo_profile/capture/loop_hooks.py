@@ -15,7 +15,6 @@ from .compat import LOOP_NAMES, probe
 from .ptrace import allow_ptrace
 from .spanlog import SpanLog
 from . import auto, tools
-from . import tools as _tools_mod
 from .tools import group_of as _group_of
 from .tools import rollout_of as _rollout_of
 from .tools import turn_reqs as _turn_reqs
@@ -43,7 +42,11 @@ class LoopHooks:
         if layers:
             # before the loop builds its own semaphores and sessions, so they are seen from their creation
             auto.install(layers, getattr(cfg, "vllm_url", None))
-        super().__init__(*args, **kwargs)
+        try:
+            super().__init__(*args, **kwargs)
+        except BaseException:
+            auto.restore()  # the loop was never built: leave nothing patched behind
+            raise
         allow_ptrace()
         self._ag = SpanLog(self._agprof_cfg.out, "rollout")
         self._ag_ids = itertools.count()
@@ -63,12 +66,24 @@ class LoopHooks:
             threading.Thread(target=self._ag_gauges, daemon=True, name="agprof-gauges").start()
         if self._ag_status["stop"] == "ok":
             threading.Thread(target=self._ag_close_at_stop, daemon=True, name="agprof-close").start()
+        if layers:
+            threading.Thread(target=self._ag_auto_counts, daemon=True, name="agprof-auto").start()
+
+    def _ag_auto_counts(self):
+        # The counters of the automatic capture (records, drops, hook errors), every 2 s: the builder keeps the last
+        # one, so they are in the profile also when the child is killed before it can close its log
+        while auto.state() is not None:
+            time.sleep(2.0)
+            summ = auto.summary()
+            if summ is not None:
+                self._ag.rec("auto", **summ)
 
     def _ag_close_at_stop(self):
         while not self._stop_event.is_set():
             time.sleep(0.5)
-        if auto.state() is not None:
-            self._ag.rec("auto", **auto.summary())
+        summ = auto.summary()
+        if summ is not None:
+            self._ag.rec("auto", **summ)
             auto.restore()
         self._ag.close()
         open(f"{self._ag.out}/rollout.done", "w").close()
@@ -88,7 +103,6 @@ class LoopHooks:
                     allowance=self._token_allowance.value,
                     tokens_per_rollout=self._tokens_per_rollout,
                     version=self.model_version,
-                    lag=auto.take_lag() if auto.state() is not None else None,
                 )
             except Exception as e:  # never kill the child over a gauge
                 self._ag.rec("q_err", t=time.time(), err=repr(e))
@@ -96,7 +110,8 @@ class LoopHooks:
 
     async def setup(self):
         await super().setup()
-        if auto.state() is not None and "lag" in auto.state().layers:
+        st = auto.state()
+        if st is not None and "lag" in st.layers:
             import asyncio
 
             self._ag_heartbeat = asyncio.ensure_future(auto.heartbeat())
@@ -171,10 +186,10 @@ class LoopHooks:
     async def _execute_tool_calls(self, tool_calls, tool_dict):
         # Stock tool calling: time every tool by wrapping the callables. Calls of one turn run one after the other,
         # so a call counts as waiting from the end of the previous one (or from now) until its function starts.
-        # A tool that produced records of its own while it ran (a thread-pool call, a manual tool_span) is described
-        # by those, tagged with the tool's name; the wrapper then adds nothing, so no time is counted twice.
+        # The wrapper always writes the call's record. Records made while the tool ran are tied to it through the
+        # cover marker: automatic ones (a thread-pool call) are marked as details of it, and a manual tool_span
+        # takes its place in the totals, so no time is counted twice and none is lost.
         clock = {"free": time.time()}
-        import contextvars
 
         def wrap(name, tool):
             if inspect.iscoroutinefunction(tool):
@@ -182,18 +197,17 @@ class LoopHooks:
                 async def timed(*a, **kw):
                     t0 = time.time()
                     ok = False
-                    marker = [0]
-                    tok_c, tok_t = tools.cover.set(marker), tools.current_tool.set(name)
+                    marker = tools.new_cover(name)
+                    outer = tools.cover.get()
+                    tools.cover.set(marker)
                     try:
                         out = await tool(*a, **kw)
                         ok = True
                         return out
                     finally:
-                        tools.cover.reset(tok_c)
-                        tools.current_tool.reset(tok_t)
+                        tools.cover.set(outer)
                         t1 = time.time()
-                        if not marker[0]:
-                            tools.record_tool(name, min(clock["free"], t0), t0, t1, ok, src="tool")
+                        tools._write(name, min(clock["free"], t0), t0, t1, ok, tools.cover_attrs(marker, {"src": "tool"}), False)
                         clock["free"] = t1
             else:
                 ctx = contextvars.copy_context()  # TRL's run_in_executor does not carry the rollout's context
@@ -202,11 +216,10 @@ class LoopHooks:
                 def timed(*a, **kw):
                     t0 = time.time()
                     ok = False
-                    marker = [0]
+                    marker = tools.new_cover(name)
 
                     def call():
                         tools.cover.set(marker)
-                        tools.current_tool.set(name)
                         return tool(*a, **kw)
 
                     try:
@@ -215,8 +228,7 @@ class LoopHooks:
                         return out
                     finally:
                         t1 = time.time()
-                        if not marker[0]:
-                            ctx.copy().run(tools.record_tool, name, min(clock["free"], t0), t0, t1, ok, src="tool")
+                        ctx.copy().run(tools._write, name, min(clock["free"], t0), t0, t1, ok, tools.cover_attrs(marker, {"src": "tool"}), False)
                         clock["free"] = t1
 
                 timed._ag_tool = True
