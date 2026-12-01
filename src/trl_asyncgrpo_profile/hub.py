@@ -14,14 +14,19 @@ def _hub():
         import huggingface_hub
     except ImportError:
         raise Fail(HINT) from None
-    huggingface_hub.utils.disable_progress_bars()
+    try:
+        from huggingface_hub.utils import disable_progress_bars
+
+        disable_progress_bars()
+    except ImportError:
+        pass
     return huggingface_hub
 
 
 def _explain(e, repo):
     name = type(e).__name__
     if name in ("RepositoryNotFoundError", "GatedRepoError"):
-        return Fail(f"{repo}: no such dataset repo, or no access to it with the current token (hf auth login)")
+        return Fail(f"{repo}: no such repo, or no access to it with the current token (hf auth login)")
     if name in ("LocalTokenNotFoundError",):
         return Fail("not logged in to the Hub: run `hf auth login` or set HF_TOKEN")
     if name in ("HfHubHTTPError", "BadRequestError"):
@@ -55,6 +60,83 @@ def push(bundles, repo, private=True, path_in_repo="runs"):
     except Exception as e:  # noqa: BLE001
         raise _explain(e, repo) from None
     return rows
+
+
+SPACE_README = """---
+title: {title}
+emoji: 🔥
+colorFrom: red
+colorTo: blue
+sdk: static
+pinned: false
+short_description: Profiled AsyncGRPO training runs
+---
+Profiles of TRL AsyncGRPOTrainer runs, captured with trl-asyncgrpo-profile and published with `agprof push --space`.
+"""
+B64 = ".b64.txt"
+
+
+def push_space(bundles, space, private=True, title=None, remove=(), viewer_dir=None):
+    """Publish runs as a static Space: the viewer, each bundle, and an index of every run in the Space, in one commit.
+
+    Bundles are stored as text (base64 of the .agprof, `runs/<name>.agprof.b64.txt`). A static Space serves text files
+    from its own origin but sends binary files through a redirect to the Hub's large-file store on another origin; in
+    a private Space the page cannot count on that hop. The viewer reads the text form whole.
+    """
+    import base64
+    import re
+    import tempfile
+
+    hf = _hub()
+    api = hf.HfApi()
+    new = {f"runs/{os.path.basename(p)}{B64}": p for p in bundles}
+    try:
+        api.create_repo(space, repo_type="space", space_sdk="static", private=private, exist_ok=True)
+        files = api.list_repo_files(space, repo_type="space")
+        rows, ops, removed = [], [], []
+        with tempfile.TemporaryDirectory() as tmp:
+            for f in files:
+                if not f.endswith(".agprof" + B64) or f in new:
+                    continue
+                local = os.path.join(tmp, os.path.basename(f)[: -len(B64)])
+                with open(hf.hf_hub_download(space, f, repo_type="space")) as src, open(local, "wb") as dst:
+                    dst.write(base64.b64decode(src.read()))
+                row = index_row(local, f)
+                if {row.get("name"), row.get("label"), os.path.basename(local), os.path.basename(local)[: -len(".agprof")]} & set(remove):
+                    ops.append(hf.CommitOperationDelete(path_in_repo=f))
+                    removed.append(row.get("name"))
+                else:
+                    rows.append(row)
+            missing = set(remove) - set(removed) if remove else set()
+            if missing and not new:
+                names = ", ".join(sorted(str(r.get("name")) for r in rows)) or "none"
+                raise Fail(f"no run named {', '.join(sorted(missing))} in {space} (runs there: {names})")
+            for f, p in new.items():
+                rows.append(index_row(p, f))
+                with open(p, "rb") as src:
+                    ops.append(hf.CommitOperationAdd(path_in_repo=f, path_or_fileobj=base64.b64encode(src.read())))
+        rows.sort(key=lambda r: r.get("date", ""), reverse=True)
+        if title is None and "README.md" in files:  # keep the title the Space already has
+            with open(hf.hf_hub_download(space, "README.md", repo_type="space")) as f:
+                m = re.search(r"^title: (.+)$", f.read(), re.M)
+            title = m.group(1).strip() if m else None
+        ops.append(hf.CommitOperationAdd(path_in_repo="README.md", path_or_fileobj=SPACE_README.format(title=title or "AsyncGRPO profiles").encode()))
+        ops.append(hf.CommitOperationAdd(path_in_repo="index.json", path_or_fileobj=json.dumps(rows, indent=1).encode()))
+        page = (".html", ".js", ".css")
+        viewer = sorted(n for n in os.listdir(viewer_dir) if n.endswith(page))
+        for name in viewer:
+            ops.append(hf.CommitOperationAdd(path_in_repo=name, path_or_fileobj=os.path.join(viewer_dir, name)))
+        for f in files:  # page files at the root that the viewer no longer has (the Space template's style.css, old scripts)
+            if "/" not in f and f.endswith(page) and f not in viewer:
+                ops.append(hf.CommitOperationDelete(path_in_repo=f))
+        what = [f"add {len(new)} run{'s' if len(new) != 1 else ''}"] if new else []
+        what += [f"remove {len(removed)} run{'s' if len(removed) != 1 else ''}"] if removed else []
+        api.create_commit(space, repo_type="space", operations=ops, commit_message=("Profiles: " + ", ".join(what)) if what else "Refresh the viewer")
+    except Fail:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise _explain(e, space) from None
+    return rows, removed
 
 
 def pull(repo, dest):
