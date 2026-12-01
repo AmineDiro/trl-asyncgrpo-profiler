@@ -4,9 +4,12 @@
 const TOOLCOL = ["--c-score", "--c-fwd", "--c-bwd", "--c-opt", "--c-xfer", "--c-collate", "--c-pause", "--c-gen"];
 const fmtI = (v) => (v == null ? "–" : Math.abs(v) >= 10000 ? fmtN(v) : String(Math.round(v)));
 const toolColor = (i) => cssv(TOOLCOL[i % TOOLCOL.length]);
-const TOOLS = { sub: "overview", sort: "run", desc: true, fName: "", fOut: "", ro: null, cpuAll: false, cpuKey: null, open: new Set() };
+const TOOLS_DEFAULT = () => ({ sub: "overview", sort: "run", desc: true, fName: "", fOut: "", ro: null, cpuAll: false, cpuKey: null, open: new Set(), page: 0, per: 50, jump: null, focus: null, pin: null, sv: null, svMark: null });
+// the place in the Tools tab (sub-tab, page, sort, filters, zoom) is kept while the same run is shown
+let TOOLS = TOOLS_DEFAULT();
 
 function prepTools() {
+  TOOLS = TOOLS_DEFAULT();
   const T = R.tools;
   if (!T || !T.tq?.length) { R.tl = null; return; }
   const n = T.tq.length, A = (i) => (T.attr[i] ? T.attrs[T.attr[i] - 1] || {} : {});
@@ -32,40 +35,57 @@ function toolShare(w0, w1) {
 }
 
 // ---------------------------------------------------------------- timeline lane
-// Upper strip: calls waiting for a slot (darker = more). Lower area: pool slots in use against the pool size.
+// Two bands on one time axis. Bottom band: calls running, on a scale that ends at the pool size, so a full band is a
+// full pool. Above it: calls waiting for a slot, on its own scale (waiting can be many times the pool size, and on one
+// shared scale the running band would be a few pixels). A strip along the top marks a call that takes every slot.
+const LANE = { runH: 24, exH: 6 };
 function drawToolsLane(ctx, X, r, v0, v1, clipL, w) {
   const S = R.series.tools, tl = R.tl; if (!S || !tl) return;
-  const stripH = 14, top = r.y + 14 + stripH + 3, hh = r.y + r.h - 4 - top, base = top + hh;
+  const { T } = tl, sl = slotLayout();
+  const top = r.y + 14 + LANE.exH + 2, base = r.y + r.h - 3, runTop = base - LANE.runH, waitBase = runTop - 3, waitH = waitBase - top;
   const [i0, i1] = idxRange(v0, v1), a = Math.max(0, i0 - 1), b = Math.min(R.st.length, i1 + 1);
-  for (let k = a; k < b - 1; k++) {
-    const v = S.waiting[k]; if (!v) continue;
-    ctx.fillStyle = cssv("--c-wait"); ctx.globalAlpha = 0.2 + 0.8 * Math.min(1, v / tl.maxWait);
-    ctx.fillRect(X(R.st[k]), r.y + 14, Math.max(0.8, X(R.st[k + 1]) - X(R.st[k])), stripH);
+  const area = (arr, y0, hh, max, color) => {
+    let open = false; ctx.beginPath();
+    for (let k = a; k < b; k++) {
+      const v = arr[k];
+      if (v == null) { if (open) { ctx.lineTo(X(R.st[k - 1]), y0); open = false; } continue; }
+      if (!open) { ctx.moveTo(X(R.st[k]), y0); open = true; }
+      ctx.lineTo(X(R.st[k]), y0 - clamp(v / max, 0, 1) * hh);
+      if (k === b - 1) ctx.lineTo(X(R.st[k]), y0);
+    }
+    ctx.fillStyle = color; ctx.fill();
+  };
+  area(S.waiting, waitBase, waitH, tl.maxWait, cssv("--c-wait"));
+  area(S.running, base, LANE.runH, tl.cap, cssv("--c-score"));
+  // the pool size: running cannot go above this line
+  ctx.strokeStyle = cssv("--ink"); ctx.globalAlpha = 0.6; ctx.setLineDash([4, 3]); ctx.beginPath(); ctx.moveTo(clipL, runTop + 0.5); ctx.lineTo(w - 8, runTop + 0.5); ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha = 1;
+  // calls that take every slot: hatched while collecting the slots, solid while running with all of them
+  for (const i of sl.excl) {
+    if (T.t1[i] < v0 || T.tq[i] > v1) continue;
+    const xq = X(T.tq[i]), x0 = X(T.t0[i]), x1 = X(T.t1[i]);
+    ctx.fillStyle = hatch(ctx, cssv("--c-pause")); ctx.fillRect(xq, r.y + 14, Math.max(1, x0 - xq), LANE.exH);
+    ctx.fillStyle = cssv("--c-pause"); ctx.fillRect(x0, r.y + 14, Math.max(1.5, x1 - x0), LANE.exH);
   }
-  ctx.globalAlpha = 1;
-  let open = false;
-  ctx.beginPath();
-  for (let k = a; k < b; k++) {
-    const v = S.slots_held[k];
-    if (v == null) { if (open) { ctx.lineTo(X(R.st[k - 1]), base); open = false; } continue; }
-    if (!open) { ctx.moveTo(X(R.st[k]), base); open = true; }
-    ctx.lineTo(X(R.st[k]), base - clamp(v / tl.cap, 0, 1) * hh);
-    if (k === b - 1) ctx.lineTo(X(R.st[k]), base);
-  }
-  ctx.fillStyle = cssv("--c-score"); ctx.globalAlpha = 0.85; ctx.fill(); ctx.globalAlpha = 1;
-  ctx.strokeStyle = cssv("--ink"); ctx.globalAlpha = 0.55; ctx.setLineDash([4, 3]); ctx.beginPath(); ctx.moveTo(clipL, top + 0.5); ctx.lineTo(w - 8, top + 0.5); ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha = 1;
-  ctx.fillStyle = cssv("--muted"); ctx.font = `11px ${cssv("--font-mono")}`;
-  ctx.fillText(`${tl.limit ? fmtN(tl.limit) + " tool slots" : "tool calls running"} · strip above: calls waiting (up to ${fmtN(tl.maxWait)})`, clipL + 4, r.y + 10);
+  ctx.font = `11px ${cssv("--font-mono")}`; ctx.textBaseline = "alphabetic";
+  ctx.fillStyle = cssv("--muted");
+  ctx.fillText(`waiting for a slot: up to ${fmtI(tl.maxWait)} calls (top of this band)`, clipL + 4, r.y + 10);
+  const lbl = tl.limit ? `${fmtI(tl.limit)} slots` : `max ${fmtI(tl.cap)} running`;
+  ctx.fillStyle = cssv("--ink"); ctx.fillText(lbl, w - 12 - ctx.measureText(lbl).width, runTop - 3);
   const p = TOOLS.pin;
   if (p && p.t1 >= v0 && p.tq <= v1) { ctx.strokeStyle = cssv("--ink"); ctx.lineWidth = 1.5; ctx.strokeRect(X(p.tq), r.y + 13, Math.max(2, X(p.t1) - X(p.tq)), r.h - 15); ctx.lineWidth = 1; }
 }
 function toolsLaneTip(card, t, k) {
   const S = R.series.tools, tl = R.tl; if (!S || !tl) return "";
-  const run = Math.round(S.running[k] ?? NaN), wait = Math.round(S.waiting[k] ?? 0), held = Math.round(S.slots_held[k] ?? 0);
-  if (Number.isNaN(run)) return card(cssv("--soft"), "no tool call recorded here", "");
-  const excl = held > run ? ` One of them holds ${fmtN(held - run + 1)} slots by itself (an exclusive retry), which keeps the others out.` : "";
-  if (wait > 0) return card(cssv("--c-wait"), `${fmtN(wait)} tool calls waiting, ${fmtN(run)} running`, `${tl.limit ? `${fmtN(held)} of ${fmtN(tl.limit)} slots are in use.` : ""}${excl} Waiting calls keep their rollouts from continuing. Red strip = calls waiting; green area = slots in use.`);
-  return card(cssv("--c-score"), `${fmtN(run)} tool calls running, none waiting`, tl.limit ? `${fmtN(held)} of ${fmtN(tl.limit)} slots in use.${excl}` : "");
+  if (S.running[k] == null) return card(cssv("--soft"), "no tool call recorded here", "");
+  const { T, A } = tl, sl = slotLayout(), wk = waitingAt(t), run = runningAt(t), wait = wk.reduce((x, y) => x + y, 0);   // exact at the cursor, not the nearest sample
+  const ex = sl.excl.find((i) => T.tq[i] <= t && T.t1[i] >= t);
+  const byKind = wait ? wk.map((v, j) => (v ? `<br>${SW(toolColor(j))}${esc(T.names[j])}: ${fmtI(v)} waiting` : "")).join("") : "";
+  let body = `${SW(cssv("--c-score"))}<b>${fmtI(run)}</b> running${tl.limit ? ` of ${fmtI(tl.limit)} slots` : ""}<br>${SW(cssv("--c-wait"))}<b>${fmtI(wait)}</b> waiting for a slot${byKind}`;
+  if (ex != null) {
+    const collecting = t < T.t0[ex], a = A(ex);
+    body += `<br>${SW(cssv("--c-pause"))}<b>${esc(T.names[T.name[ex]])}</b>${a.db ? " on " + esc(String(a.db)) : ""} ${collecting ? `is collecting all ${fmtI(a.slots)} slots: it holds the ones it has and waits for the rest, so no other call can start` : `holds all ${fmtI(a.slots)} slots while it runs, so no other call can start`}.`;
+  }
+  return card(wait ? cssv("--c-wait") : cssv("--c-score"), wait ? `${fmtI(wait)} tool calls waiting, ${fmtI(run)} running` : `${fmtI(run)} tool calls running, none waiting`, body);
 }
 
 // ---------------------------------------------------------------- drilldown tab
@@ -101,27 +121,13 @@ function toolOverview(p) {
     h += `<tr><td>${SW(c)}${esc(nm)}</td><td>${fmtN(b.run.length)}</td><td>${b.fail ? `<b class="r">${fmtN(b.fail)}</b>` : "0"}</td><td>${fmtS(quant(b.wait, 0.5))}</td><td>${fmtS(quant(b.wait, 0.9))}</td><td>${fmtS(Math.max(...b.wait))}</td><td>${fmtS(quant(b.run, 0.5))}</td><td>${fmtS(quant(b.run, 0.9))}</td><td>${fmtS(Math.max(...b.run))}</td>
       <td><div class="tbar s" style="width:${Math.max(2, (100 * (w + r)) / maxTot)}%"><i style="flex:${w};background:${hatchCss(c)}" data-tip="waiting ${fmtS(w)} in total"></i><i style="flex:${r};background:${c}" data-tip="running ${fmtS(r)} in total"></i></div><span class="small mono">${fmtS(w)} waiting · ${fmtS(r)} running</span></td></tr>`;
   });
-  h += `</tbody></table><h4 class="th">Calls over time <span class="small">one row per call, sorted by when it was asked for. Hatched = waiting, solid = running. Hover for the call, click to open it in the table.</span></h4><canvas id="tool-gantt" style="width:100%"></canvas>
+  h += `</tbody></table><h4 class="th">Who holds the slots, and who waits <span class="small">top: calls waiting for a slot. Bottom: one row per slot, one bar per running call.</span></h4><div id="tool-slots"></div>
+    <h4 class="th">Longest waits <span class="small">the 15 calls that waited longest in the window, and what they waited behind</span></h4><div id="tool-waits"></div>
     <h4 class="th">Slowest rollouts in the window <span class="small">click one to read it turn by turn</span></h4><div id="tool-slow"></div>`;
   p.innerHTML = h;
   tipify(p);
-  // gantt
-  const c = $("#tool-gantt", p), MAXR = 300;
-  const rows = idx.length > MAXR ? idx.filter((_, j) => j % Math.ceil(idx.length / MAXR) === 0) : idx;
-  const rh = Math.max(1, Math.min(7, 300 / Math.max(1, rows.length)));
-  const [ctx, w] = setupCanvas(c, Math.max(60, rows.length * rh + 18));
-  const X = (t) => ((t - S.w0) / (S.w1 - S.w0)) * w;
-  rows.forEach((i, j) => {
-    const col = toolColor(T.name[i]), y = 2 + j * rh;
-    if (T.t0[i] > T.tq[i]) { ctx.fillStyle = hatch(ctx, col); ctx.fillRect(X(T.tq[i]), y, Math.max(0.5, X(T.t0[i]) - X(T.tq[i])), Math.max(0.6, rh - 0.4)); }
-    ctx.fillStyle = col; ctx.globalAlpha = T.ok[i] ? 0.9 : 0.5; ctx.fillRect(X(T.t0[i]), y, Math.max(0.8, X(T.t1[i]) - X(T.t0[i])), Math.max(0.6, rh - 0.4)); ctx.globalAlpha = 1;
-  });
-  ctx.fillStyle = cssv("--muted"); ctx.font = `10.5px ${cssv("--font-mono")}`; ctx.fillText(fmtS(S.w0), 2, rows.length * rh + 14); const e = fmtS(S.w1); ctx.fillText(e, w - ctx.measureText(e).width - 2, rows.length * rh + 14);
-  if (rows.length < idx.length) ctx.fillText(`showing ${rows.length} of ${fmtN(idx.length)} calls`, w / 2 - 70, rows.length * rh + 14);
-  const at = (ev) => rows[Math.floor((ev.clientY - c.getBoundingClientRect().top - 2) / rh)];
-  c.onmousemove = (ev) => { const i = at(ev); if (i == null) return hideTip(); showTip(ev, callTip(i)); };
-  c.onmouseleave = hideTip;
-  c.onclick = (ev) => { const i = at(ev); if (i == null) return; TOOLS.sub = "calls"; TOOLS.focus = i; paneTools(p.parentElement); };
+  const view = slotView($("#tool-slots", p), p.parentElement);
+  longestWaits($("#tool-waits", p), view);
   // slowest rollouts
   const Ro = R.rollouts, cand = [];
   if (Ro?.t0) for (let i = 0; i < Ro.t0.length; i++) if (Ro.t1[i] >= S.w0 && Ro.t0[i] <= S.w1) cand.push(i);
@@ -203,27 +209,45 @@ function toolCpu(p) {
   $(".selftop", p).innerHTML = `<table class="ttab"><tbody>${[...self.entries()].sort((a, b) => b[1] - a[1]).slice(0, 12).map(([f, n]) => `<tr><td>${SW(cssv(KIND_COL[frameKind(f)]))}<span class="mono">${esc(trimFrame(f))}</span></td><td>${pct(n / tot, 1)}</td><td class="mono">${fmtS(n / F.rate_hz)}</td></tr>`).join("")}</tbody></table>`;
 }
 
-// sortable table of individual calls
+// sortable, filterable, paged table of individual calls. Only the visible page is rendered.
 function toolCalls(p) {
   const { T, A } = R.tl, S = STATS;
-  let idx = toolsIn(S.w0, S.w1);
-  const outcomes = [...new Set(idx.map((i) => R.tl.outcome(i)))].sort();
+  const all = toolsIn(S.w0, S.w1);
+  const outcomes = [...new Set(all.map((i) => R.tl.outcome(i)))].sort();
+  // a call opened from another view must be visible: drop a filter that hides it
+  if (TOOLS.jump != null) {
+    if (TOOLS.fName !== "" && T.name[TOOLS.jump] !== +TOOLS.fName) TOOLS.fName = "";
+    if (TOOLS.fOut && R.tl.outcome(TOOLS.jump) !== TOOLS.fOut) TOOLS.fOut = "";
+  }
+  let idx = all;
   if (TOOLS.fName !== "") idx = idx.filter((i) => T.name[i] === +TOOLS.fName);
   if (TOOLS.fOut) idx = idx.filter((i) => R.tl.outcome(i) === TOOLS.fOut);
   const key = { start: (i) => T.tq[i], wait: (i) => T.t0[i] - T.tq[i], run: (i) => T.t1[i] - T.t0[i], tool: (i) => T.name[i], db: (i) => String(A(i).db ?? ""), out: (i) => R.tl.outcome(i), ro: (i) => T.ro[i], turn: (i) => T.turn[i], rows: (i) => A(i).rows ?? -1 }[TOOLS.sort];
-  idx.sort((a, b) => { const x = key(a), y = key(b); return (x < y ? -1 : x > y ? 1 : 0) * (TOOLS.desc ? -1 : 1); });
-  const MAX = 200, shown = idx.slice(0, MAX);
-  if (TOOLS.focus != null && !shown.includes(TOOLS.focus)) shown.unshift(TOOLS.focus);
+  const ts = performance.now(), keys = new Map(idx.map((i) => [i, key(i)])), dir = TOOLS.desc ? -1 : 1;
+  idx.sort((a, b) => { const x = keys.get(a), y = keys.get(b); return (x < y ? -1 : x > y ? 1 : a - b) * dir; });
+  window.__toolSortMs = Math.round((performance.now() - ts) * 10) / 10;
+  const state = [TOOLS.sort, TOOLS.desc, TOOLS.fName, TOOLS.fOut, S.w0, S.w1].join("|");
+  if (TOOLS.callsState !== state) { TOOLS.callsState = state; TOOLS.page = 0; }
+  const per = TOOLS.per, pages = Math.max(1, Math.ceil(idx.length / per));
+  if (TOOLS.jump != null) { const pos = idx.indexOf(TOOLS.jump); if (pos >= 0) { TOOLS.page = Math.floor(pos / per); TOOLS.focus = TOOLS.jump; } TOOLS.jump = null; }
+  TOOLS.page = clamp(TOOLS.page, 0, pages - 1);
+  const first = TOOLS.page * per, shown = idx.slice(first, first + per);
   const cols = [["start", "Asked at"], ["tool", "Tool"], ["db", "Database"], ["wait", "Waited"], ["run", "Ran"], ["out", "Outcome"], ["ro", "Rollout / group"], ["turn", "Turn"], ["rows", "Rows"]];
+  const num = (v) => v.toLocaleString("en-US");
   p.innerHTML = `<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:8px">
       <label class="small">Tool <select id="tc-name"><option value="">all</option>${T.names.map((n, k) => `<option value="${k}" ${String(k) === TOOLS.fName ? "selected" : ""}>${esc(n)}</option>`).join("")}</select></label>
       <label class="small">Outcome <select id="tc-out"><option value="">all</option>${outcomes.map((o) => `<option ${o === TOOLS.fOut ? "selected" : ""}>${esc(o)}</option>`).join("")}</select></label>
-      <span class="small">${fmtN(idx.length)} calls in the window${idx.length > MAX ? `, first ${MAX} by the current sort shown` : ""}. Click a column to sort, a row to show the call on the timeline, the query to expand it.</span></div>
+      <span class="seg"><button data-pg="first" ${TOOLS.page ? "" : "disabled"} title="First page">«</button><button data-pg="prev" ${TOOLS.page ? "" : "disabled"}>‹ previous</button><button data-pg="next" ${TOOLS.page < pages - 1 ? "" : "disabled"}>next ›</button><button data-pg="last" ${TOOLS.page < pages - 1 ? "" : "disabled"} title="Last page">»</button></span>
+      <span class="small mono" id="tc-range">${idx.length ? `rows ${num(first + 1)}–${num(first + shown.length)} of ${num(idx.length)}` : "no rows"}${idx.length !== all.length ? ` (filtered from ${num(all.length)})` : ""} · page ${TOOLS.page + 1} of ${num(pages)}</span>
+      <label class="small">Rows per page <select id="tc-per">${[50, 100, 200].map((n) => `<option ${n === per ? "selected" : ""}>${n}</option>`).join("")}</select></label></div>
+    <div class="small" style="margin-bottom:6px">Calls in the drilldown window. Click a column to sort, a row to show the call on the timeline, the query to read it in full.</div>
     <div style="overflow-x:auto"><table class="ttab calls"><thead><tr>${cols.map(([k, l]) => `<th data-k="${k}" class="sortable">${l}${TOOLS.sort === k ? (TOOLS.desc ? " ↓" : " ↑") : ""}</th>`).join("")}<th>Query</th></tr></thead><tbody>
     ${shown.map((i) => { const a = A(i), o = R.tl.outcome(i), q = a.q ?? a.fp ?? ""; return `<tr data-i="${i}" class="${i === TOOLS.focus ? "cur" : ""}"><td class="mono">${fmtS(T.tq[i])}</td><td>${SW(toolColor(T.name[i]))}${esc(T.names[T.name[i]])}</td><td>${esc(String(a.db ?? "–"))}</td><td class="mono">${fmtS(T.t0[i] - T.tq[i])}</td><td class="mono">${fmtS(T.t1[i] - T.t0[i])}</td><td>${o === "ok" ? "ok" : `<b class="r">${esc(o)}</b>`}</td><td class="mono">${T.ro[i] >= 0 ? T.ro[i] : "–"} / ${T.g[i] >= 0 ? T.g[i] : "–"}</td><td class="mono">${T.turn[i] >= 0 ? T.turn[i] : "–"}</td><td class="mono">${a.rows != null ? fmtI(a.rows) : "–"}</td><td class="q mono${TOOLS.open.has(i) ? " open" : ""}" title="${esc(String(q))}">${esc(String(q))}${a.error ? `<br><span class="r">${esc(String(a.error))}</span>` : ""}</td></tr>`; }).join("")}
     </tbody></table></div>`;
   $("#tc-name", p).onchange = (e) => { TOOLS.fName = e.target.value; toolCalls(p); };
   $("#tc-out", p).onchange = (e) => { TOOLS.fOut = e.target.value; toolCalls(p); };
+  $("#tc-per", p).onchange = (e) => { const keep = first; TOOLS.per = +e.target.value; TOOLS.page = Math.floor(keep / TOOLS.per); toolCalls(p); };
+  $$("button[data-pg]", p).forEach((b) => (b.onclick = () => { TOOLS.page = { first: 0, prev: TOOLS.page - 1, next: TOOLS.page + 1, last: pages - 1 }[b.dataset.pg]; toolCalls(p); }));
   $$("th.sortable", p).forEach((th) => (th.onclick = () => { if (TOOLS.sort === th.dataset.k) TOOLS.desc = !TOOLS.desc; else { TOOLS.sort = th.dataset.k; TOOLS.desc = true; } toolCalls(p); }));
   $$("tbody tr", p).forEach((tr) => (tr.onclick = (ev) => {
     const i = +tr.dataset.i;
@@ -233,6 +257,8 @@ function toolCalls(p) {
     setView(T.tq[i] - pad, T.t1[i] + pad, true);
     $$("tbody tr", p).forEach((x) => x.classList.toggle("cur", x === tr));
   }));
+  const cur = $("tbody tr.cur", p);
+  if (cur && TOOLS.scrollToFocus) { TOOLS.scrollToFocus = false; cur.scrollIntoView({ block: "center" }); }
 }
 
 // one rollout, start to finish
@@ -298,4 +324,206 @@ function httpErrLaneTip(card, t) {
   const ks = Object.keys(by);
   if (!ks.length) return card(cssv("--soft"), "no failed request here", `Each red tick is one HTTP attempt to vLLM that failed and was retried by the rollout worker. ${fmtN(H.rows.length)} in this run.`);
   return card(cssv("--heat3"), `${ks.reduce((a, k) => a + by[k], 0)} failed attempts within ${fmtS(dt)}`, ks.map((k) => `${by[k]} × ${esc(k)}`).join("<br>") + "<br>The worker retried them. A burst of disconnects right after rollouts sat idle (a tool call, or new rollouts on hold) is the server closing idle keep-alive connections.");
+}
+
+// ---------------------------------------------------------------- slot view: who holds the pool, and who waits
+// One row per pool slot. The capture records when each call ran, not which slot it had (the pools seen so far are
+// semaphores, which have no slot ids), so calls are laid out greedily: each call takes the first row that is free
+// when it starts. A call that takes every slot is drawn as one band over all rows.
+function slotLayout() {
+  const tl = R.tl; if (tl.sl) return tl.sl;
+  const { T, A, n } = tl, cap0 = tl.limit || 0, MAXROWS = cap0 || 48;
+  const order = [];
+  for (let i = 0; i < n; i++) if (T.t1[i] > T.t0[i] && (A(i).slots ?? 1) !== 0) order.push(i);
+  order.sort((a, b) => T.t0[a] - T.t0[b]);
+  const free = [], rows = [], excl = [];
+  for (const i of order) {
+    if (cap0 && (A(i).slots ?? 1) >= cap0) { excl.push(i); continue; }
+    let r = -1;
+    for (let k = 0; k < free.length; k++) if (free[k] <= T.t0[i] + 1e-6) { r = k; break; }
+    if (r < 0) {
+      if (free.length < MAXROWS) { r = free.length; free.push(0); rows.push([]); }
+      else { r = 0; for (let k = 1; k < free.length; k++) if (free[k] < free[r]) r = k; }   // clocks overlap by a hair: reuse the row that frees first
+    }
+    free[r] = T.t1[i]; rows[r].push(i);
+  }
+  while (rows.length < Math.min(MAXROWS, cap0 || 1)) rows.push([]);
+  // sorted times for counting calls waiting (per tool) and running at any instant
+  const byName = T.names.map(() => ({ q: [], s: [] })), runS = [], runE = [];
+  for (let i = 0; i < n; i++) {
+    if (T.t0[i] > T.tq[i]) { byName[T.name[i]].q.push(T.tq[i]); byName[T.name[i]].s.push(T.t0[i]); }
+    if (T.t1[i] > T.t0[i] && (A(i).slots ?? 1) !== 0) { runS.push(T.t0[i]); runE.push(T.t1[i]); }
+  }
+  const num = (a, b) => a - b;
+  for (const b of byName) { b.q.sort(num); b.s.sort(num); }
+  runS.sort(num); runE.sort(num);
+  return (tl.sl = { rows, excl, byName, runS, runE, cap: cap0 || rows.length });
+}
+const ub = (arr, x) => { let lo = 0, hi = arr.length; while (lo < hi) { const m = (lo + hi) >> 1; if (arr[m] <= x) lo = m + 1; else hi = m; } return lo; };
+function waitingAt(t) { const sl = slotLayout(); return sl.byName.map((b) => ub(b.q, t) - ub(b.s, t)); }
+function runningAt(t) { const sl = slotLayout(); return ub(sl.runS, t) - ub(sl.runE, t); }
+// what a call waited behind: an exclusive call, another rollout's result, or the calls that held the slots
+function waitedBehind(i) {
+  const { T, A } = R.tl, sl = slotLayout(), a = T.tq[i], b = T.t0[i];
+  if ((A(i).slots ?? 1) === 0) return { text: "a result another rollout of the same task was computing" };
+  let best = null, bo = 0;
+  for (const e of sl.excl) { if (e === i) continue; const o = Math.min(b, T.t1[e]) - Math.max(a, T.tq[e]); if (o > bo) { bo = o; best = e; } }
+  if (best != null && bo > 0.5 * (b - a)) {
+    const ea = A(best);
+    return { call: best, text: `${T.names[T.name[best]]}${ea.db ? " on " + ea.db : ""}: it waited ${fmtS(T.t0[best] - T.tq[best])} to collect all ${fmtI(ea.slots)} slots, then ran ${fmtS(T.t1[best] - T.t0[best])} holding them` };
+  }
+  let hold = null, ho = 0, cnt = 0;
+  for (const row of sl.rows) for (let j = 0; j < row.length; j++) {
+    const c = row[j]; if (T.t0[c] > b) break; if (T.t1[c] < a) continue;
+    const o = Math.min(b, T.t1[c]) - Math.max(a, T.t0[c]); if (o <= 0) continue;
+    cnt++; if (o > ho) { ho = o; hold = c; }
+  }
+  if (hold == null) return { text: "no running call recorded during the wait (thread pool or lock outside the recorded calls)" };
+  const ha = A(hold);
+  return { call: hold, text: `${fmtI(cnt)} calls held the slots during the wait; the longest was ${T.names[T.name[hold]]}${ha.db ? " on " + ha.db : ""}, running ${fmtS(T.t1[hold] - T.t0[hold])}` };
+}
+
+function slotView(host, pane) {
+  const tl = R.tl, { T, A } = tl, sl = slotLayout(), S = STATS;
+  if (!TOOLS.sv || TOOLS.svWin !== S.w0 + ":" + S.w1) { TOOLS.sv = [S.w0, S.w1]; TOOLS.svWin = S.w0 + ":" + S.w1; }
+  const RH = 16, AH = 110, GAP = 26, L = 62, nrows = sl.rows.length, H = AH + GAP + nrows * RH + 22;
+  host.innerHTML = `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:4px 0 6px"><span class="seg"><button id="sv-out" title="Zoom out">−</button><button id="sv-in" title="Zoom in">+</button><button id="sv-reset" title="Back to the drilldown window">Reset</button></span><span class="small mono" id="sv-range"></span><span class="small">drag to zoom · wheel to zoom · double-click to reset · click a bar to open the call</span></div>
+    <div style="position:relative"><canvas id="sv-c" style="width:100%;cursor:crosshair"></canvas><div id="sv-sel" style="position:absolute;top:0;height:${H - 20}px;background:color-mix(in srgb, var(--ink) 12%, transparent);border-left:1px solid var(--ink);border-right:1px solid var(--ink);pointer-events:none" hidden></div></div>
+    <div class="legend" style="border:0;padding:4px 0">${T.names.map((nm, k) => `<span><i style="background:${toolColor(k)}"></i>${esc(nm)}</span>`).join("")}<span><i style="background:${hatchCss(cssv("--heat3"))}"></i>a call collecting every slot: it holds some and waits for the rest, nothing else can start</span><span><i style="background:transparent;border-top:2px solid var(--ink);height:0;margin-top:5px"></i>calls running</span></div>`;
+  const c = $("#sv-c", host), sel = $("#sv-sel", host);
+  let W = 0, hits = [];
+  const X = (t) => L + ((t - TOOLS.sv[0]) / (TOOLS.sv[1] - TOOLS.sv[0])) * (W - L - 6);
+  const Tm = (x) => TOOLS.sv[0] + ((x - L) / (W - L - 6)) * (TOOLS.sv[1] - TOOLS.sv[0]);
+  const draw = () => {
+    const [a, b] = TOOLS.sv; let ctx; [ctx, W] = setupCanvas(c, H);
+    $("#sv-range", host).textContent = `showing ${fmtS(a)} → ${fmtS(b)} (${fmtS(b - a)})${a === S.w0 && b === S.w1 ? " · the drilldown window" : ""}`;
+    ctx.font = `10.5px ${cssv("--font-mono")}`; ctx.textBaseline = "middle";
+    // ---- calls waiting, stacked by tool, with the running count and the pool size
+    const nb = Math.max(20, Math.floor((W - L - 6) / 3)), cols = [], run = [];
+    let ymax = sl.cap;
+    for (let k = 0; k <= nb; k++) { const t = a + ((b - a) * k) / nb, w = waitingAt(t); cols.push(w); run.push(runningAt(t)); ymax = Math.max(ymax, w.reduce((x, y) => x + y, 0)); }
+    const Y = (v) => AH - 4 - (v / ymax) * (AH - 18);
+    ctx.fillStyle = cssv("--soft"); ctx.fillRect(L, 0, W - L - 6, AH);
+    const acc = new Array(nb + 1).fill(0);
+    T.names.forEach((nm, j) => {
+      if (!sl.byName[j].q.length) return;
+      ctx.beginPath();
+      for (let k = 0; k <= nb; k++) ctx.lineTo(L + ((W - L - 6) * k) / nb, Y(acc[k] + cols[k][j]));
+      for (let k = nb; k >= 0; k--) ctx.lineTo(L + ((W - L - 6) * k) / nb, Y(acc[k]));
+      ctx.closePath(); ctx.fillStyle = toolColor(j); ctx.globalAlpha = 0.85; ctx.fill(); ctx.globalAlpha = 1;
+      for (let k = 0; k <= nb; k++) acc[k] += cols[k][j];
+    });
+    ctx.strokeStyle = cssv("--ink"); ctx.lineWidth = 1.5; ctx.beginPath();
+    for (let k = 0; k <= nb; k++) { const x = L + ((W - L - 6) * k) / nb; k ? ctx.lineTo(x, Y(run[k])) : ctx.moveTo(x, Y(run[k])); }
+    ctx.stroke(); ctx.lineWidth = 1;
+    if (tl.limit) { ctx.setLineDash([4, 3]); ctx.globalAlpha = 0.6; ctx.beginPath(); ctx.moveTo(L, Y(tl.limit)); ctx.lineTo(W - 6, Y(tl.limit)); ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha = 1; }
+    ctx.fillStyle = cssv("--muted");
+    ctx.fillText(fmtI(ymax) + " calls", 4, Y(ymax) + 4);
+    if (tl.limit) { const lb = `${tl.limit} slots`; ctx.fillStyle = cssv("--ink"); ctx.fillText(lb, W - 10 - ctx.measureText(lb).width, Y(tl.limit) - 7); }
+    else ctx.fillText("0", 4, Y(0) - 2);
+    ctx.fillStyle = cssv("--ink"); ctx.fillText("calls waiting for a slot, by tool (area) · calls running (line)", L + 6, 9);
+    // ---- slots
+    const top = AH + GAP;
+    ctx.fillStyle = cssv("--ink"); ctx.fillText(`${tl.limit ? "the pool's " + tl.limit + " slots" : "calls running at once"}: what runs in each`, L + 6, top - 9);
+    hits = [];
+    for (let r = 0; r < nrows; r++) {
+      const y = top + r * RH;
+      ctx.fillStyle = cssv("--soft"); ctx.fillRect(L, y + 1, W - L - 6, RH - 2);
+      ctx.fillStyle = cssv("--muted"); ctx.fillText(`slot ${r + 1}`, 4, y + RH / 2);
+      const row = sl.rows[r];
+      let lo = 0, hi = row.length; while (lo < hi) { const m = (lo + hi) >> 1; if (T.t1[row[m]] < a) lo = m + 1; else hi = m; }
+      for (let j = Math.max(0, lo - 2); j < row.length; j++) {
+        const i = row[j]; if (T.t0[i] > b) break; if (T.t1[i] < a) continue;
+        const x0 = Math.max(L, X(T.t0[i])), x1 = Math.min(W - 6, X(T.t1[i])), ww = Math.max(1, x1 - x0);
+        ctx.fillStyle = toolColor(T.name[i]); ctx.globalAlpha = T.ok[i] ? 0.92 : 0.55; ctx.fillRect(x0, y + 1.5, ww, RH - 3); ctx.globalAlpha = 1;
+        if (ww > 70) { const at = A(i), lbl = `${T.names[T.name[i]]}${at.db ? " · " + at.db : ""}`, mc = Math.floor((ww - 6) / 6.4); ctx.fillStyle = cssv("--panel"); ctx.fillText(lbl.length > mc ? lbl.slice(0, Math.max(0, mc - 1)) + "…" : lbl, x0 + 3, y + RH / 2 + 0.5); }
+      }
+    }
+    // calls that take every slot. Collecting periods (several such calls can queue behind each other) are merged
+    // and drawn as one light hatched overlay, so the calls still running under it stay visible; then each one's run.
+    const col = [];
+    for (const i of sl.excl) if (T.t0[i] > T.tq[i] && T.t0[i] >= a && T.tq[i] <= b) col.push([T.tq[i], T.t0[i]]);
+    col.sort((u, v) => u[0] - v[0]);
+    const merged = [];
+    for (const iv of col) { const m = merged[merged.length - 1]; if (m && iv[0] <= m[1]) m[1] = Math.max(m[1], iv[1]); else merged.push([...iv]); }
+    for (const [u, v] of merged) {
+      const x0 = Math.max(L, X(u)), x1 = Math.min(W - 6, X(v));
+      ctx.globalAlpha = 0.5; ctx.fillStyle = hatch(ctx, cssv("--heat3")); ctx.fillRect(x0, top, Math.max(1, x1 - x0), nrows * RH); ctx.globalAlpha = 1;
+      ctx.strokeStyle = cssv("--heat3"); ctx.strokeRect(x0 + 0.5, top + 0.5, Math.max(1, x1 - x0 - 1), nrows * RH - 1);
+    }
+    for (const i of sl.excl) {
+      if (T.t1[i] < a || T.tq[i] > b) continue;
+      const xq = Math.max(L, X(T.tq[i])), x0 = Math.min(W - 6, Math.max(L, X(T.t0[i]))), x1 = Math.min(W - 6, X(T.t1[i]));
+      ctx.fillStyle = toolColor(T.name[i]); ctx.fillRect(x0, top + 1, Math.max(1.5, x1 - x0), nrows * RH - 2);
+      if (x1 - x0 > 150) { ctx.fillStyle = cssv("--ink"); ctx.fillText(`${T.names[T.name[i]]}${A(i).db ? " · " + A(i).db : ""}: holds all ${nrows} slots`, x0 + 4, top + (nrows * RH) / 2); }
+      hits.push({ i, xq, x0, x1: Math.max(x1, x0 + 1.5) });
+    }
+    for (const [u, v] of merged) {
+      const x0 = Math.max(L, X(u)), x1 = Math.min(W - 6, X(v)), txt = "a call is collecting every slot: nothing else can start";
+      if (x1 - x0 > ctx.measureText(txt).width + 16) { ctx.fillStyle = cssv("--panel"); ctx.globalAlpha = 0.9; ctx.fillRect(x0 + 3, top + nrows * RH - 17, ctx.measureText(txt).width + 8, 14); ctx.globalAlpha = 1; ctx.fillStyle = cssv("--heat3"); ctx.fillText(txt, x0 + 7, top + nrows * RH - 10); }
+    }
+    // axis
+    ctx.fillStyle = cssv("--muted"); const yb = top + nrows * RH + 11, e = fmtS(b);
+    ctx.fillText(fmtS(a), L, yb); ctx.fillText(e, W - 6 - ctx.measureText(e).width, yb);
+    const mid = fmtS((a + b) / 2); ctx.fillText(mid, (L + W - 6) / 2 - ctx.measureText(mid).width / 2, yb);
+    const pin = TOOLS.svMark; if (pin != null && pin >= a && pin <= b) { ctx.strokeStyle = cssv("--ink"); ctx.setLineDash([2, 2]); ctx.beginPath(); ctx.moveTo(X(pin), 0); ctx.lineTo(X(pin), top + nrows * RH); ctx.stroke(); ctx.setLineDash([]); }
+  };
+  const at = (ev) => {
+    const bb = c.getBoundingClientRect(), x = ev.clientX - bb.left, y = ev.clientY - bb.top, t = Tm(x), top = AH + GAP;
+    if (x < L) return { x, y, t };
+    if (y < AH) return { x, y, t, area: true };
+    const r = Math.floor((y - top) / RH);
+    if (r < 0 || r >= nrows) return { x, y, t };
+    for (const h of hits) if (x >= h.x0 && x <= h.x1) return { x, y, t, call: h.i, excl: true };   // running with every slot
+    const row = sl.rows[r]; let lo = 0, hi = row.length;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (T.t0[row[m]] <= t) lo = m + 1; else hi = m; }
+    for (let j = lo - 1; j >= Math.max(0, lo - 3); j--) if (T.t1[row[j]] >= t - (TOOLS.sv[1] - TOOLS.sv[0]) / (W - L)) return { x, y, t, call: row[j] };
+    for (const h of hits) if (x >= h.xq && x < h.x0) return { x, y, t, call: h.i, excl: true };              // collecting, nothing under the cursor
+    return { x, y, t, row: r };
+  };
+  const setRange = (a, b) => { const lo = 0, hi = R.T; a = Math.max(lo, a); b = Math.min(hi, b); if (b - a < 0.05) return; TOOLS.sv = [a, b]; draw(); };
+  let drag = null;
+  c.onmousedown = (ev) => { const h = at(ev); if (h.x >= L) drag = { x: h.x, t: h.t, moved: false }; };
+  c.onmousemove = (ev) => {
+    const h = at(ev);
+    if (drag) {
+      if (Math.abs(h.x - drag.x) > 4) drag.moved = true;
+      if (drag.moved) { sel.hidden = false; sel.style.left = Math.min(drag.x, h.x) + "px"; sel.style.width = Math.abs(h.x - drag.x) + "px"; hideTip(); return; }
+    }
+    if (h.call != null) return showTip(ev, callTip(h.call) + (h.excl ? `<br><b>It takes every slot.</b> Hatched: ${fmtS(T.t0[h.call] - T.tq[h.call])} collecting them, during which no other call can start. Solid: ${fmtS(T.t1[h.call] - T.t0[h.call])} running with all of them.` : ""));
+    if (h.area) { const w = waitingAt(h.t), tot = w.reduce((x, y) => x + y, 0); return showTip(ev, `<span class="mono">${fmtS(h.t)}</span><br><b>${fmtI(tot)} calls waiting</b>, ${fmtI(runningAt(h.t))} running${tl.limit ? ` (pool of ${tl.limit})` : ""}` + w.map((v, j) => (v ? `<br>${SW(toolColor(j))}${esc(T.names[j])}: <b>${fmtI(v)}</b> waiting` : "")).join("")); }
+    if (h.row != null) return showTip(ev, `<span class="mono">slot ${h.row + 1} · ${fmtS(h.t)}</span><br>free at this moment`);
+    hideTip();
+  };
+  c.onmouseleave = () => { hideTip(); };
+  addEventListener("mouseup", function up(ev) {
+    if (!c.isConnected) return removeEventListener("mouseup", up);
+    if (!drag) return;
+    const d = drag; drag = null; sel.hidden = true;
+    const h = at(ev);
+    if (d.moved) return setRange(Math.min(d.t, h.t), Math.max(d.t, h.t));
+    if (ev.target === c && h.call != null) { TOOLS.sub = "calls"; TOOLS.jump = h.call; TOOLS.scrollToFocus = true; paneTools(pane); }
+  });
+  c.ondblclick = () => setRange(S.w0, S.w1);
+  c.onwheel = (ev) => { ev.preventDefault(); const h = at(ev), f = ev.deltaY < 0 ? 0.7 : 1 / 0.7, [a, b] = TOOLS.sv; setRange(h.t - (h.t - a) * f, h.t + (b - h.t) * f); };
+  const zoom = (f) => { const [a, b] = TOOLS.sv, m = (a + b) / 2, hw = ((b - a) / 2) * f; setRange(m - hw, m + hw); };
+  $("#sv-in", host).onclick = () => zoom(0.5); $("#sv-out", host).onclick = () => zoom(2); $("#sv-reset", host).onclick = () => { TOOLS.svMark = null; setRange(S.w0, S.w1); };
+  draw();
+  return { draw, setRange };
+}
+// the 15 longest waits in the window, with what each waited behind
+function longestWaits(host, view) {
+  const { T, A } = R.tl, S = STATS, idx = toolsIn(S.w0, S.w1).filter((i) => T.t0[i] - T.tq[i] > 0);
+  idx.sort((a, b) => T.t0[b] - T.tq[b] - (T.t0[a] - T.tq[a]));
+  const top = idx.slice(0, 15);
+  if (!top.length) { host.innerHTML = `<p class="small">No call waited in this window.</p>`; return; }
+  host.innerHTML = `<table class="ttab"><thead><tr><th>Asked at</th><th>Call</th><th>Waited</th><th>Ran</th><th>Waited behind</th><th></th></tr></thead><tbody>${top.map((i) => {
+    const a = A(i), wb = waitedBehind(i);
+    return `<tr><td class="mono">${fmtS(T.tq[i])}</td><td>${SW(toolColor(T.name[i]))}${esc(T.names[T.name[i]])}${a.db ? ` <span class="small">on ${esc(String(a.db))}</span>` : ""}</td><td class="mono"><b class="r">${fmtS(T.t0[i] - T.tq[i])}</b></td><td class="mono">${fmtS(T.t1[i] - T.t0[i])}</td><td>${esc(wb.text)}</td><td><button data-i="${i}">Show</button></td></tr>`;
+  }).join("")}</tbody></table>`;
+  $$("button[data-i]", host).forEach((b) => (b.onclick = () => {
+    const i = +b.dataset.i, pad = Math.max(3, (T.t1[i] - T.tq[i]) * 0.25);
+    TOOLS.svMark = T.tq[i]; view.setRange(T.tq[i] - pad, T.t1[i] + pad);
+    $("#sv-c").scrollIntoView({ block: "center", behavior: "smooth" });
+  }));
 }

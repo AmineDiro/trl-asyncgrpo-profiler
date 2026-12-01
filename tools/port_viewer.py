@@ -181,7 +181,7 @@ def patch(path, pairs):
 patch("timeline.js", [
     ('''  rows.push({ id: "rollout", label: "rollouts running", h: 72, kind: "rollout" });''',
      '''  rows.push({ id: "rollout", label: "rollouts running", h: 72, kind: "rollout" });
-  if (R.tl && R.series.tools) rows.push({ id: "tools", label: "tool calls", h: 70, kind: "tools" });
+  if (R.tl && R.series.tools) rows.push({ id: "tools", label: "tool calls", h: 104, kind: "tools" });
   if (R.http_errors?.rows?.length) rows.push({ id: "httperr", label: "failed requests", h: 16, kind: "httperr" });'''),
     ('''    } else if (r.kind === "series") drawArea(ctx, X, r.arr, r, v0, v1, cssv(r.c));''',
      '''    } else if (r.kind === "tools") drawToolsLane(ctx, X, r, v0, v1, clipL, w);
@@ -194,7 +194,8 @@ patch("timeline.js", [
     const st = stateAt(t), out'''),
     ('''<span><i class="hat"></i>new rollouts on hold (could run, not started)</span>`''',
      '''<span><i class="hat"></i>new rollouts on hold (could run, not started)</span>`
-    + (R.tl ? `<span class="sep">tool calls:</span><span><i style="background:${cssv("--c-wait")}"></i>calls waiting for a slot (darker = more)</span><span><i style="background:${cssv("--c-score")}"></i>pool slots in use</span>` : "")'''),
+    + (R.tl ? `<span class="sep">tool calls:</span><span><i style="background:${cssv("--c-score")}"></i>calls running</span><span><i style="background:${cssv("--c-wait")}"></i>calls waiting for a slot</span><span><i style="background:${cssv("--c-pause")}"></i>one call takes every slot</span>`
+      + `<div class="tl-note" style="border-left-color:var(--c-wait)"><b>Tool calls lane.</b> Bottom band: calls running, up to the pool size (dashed line). Above it: calls waiting for a slot, on their own scale; the label gives the largest number. The strip along the top marks a call that takes every slot: hatched while it collects them, solid while it runs. While it is there no other call can start, so the waiting band grows.</div>` : "")'''),
 ])
 patch("drill.js", [
     ('''    T("req", "Requests", (p) => paneRequests(p, null));
