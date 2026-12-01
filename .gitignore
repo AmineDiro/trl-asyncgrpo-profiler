@@ -6,3 +6,4 @@ tests/out/
 tests/logs/
 examples/logs/
 *.shipped.tar
+*.shipped.tar.sha

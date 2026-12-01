@@ -1,17 +1,21 @@
 #!/bin/bash
-# A profiled AsyncGRPO run on hopper-b300 with trl-asyncgrpo-profile: vLLM (one engine per serving GPU) started through
+# A profiled AsyncGRPO run on one 4-GPU node with trl-asyncgrpo-profile: vLLM (one engine per serving GPU) started through
 # `agprof exec`, the stock trainer (2 ranks, FSDP2) inside `with profile(...)`. The capture goes to node-local scratch
 # and is copied to runs/$NAME next to this repo, with the bundle runs/$NAME.agprof.
-#   NAME=r1d-4gpu VLLM_V1_OUTPUT_PROC_CHUNK_SIZE=1 sbatch examples/job.sbatch
+#   NAME=r1d-4gpu VLLM_V1_OUTPUT_PROC_CHUNK_SIZE=1 sbatch -p <gpu partition> examples/job.sbatch
+# Submit from the repository root, after `mkdir -p examples/logs`. Site settings come from the environment:
+#   AGPROF_VENV   the training environment (torch, vllm, accelerate, py-spy on its PATH, and TRL unless AGPROF_PKGS has it)
+#   AGPROF_PKGS   optional: a directory to put first on PYTHONPATH (a TRL checkout, for example)
+#   HF_HUB_CACHE  a hub cache that already holds deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B (vLLM is started offline)
+#   REPORT_TO, TRACKIO_PROJECT, TRACKIO_SPACE   optional: where the trainer logs its metrics (default: nowhere)
 #SBATCH -J agprof-r1d
-#SBATCH -p hopper-b300
 #SBATCH --nodes=1
 #SBATCH --gres=gpu:4
 #SBATCH -t 02:00:00
-#SBATCH -o /fsx/amine_dirhoussi/trl-asyncgrpo-profile/examples/logs/%x-%j.out
+#SBATCH -o examples/logs/%x-%j.out
 set -uo pipefail
 JOB_START=$(date +%s.%N)
-LIB=/fsx/amine_dirhoussi/trl-asyncgrpo-profile
+LIB=$(cd "${SLURM_SUBMIT_DIR:-.}" && pwd)
 NAME=${NAME:-r1d-4gpu}
 DEST=$LIB/runs/$NAME
 mkdir -p "$DEST"
@@ -20,15 +24,13 @@ export PYSPY_FIRST=${PYSPY_FIRST:-26} PYSPY_LAST=${PYSPY_LAST:-32} KERNELS_FIRST
 export RUN_NAME="$NAME-$SLURM_JOB_ID"
 ATTN=${ATTN:-FLASHINFER}
 
-source "$(venv-load /fsx/amine_dirhoussi/envs/t2sql-main-v034)"
-P=$(dir-load ${PKGS:-/fsx/amine_dirhoussi/asyncgrpo-profile-map/run/pkgs-pr8677})
-SRC=$(dir-load $LIB/src)
-export PYTHONPATH=$P:$SRC
-export HF_HUB_CACHE=$(dir-load /fsx/amine_dirhoussi/hf-hub-profile-map)
-LOCAL=/scratch; [ -d /scratch ] || LOCAL=/tmp
+source "${AGPROF_VENV:?set AGPROF_VENV, see the top of this file}/bin/activate"
+export PYTHONPATH=${AGPROF_PKGS:+$AGPROF_PKGS:}$LIB/src
+: "${HF_HUB_CACHE:?set HF_HUB_CACHE, see the top of this file}"
+LOCAL=${AGPROF_LOCAL:-/tmp}   # node-local disk for the capture, the checkpoints and caches
 S=$LOCAL/$USER/agprof-$SLURM_JOB_ID; mkdir -p -m 700 $S/code $S/out/$NAME $S/tmp $S/ckpt
 cp $LIB/examples/train_r1d.py $S/code/
-export AGPROF_OUT=$S/out/$NAME AGPROF_PYSPY=$P/bin/py-spy CKPT_DIR=$S/ckpt
+export AGPROF_OUT=$S/out/$NAME AGPROF_PYSPY=$(command -v py-spy) CKPT_DIR=$S/ckpt
 export HF_DATASETS_CACHE=$S/datasets TMPDIR=$S/tmp
 export PYTHONUNBUFFERED=1 TRL_EXPERIMENTAL_SILENCE=1
 echo "$(date -u) staged in $(echo "$(date +%s.%N) - $JOB_START" | bc) s on $(hostname); CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES; ptrace_scope=$(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null)"
@@ -86,7 +88,7 @@ echo "vllm_ready_s=$(echo "$(date +%s.%N) - $JOB_START" | bc) attention=$ATTN"
 echo "$ATTN" > $AGPROF_OUT/vllm_attention
 
 cd $S/code
-CUDA_VISIBLE_DEVICES=$TRAIN_GPUS accelerate launch --config_file $P/trl/accelerate_configs/fsdp2.yaml \
+CUDA_VISIBLE_DEVICES=$TRAIN_GPUS accelerate launch --config_file ${ACCELERATE_CONFIG:?an accelerate FSDP2 config, for example trl/accelerate_configs/fsdp2.yaml of a TRL checkout} \
     --num_processes $NPROC --main_process_port $((PORT + 7)) $S/code/train_r1d.py > $AGPROF_OUT/train.log 2>&1
 rc=$?
 echo "trainer exit code $rc"; tail -n 15 $AGPROF_OUT/train.log | cut -c1-300

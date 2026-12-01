@@ -119,10 +119,9 @@ def main() -> None:
         max_staleness=4,
         vllm_server_base_url=os.environ["VLLM_URL"],
         logging_steps=1,
-        report_to="trackio",
+        report_to=os.environ.get("REPORT_TO", "none"),
         run_name=os.environ["RUN_NAME"],
-        project="profile-map",
-        trackio_space_id="aminediroHF/asyncgrpo-profile-map-runs",
+        **({"project": os.environ.get("TRACKIO_PROJECT", "agprof"), "trackio_space_id": os.environ["TRACKIO_SPACE"]} if os.environ.get("TRACKIO_SPACE") else {}),
         seed=42,
     )
     config = AsyncGRPOConfig(**overrides)
