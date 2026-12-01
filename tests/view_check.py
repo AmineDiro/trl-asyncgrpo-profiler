@@ -57,6 +57,16 @@ try:
                         page.locator("#drill").screenshot(path=str(out / f"drill-{node}-{i}.png"))
                 for i in range(page.locator("#d-pick button").count()):
                     page.locator("#d-pick button").nth(i).click(); page.wait_for_timeout(300)
+                if page.locator('#d-pick button[data-n="__gpu"]').count():   # GPU kernels: model map, metric switch, a layer open
+                    page.locator('#d-pick button[data-n="__gpu"]').click(); page.wait_for_timeout(400)
+                    for m in ("forward", "recompute", "backward", "total"):
+                        page.locator(f'#km-metric button[data-m="{m}"]').click(); page.wait_for_timeout(150)
+                    page.locator(".kb.lay").nth(5).click(); page.wait_for_timeout(400)
+                    page.locator(".kb.lay").nth(9).hover(); page.wait_for_timeout(200)
+                    page.locator("#drill .klay").screenshot(path=str(out / "kernels-map.png"))
+                    page.locator("#km-next").click(); page.wait_for_timeout(250); page.locator("#km-prev").click(); page.wait_for_timeout(250)
+                    print("model map: layer open:", page.locator(".kdetail h4").first.inner_text(), "| submodule blocks:", page.locator(".kmods .km").count())
+                    page.locator("#km-close").click(); page.wait_for_timeout(200); page.mouse.move(0, 0)
                 for i in range(page.locator("#rank button").count()):
                     page.locator("#rank button").nth(i).click(); page.wait_for_timeout(700)
                     page.locator("#drill").screenshot(path=str(out / f"find-{i}-drill.png"))

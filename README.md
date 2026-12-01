@@ -78,9 +78,9 @@ agprof view --repo me/asyncgrpo-profiles                      # look at them fro
 
 *The timeline: each trainer rank's stages, why the trainer waits, each vLLM engine's load, how many rollouts run against how many may, the queue, and GPU utilization, on one time axis.*
 
-![GPU kernel time per module and per layer](figures/kernels-layers.png)
+![Model map of GPU kernel time with one layer open](figures/kernels-map.png)
 
-*GPU kernel time of the profiled steps, per submodule and per transformer layer, split into forward, recompute and gradients.*
+*GPU kernel time of the profiled steps as a map of the model: one block per layer, split into forward, recompute and gradients, with layer 5 opened to its submodules and top kernels.*
 
 ![CPU stacks of a vLLM API server](figures/drilldown-cpu.png)
 

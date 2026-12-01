@@ -181,7 +181,7 @@ Present when the run was profiled with `kernels=Steps(...)`. Opened from the "GP
 
 From the top:
 
-- **Category bar.** GPU time of the profiled window by kind of kernel, with idle time. The strip under it is the GPU stream over time; gaps are moments with no kernel running.
+- **Category bar.** GPU time of the profiled window by kind of kernel, with idle time. Hover a segment or its legend entry for what the category covers. The strip under it is the GPU stream over time; gaps are moments with no kernel running.
 
   | Category | Kernels |
   |---|---|
@@ -194,7 +194,15 @@ From the top:
   | other | Anything not matched above. |
   | idle | The GPU stream had nothing running. |
 
-- **Kernel time tables.** The sum of kernel durations, split three ways. Each row has three columns: `forward`, `recompute` (with gradient checkpointing the backward pass reruns each layer's forward before computing its gradients) and `gradients`.
+- **Model map.** One block per part of the model in execution order: what runs before the layers ("embed + glue"), each transformer layer by number, then what runs after (head and loss, NCCL collectives, the rest). Each block shows its GPU kernel time and is coloured by it: darker is more time. The buttons above switch the number between Total, Forward, Recompute (with gradient checkpointing the backward pass reruns each layer's forward before computing its gradients) and Gradients. Hover a block for the three-way split, its share of all kernel time, and its time per step.
+
+  Click a layer to open it under the map: its submodules as blocks coloured by time (`self_attn` with its projections inside, `mlp` with its projections, the two norms, and one block for the layer's gradients), and the layer's top kernels with their phase and category. "‹ layer N" and "layer N ›" move to the neighbours; "Close" closes it.
+
+  The map shows time only. Memory per block is not captured: torch.profiler runs without memory profiling here.
+
+![Model map with layer 5 open](../figures/kernels-map.png)
+
+- **Kernel time tables.** The same data as rows, with `forward`, `recompute` and `gradients` columns. Hover a row for its split; in the per-layer table, click a row to open that layer in the map.
   - *By module, summed over layers*: one row per submodule of a transformer layer (`self_attn`, `mlp.down_proj`, ...), added up over all layers.
   - *Per layer*: one row per transformer layer. A layer that costs more than its neighbours stands out here.
   - *Outside the layers*: embedding, final norm, head and loss, NCCL collectives, optimizer and weight sync.
@@ -204,7 +212,7 @@ From the top:
 - **GPU time flame.** The same kernel time as a flame: phase, then module, then kernel. Click to zoom.
 - **Top kernels.** The most expensive kernels by name, with their category and call count.
 
-One limit to keep in mind: forward and recompute kernels are attributed to the submodule that launched them, because the profiler sees them inside that module's call. Gradient kernels are launched by autograd outside any module call, so they are attributed to a layer (the last one recomputed before them) but not to a submodule. In the "By module" table they all sit in one row, "(whole layer: backward kernels carry no module)"; in the run shown that row is half of all kernel time. To see which layer the gradient time belongs to, use the "Per layer" table.
+One limit to keep in mind: forward and recompute kernels are attributed to the submodule that launched them, because the profiler sees them inside that module's call. Gradient kernels are launched by autograd outside any module call, so they are attributed to a layer (the last one recomputed before them) but not to a submodule. In the "By module" table they all sit in one row, "(whole layer: backward kernels carry no module)"; in the run shown that row is half of all kernel time. In an open layer they are the block "gradients (whole layer)". To see which layer the gradient time belongs to, use the model map or the "Per layer" table.
 
 How to read it: a large idle share in the category bar means the GPU waits on the CPU between kernels (look at the trainer's CPU stacks). Per-layer rows should be nearly equal for a uniform model; `recompute` close to `forward` is the cost of gradient checkpointing.
 
