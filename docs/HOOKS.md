@@ -102,6 +102,54 @@ agprof exec -- vllm serve deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B --port 8000 
 
 Without `agprof exec`, everything else still works and the vLLM flames show "not captured: no permission to attach". When vLLM runs on another host only `/metrics` and the health probe are captured.
 
+## Automatic capture in the rollout child
+
+`profile(..., auto=True)` (the default) records what rollouts do between generation requests with no call to the profiler in the user's code. It runs in the rollout child only; the trainer processes are not patched. `tool_span` stays available to add detail (see [TOOLS.md](TOOLS.md)).
+
+### Layers
+
+Each layer can be switched off: `auto=False` for none, `auto=["threads", "waits"]` for a subset, or `auto={"http": False}`.
+
+| Layer | What is patched | What it records |
+|---|---|---|
+| (always) | the loop hooks on `generate_one`, `generate_one_turn`, `_post` | per rollout: wall time, time inside generation requests, and the gaps before the first request, between requests and after the last one |
+| `threads` | `asyncio.base_events.BaseEventLoop.run_in_executor` (so also `asyncio.to_thread`) | one tool record per call: `module.qualname` of the function (looking through `functools.partial` and `Context.run`), time queued for a worker thread, time running, error |
+| `waits` | `asyncio.Semaphore.__init__/acquire/release`, `asyncio.Lock.__init__/acquire`, `asyncio.Condition.wait`, `asyncio.Queue.get/put` | a `wait` record for each wait of 5 ms or more inside a rollout: what was waited on, where it was created (`file:line`), its initial permits, the number of waiters. Each task's held permits are tracked: a thread call started while holding permits gets that semaphore as its `pool`, the number held as `slots`, and the wait for the permits as its waiting time. The semaphore's initial value becomes the pool size. |
+| `http` | `aiohttp.ClientSession._request`, `httpx.AsyncClient.send` (if httpx is imported) | one tool record per request to a host other than the vLLM server: method, host, first two path segments, status |
+| `subprocess` | `asyncio.create_subprocess_exec/shell` | one tool record per subprocess, from start to exit, with its return code |
+| `wrap` | the loop's `reward_funcs` list and `environment_factories` (each environment's `reset`, `step`, `get_reward`, `close`) | one tool record per call. Tool callables are timed where TRL calls them, in `_execute_tool_calls`. |
+| `lag` | a heartbeat task started in `setup()` | how late the event loop wakes a task that sleeps 0.1 s, as the maximum per 0.5 s. This is time the loop was blocked by code that did not yield. |
+
+The patches are installed at the top of the profiled loop's `__init__`, before TRL builds its own semaphores and sessions, and removed when the loop stops (`auto.restore()` puts every original attribute back). The wrappers pass straight through when no capture is active.
+
+### Attribution and naming
+
+Records carry the rollout, the group and the number of generation turns done so far, read from context variables in the event-loop thread at the moment of the call. Tasks copy the context when they are created and `asyncio.to_thread` copies it into the thread, so this follows `create_task` and `gather`. `loop.run_in_executor` does not copy the context into the thread; the record is still attributed, because the context is read before the hand-off, but code inside that thread sees no rollout. TRL's own tool pool is such a path: the tool wrapper runs each sync tool inside a copy of the rollout's context, so a `tool_span` inside a tool is attributed.
+
+Names come from code: `text_to_sql_recipe.grading.grade_with_expected`, `train.get_stock`. A pool is named after its semaphore: `Semaphore(16) created at sqlite_exec.py:1093`.
+
+### No double counting
+
+- A record made while a manual `tool_span` is open in the same context is skipped and counted (`skipped_under_manual_span`).
+- When TRL runs a tool, the wrapper around the tool records the call only if nothing inside it produced a record. A tool that made a thread-pool call or opened a `tool_span` is described by those records, tagged with the tool's name (`tool` attribute).
+- TRL handing a sync tool to its thread pool is not recorded a second time as a thread call.
+
+### Limits on volume
+
+- Waits shorter than 5 ms are not recorded. Waits outside a rollout (idle worker loops waiting on a queue) are not recorded.
+- At most 500 automatic records per second per name (function, wait site, or host). The rest are dropped and counted (`dropped_rate_cap`).
+- The counts and the time spent in the wrappers are written to the bundle (`meta.summary.auto_capture`), next to the span logging cost.
+
+Measured per call on a CPU node (Python 3.12, one run): an uncontended `async with semaphore` goes from 0.76 µs to 1.04 µs with the patch installed and no capture, and 3.08 µs while recording; `run_in_executor` round trips took 46 to 59 µs with and without the patch, which is within their own variation.
+
+### What it cannot see
+
+- Awaiting another task or a future (for example a result another rollout is computing) is not a recorded wait. It shows up only as a gap in the rollout's phases.
+- `threading` locks and semaphores, and waits inside worker threads.
+- A C extension or any synchronous code that blocks the event loop without a thread has no record of its own. It shows as loop lag on the timeline and as frames in the rollout worker's CPU stacks.
+- Details only the code knows: which database, the query text, rows returned. Add them with `tool_span`.
+- An event loop that is not asyncio's own (uvloop): `run_in_executor` cannot be patched there. Thread calls are missed there; the other layers still work. Not tested.
+
 ## When TRL changes
 
 The hooks reach into private names, so they will break. The design makes that visible and limited:

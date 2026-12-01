@@ -171,7 +171,10 @@ class LoopHooks:
     async def _execute_tool_calls(self, tool_calls, tool_dict):
         # Stock tool calling: time every tool by wrapping the callables. Calls of one turn run one after the other,
         # so a call counts as waiting from the end of the previous one (or from now) until its function starts.
+        # A tool that produced records of its own while it ran (a thread-pool call, a manual tool_span) is described
+        # by those, tagged with the tool's name; the wrapper then adds nothing, so no time is counted twice.
         clock = {"free": time.time()}
+        import contextvars
 
         def wrap(name, tool):
             if inspect.iscoroutinefunction(tool):
@@ -179,27 +182,44 @@ class LoopHooks:
                 async def timed(*a, **kw):
                     t0 = time.time()
                     ok = False
+                    marker = [0]
+                    tok_c, tok_t = tools.cover.set(marker), tools.current_tool.set(name)
                     try:
                         out = await tool(*a, **kw)
                         ok = True
                         return out
                     finally:
+                        tools.cover.reset(tok_c)
+                        tools.current_tool.reset(tok_t)
                         t1 = time.time()
-                        tools.record_tool(name, min(clock["free"], t0), t0, t1, ok)
+                        if not marker[0]:
+                            tools.record_tool(name, min(clock["free"], t0), t0, t1, ok, src="tool")
                         clock["free"] = t1
             else:
+                ctx = contextvars.copy_context()  # TRL's run_in_executor does not carry the rollout's context
+
                 @functools.wraps(tool)
                 def timed(*a, **kw):
                     t0 = time.time()
                     ok = False
+                    marker = [0]
+
+                    def call():
+                        tools.cover.set(marker)
+                        tools.current_tool.set(name)
+                        return tool(*a, **kw)
+
                     try:
-                        out = tool(*a, **kw)
+                        out = ctx.copy().run(call)
                         ok = True
                         return out
                     finally:
                         t1 = time.time()
-                        tools.record_tool(name, min(clock["free"], t0), t0, t1, ok)
+                        if not marker[0]:
+                            ctx.copy().run(tools.record_tool, name, min(clock["free"], t0), t0, t1, ok, src="tool")
                         clock["free"] = t1
+
+                timed._ag_tool = True
             return timed
 
         try:

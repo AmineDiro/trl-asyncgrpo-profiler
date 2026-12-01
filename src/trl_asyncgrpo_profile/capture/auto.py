@@ -150,6 +150,7 @@ def _ctx():
 
 
 def _emit_tool(name, tq, t0, t1, ok, ctx, attrs):
+    T._covered()
     if not _allow(name):
         return
     T._LOG.rec("tool", name=name, tq=tq, t0=t0, t1=t1, ok=bool(ok), ro=ctx[0], g=ctx[1], turn=ctx[2], a=attrs)
@@ -183,7 +184,8 @@ def _install_threads():
         name = name_of(func)
         if name in SKIP_THREAD_NAMES:
             return orig(self, executor, func, *args)
-        if T.manual_depth.get() > 0:
+        if T.manual_depth.get() > 0 or getattr(getattr(func, "func", func), "_ag_tool", False):
+            # under a manual span, or TRL handing a tool to its thread pool: that call is recorded where it is wrapped
             st.counts["skipped_under_manual_span"] += 1
             return orig(self, executor, func, *args)
         st.counts["thread_calls"] += 1
@@ -191,6 +193,8 @@ def _install_threads():
         pool = _pool_of(ts)
         tq = time.time()
         attrs = {"src": "thread"}
+        if T.current_tool.get() is not None:
+            attrs["tool"] = T.current_tool.get()
         if pool is not None:
             attrs["pool"], attrs["slots"] = pool[0], pool[1]
             if ts["wait_t0"] is not None:
