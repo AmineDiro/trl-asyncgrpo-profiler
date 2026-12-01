@@ -54,7 +54,7 @@ Carried over from the prototype. Each row can be turned off; the viewer shows a 
 | Health probe | sidecar, 2 Hz | time to answer `/health` on a new connection | on if a vLLM URL is known |
 | CPU stacks | sidecar, py-spy | collapsed stacks for trainer rank 0, the rollout child, one API server, one engine | `pyspy=Steps(a, b)`, off by default |
 | GPU kernels | rank 0, torch.profiler | kernel categories, top kernels, stream activity, module stacks | `kernels=Steps(a, a+2)`, off by default |
-| API-server diagnostics | sidecar | keep-alive probes, accept queue, connections per API server | `diag=True`, off by default |
+| API-server diagnostics | sidecar | keep-alive probes, accept queue, connections per API server | not built yet (the prototype's `diag.py`) |
 
 All timestamps are `time.time()` on the node, so every process shares a clock without any synchronisation step.
 
@@ -67,25 +67,27 @@ All timestamps are `time.time()` on the node, so every process shares a clock wi
 ## Layout of the package
 
 ```
-trl_asyncgrpo_profile/
+src/trl_asyncgrpo_profile/
   __init__.py          profile, Steps
   capture/
-    context.py         profile(): enter/exit, restore, sidecar lifecycle
+    context.py         profile(): enter/exit, restore, sidecar lifecycle, build on exit
     trainer_hooks.py   wraps on the trainer instance
     loop_hooks.py      mixin for the rollout loop (runs in the child)
     spanlog.py         append-only JSONL writer
     compat.py          the table of TRL names the hooks touch, and the probe
-    sidecar.py         telemetry, vLLM scrape, probes, py-spy windows
-    inject/sitecustomize.py   lets py-spy attach to processes started with `agprof exec`
+    sidecar.py         telemetry, vLLM scrape, health probe, py-spy window
+    ptrace.py          lets py-spy attach to this process
+    inject/sitecustomize.py   same, for processes started with `agprof exec`
   build/
-    build.py           capture dir -> .agprof
-    sections.py        one function per section; each can fail alone
-    overview.py        downsampling
-  viewer/              static page (no build step, no framework)
-  cli.py               agprof exec | build | check | view | push | ls
+    legacy.py          capture dir -> run dict (the prototype's builder as a function)
+    bundle.py          run dict -> .agprof: columns, chunks, overview, manifest; check
+  viewer/              static page (no build step, no framework); reader.js reads bundles
+  cli.py               agprof exec | build | check | ls | view
+examples/              a real training script and its Slurm job
+tests/                 build + viewer check on a capture, run on Slurm
 ```
 
-Dependencies: `trl`, `psutil`, `nvidia-ml-py`. Extras: `[flames]` adds `py-spy`, `[hub]` adds `huggingface_hub`. The build step needs numpy only.
+Dependencies: `numpy`, `psutil`, `nvidia-ml-py` (and `trl` with `torch` in the training process). The `[flames]` extra adds `py-spy`. The build step needs numpy only.
 
 ## Milestones
 

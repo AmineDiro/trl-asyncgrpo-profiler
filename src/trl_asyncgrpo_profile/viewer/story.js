@@ -129,23 +129,52 @@ function renderRuns(runs, cur) {
   $("#runs-prev").onclick = () => { RUNS.page--; renderRuns(runs, cur); };
   $("#runs-next").onclick = () => { RUNS.page++; renderRuns(runs, cur); };
   $("#runs").innerHTML = `<thead><tr><th>Run</th>${cols.map((c) => `<th>${c[1]}</th>`).join("")}</tr></thead><tbody>` + rows.map((r) =>
-    `<tr data-f="${esc(r.file)}" class="${r.file === cur ? "cur" : ""}"><td class="rn"><b>${esc(r.label)}${r.local ? `<span class="tag">local</span><button class="forget" data-n="${esc(r.file.slice(6))}" title="Take this file out of the browser's storage">forget</button>` : ""}${r.tag ? `<span class="tag ${r.tag === "fix" ? "fix" : ""}">${esc(r.tag)}</span>` : ""}</b><span>${esc(r.date)} UTC · trl ${esc(r.trl)} · ${r.steps} steps in ${fmtS(r.wall_s)}</span></td>` +
+    `<tr data-f="${esc(r.file)}" class="${r.file === cur ? "cur" : ""}"><td class="rn"><b>${esc(r.label)}${r.local ? `<span class="tag">${r.kept ? "local" : "local, this session only"}</span><button class="forget" data-n="${esc(r.file.slice(6))}" title="Take this file off the list (and out of the browser's storage)">forget</button>` : ""}${r.tag ? `<span class="tag ${r.tag === "fix" ? "fix" : ""}">${esc(r.tag)}</span>` : ""}</b><span>${esc(r.date)} UTC · trl ${esc(r.trl)} · ${r.steps} steps in ${fmtS(r.wall_s)}</span></td>` +
     cols.map(([k, , f, bad]) => `<td><div class="mv${bad ? " bad" : ""}"><span>${r[k] == null ? "–" : f(r[k])}</span><i style="width:${r[k] == null ? 0 : Math.max(2, (100 * r[k]) / max[k])}%"></i></div></td>`).join("") + `</tr>`).join("") + `</tbody>`;
-  $$("#runs .forget").forEach((b) => (b.onclick = async (e) => { e.stopPropagation(); await AG.forgetLocal(b.dataset.n); location.search = ""; }));
-  $$("#runs tbody tr").forEach((tr) => (tr.onclick = () => { if (tr.dataset.f !== cur) location.search = "?run=" + encodeURIComponent(tr.dataset.f); }));
+  $$("#runs .forget").forEach((b) => (b.onclick = (e) => { e.stopPropagation(); forget(b.dataset.n).catch(fail); }));
+  $$("#runs tbody tr").forEach((tr) => (tr.onclick = () => { if (tr.dataset.f !== cur) showRun(tr.dataset.f).catch(fail); }));
 }
 
 // ---------------------------------------------------------------- boot
 // Runs come from three places: index.json next to the page (agprof view, or a deployed folder), .agprof files dropped
-// on the page (kept in the browser's private storage so they survive a reload), and ?run=<url of a .agprof>.
-const LOCAL = {};   // "local:<name>" -> opened bundle
+// on the page (kept in the browser's private storage when it allows, so they are still listed after a reload), and
+// ?run=<url of a .agprof>. Switching runs never reloads the page.
+let ALLRUNS = [], WIRED = false, LOADSEQ = 0, CURRENT = null;
+const BUNDLES = new Map();    // file -> opened bundle
+const RUNCACHE = new Map();   // file -> run object, kept untouched: prep() adds to its copy
+const fail = (e) => { $("#loading").hidden = false; $("#loading").textContent = "Failed to load run: " + e.message; console.error(e); };
 async function addFiles(files) {
   const good = [...files].filter((f) => f.name.endsWith(".agprof"));
   if (!good.length) return alert("Drop .agprof files (the bundle written by profile() or agprof build).");
-  let kept = 0;
-  for (const f of good) { try { await AG.saveLocal(f); kept++; } catch (e) { console.warn("could not keep", f.name, e); } }
-  if (!kept) return alert("This browser refused to store the file, so it cannot be kept across the reload. Use `agprof view <file>` instead.");
-  location.search = "?run=" + encodeURIComponent("local:" + good[0].name);
+  let first = null;
+  for (const f of good) {
+    const key = "local:" + f.name;
+    try {
+      const b = await AG.open(AG.fileSource(f));
+      let kept = true;
+      try { await AG.saveLocal(f); } catch (e) { kept = false; console.info("not kept across reloads:", f.name, e.message); }
+      BUNDLES.set(key, b); RUNCACHE.delete(key);
+      ALLRUNS = [{ ...b.manifest.summary, file: key, local: true, kept }, ...ALLRUNS.filter((r) => r.file !== key)];
+      first ||= key;
+    } catch (e) { alert(`${f.name}: ${e.message}`); }
+  }
+  if (first) await showRun(first).catch(fail);
+}
+async function forget(name) {
+  const key = "local:" + name;
+  await AG.forgetLocal(name);
+  BUNDLES.delete(key); RUNCACHE.delete(key);
+  ALLRUNS = ALLRUNS.filter((r) => r.file !== key);
+  if (CURRENT === key || !ALLRUNS.length) { if (ALLRUNS.length) await showRun(ALLRUNS[0].file).catch(fail); else showEmpty(); }
+  else renderRuns(ALLRUNS, CURRENT);
+}
+function showEmpty() {
+  CURRENT = null;
+  for (const id of ["runscard", "budcard", "stage", "tlcard", "aboutcard"]) $("#" + id).hidden = true;
+  $("#capnote").hidden = true;
+  $("#loading").hidden = false;
+  $("#loading").innerHTML = "No run yet. Drop a <code>.agprof</code> file anywhere on this page, or use <b>Add .agprof</b> above.";
+  try { const u = new URL(location.href); u.searchParams.delete("run"); history.replaceState(null, "", u); } catch (e) {}
 }
 function wireDrop() {
   const z = $("#dropzone");
@@ -154,30 +183,44 @@ function wireDrop() {
   addEventListener("dragleave", () => { if (--depth <= 0) { depth = 0; z.hidden = true; } });
   addEventListener("dragover", (e) => e.preventDefault());
   addEventListener("drop", (e) => { e.preventDefault(); depth = 0; z.hidden = true; if (e.dataTransfer?.files?.length) addFiles(e.dataTransfer.files); });
-  $("#addfile").onchange = (e) => addFiles(e.target.files);
+  $("#addfile").onchange = (e) => { addFiles(e.target.files); e.target.value = ""; };
 }
 async function boot() {
   try { const t = localStorage.getItem("theme"); if (t) document.documentElement.setAttribute("data-theme", t); } catch (e) {}
   const params = new URLSearchParams(location.search);
   wireDrop();
-  let runs = [];
-  try { const r = await fetch("index.json"); if (r.ok) runs = await r.json(); } catch (e) {}
-  const localRows = [];
+  try { const r = await fetch("index.json"); if (r.ok) ALLRUNS = await r.json(); } catch (e) {}
+  const local = [];
   for (const f of await AG.listLocal()) {
     try {
       const b = await AG.open(AG.fileSource(f));
-      LOCAL["local:" + f.name] = b;
-      localRows.push({ ...b.manifest.summary, file: "local:" + f.name, local: true });
-    } catch (e) { console.warn("unreadable stored bundle", f.name, e); await AG.forgetLocal(f.name); }
+      BUNDLES.set("local:" + f.name, b);
+      local.push({ ...b.manifest.summary, file: "local:" + f.name, local: true, kept: true });
+    } catch (e) { console.info("dropping an unreadable stored bundle:", f.name, e.message); await AG.forgetLocal(f.name); }
   }
-  runs = [...localRows, ...runs];
-  const file = params.get("run") || runs[0]?.file;
-  if (!file) { $("#loading").innerHTML = "No run yet. Drop a <code>.agprof</code> file anywhere on this page, or use <b>Add .agprof</b> above."; return; }
+  ALLRUNS = [...local, ...ALLRUNS];
+  let file = params.get("run") || ALLRUNS[0]?.file;
+  if (file?.startsWith("local:") && !BUNDLES.has(file)) file = ALLRUNS[0]?.file;   // a local run this browser no longer has
+  if (!file) return showEmpty();
+  await showRun(file);
+}
+// Load a run and redraw everything in place.
+async function showRun(file) {
+  const seq = ++LOADSEQ, runs = ALLRUNS;
   RUNS.page = Math.floor(Math.max(0, runs.findIndex((r) => r.file === file)) / RUNS.per);
   renderRuns(runs, file);
+  $("#loading").textContent = "Loading run…"; $("#loading").hidden = false;
   const t0 = performance.now();
-  const bundle = LOCAL[file] || await AG.open(await AG.urlSource(file));
-  const run = await AG.materialize(bundle);
+  AG.timing.marks.length = 0;
+  if (!RUNCACHE.has(file)) {
+    if (!BUNDLES.has(file)) BUNDLES.set(file, await AG.open(await AG.urlSource(file)));
+    RUNCACHE.set(file, await AG.materialize(BUNDLES.get(file)));
+  }
+  const run = structuredClone(RUNCACHE.get(file));
+  if (seq !== LOADSEQ) return;   // another run was clicked meanwhile
+  const t1 = performance.now();
+  playing = false; playT = null; selNode = null; STATS = null; DRILL.tab = null; BUD.zoom = null; MW.clear();
+  TL.pin = null; TL.hover = null; TL.drag = null;
   prep(run);
   R.causeSeg = buildCauseSeg();
   R.hot = {};
@@ -187,15 +230,17 @@ async function boot() {
   renderHeader();
   buildMap();
   readout();
-  wire();
+  if (!WIRED) { wire(); WIRED = true; }
   const [a, b] = steadyWindow();
   W = [a, b]; VIEW = [a, b];
   $("#winlabel").textContent = `map shows ${fmtS(a)} → ${fmtS(b)} (${fmtS(b - a)})`;
   refresh();
   select(R.trainers[0]);
   renderCapture(run.meta.capture_status, run.meta.load_problems);
-  AG.timing.marks.push(["first paint", Math.round(performance.now() - t0)]);
-  window.AGPROF_READY = true;
+  CURRENT = file;
+  window.__timing = { file, load_ms: Math.round(t1 - t0), render_ms: Math.round(performance.now() - t1), marks: AG.timing.marks.slice() };
+  window.AGPROF_SHOWN = (window.AGPROF_SHOWN || 0) + 1;
+  try { const u = new URL(location.href); u.searchParams.set("run", file); history.replaceState(null, "", u); } catch (e) {}
 }
 // what was not captured, and why: an interrupted run, a hook that did not attach, a section that failed to load
 function renderCapture(c, problems) {
@@ -210,4 +255,4 @@ function renderCapture(c, problems) {
   el.hidden = !out.length;
   el.innerHTML = out.map((x) => `<div>${x}</div>`).join("");
 }
-boot().catch((e) => { $("#loading").textContent = "Failed to load run: " + e.message; console.error(e); });
+boot().catch(fail);

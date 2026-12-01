@@ -30,4 +30,4 @@ print("series equal:", x["series"] == y["series"], "| kernels equal:", x["kernel
 PY
 source <(/fsx/amine_dirhoussi/trackio-dashboard/tools/chromium-libs.sh $HOME/.cache/chromium-libs)
 cd $L/tests
-uv run --no-project --with playwright==1.55.0 --with numpy python view_check.py $O/shots-legacy $O/$N.agprof; echo "viewer rc=$?"
+uv run --no-project --with playwright==1.55.0 --with numpy python view_check.py $O/shots-legacy $O/$N.agprof ${EXTRA:-}; echo "viewer rc=$?"

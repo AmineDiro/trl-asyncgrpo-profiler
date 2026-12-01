@@ -8,26 +8,28 @@ Written during the run. Built for one property: whatever happens to the job, wha
 
 ```
 profiles/qwen-4gpu/
-  capture.json            written once on enter: name, t0, config, versions, GPUs, hook status, collector settings
-  trainer_r0.jsonl        one file per process, append only
+  capture.json            written once on enter by rank 0: name, model, config, versions, hook status, collector settings
+  trainer_r0.jsonl        one file per process, append only (plus a .pid file each, used to name processes)
   trainer_r1.jsonl
   rollout.jsonl
   telemetry.jsonl         sidecar: GPU, process, host, vLLM samples
-  health.jsonl            sidecar: /health probe
+  health_probe.jsonl      sidecar: /health probe
   processes.jsonl         sidecar: pid -> role, each time the process set changes
-  flame_<proc>.txt        py-spy collapsed stacks
+  sampler_status.json     sidecar: GPUs, driver, which NVML counters work, ptrace scope, py-spy binary
+  vllm_args.txt           sidecar: the `vllm serve` command line it found
+  pyspy.json, flame_<proc>.txt, pyspy_<proc>.log   py-spy window and collapsed stacks
   torch_trace_r0.json.gz  torch.profiler trace
-  sidecar.log, pyspy_<proc>.log
+  sidecar.log, build.log
   end.json                written on a clean exit; missing means the run was interrupted
 ```
 
 Rules:
 
 - One writer per file. No locks between processes.
-- Each line is one JSON object with a kind `k` and wall-clock times: `span`, `req0`, `req`, `group`, `sample`, `q`, `log`, `pid`, `overhead`. Same records as the prototype.
+- Each line is one JSON object with a kind `k` and wall-clock times: `span`, `req0`, `req`, `group`, `sample`, `q`, `log`, `pid`, `hooks`, `overhead`. Same records as the prototype, plus `hooks` (which hook points were found).
 - Writers buffer and flush at least every 2 s. A crash loses at most the last 2 s of one process.
 - The builder ignores a last line that does not parse, and any file that is missing.
-- Long runs: a file is closed and a new one opened (`rollout.0003.jsonl`) every 64 MB. Closed files are compressed by the sidecar. The builder reads them in order.
+- Not built yet: rotation for long runs (close a file and open `rollout.0003.jsonl` every 64 MB, compress closed files). Today each process writes one file for the whole run.
 
 Measured on one 60-step run (4 GPUs, about 5,400 requests, 11 minutes): the trainer log grows about 25 KB per step, the rollout log 28 KB per step, telemetry 7 KB per second. The torch.profiler trace of two steps is 25 MB and is the largest file by far. It is read by the builder and not copied into the bundle.
 
@@ -39,48 +41,57 @@ A zip file. One file per run, so it can be attached, uploaded and dropped on a p
 manifest.json             small, read first
 overview.bin              the whole run, downsampled
 steps.json                per-step summary table
-spans/0000.bin ...        detail, one entry per time chunk
+spans/0000.bin ...        detail, one entry per chunk
+spans/attrs.json          the spans' extra attributes (tokens, bytes, ...), indexed from the `attr` column
 requests/0000.bin ...
 series/0000.bin ...
+series/extra.json         anything under series that is not a per-sample list of numbers
 flames/<proc>.json        collapsed stacks
 kernels.json              GPU kernel view
-findings.json             optional, written by hand or by `agprof annotate`
+extra/<key>.json          other parts of the run, e.g. extra/health_probes.json
+findings.json             optional, hand-written findings (a findings.json in the capture dir is picked up by the build)
 ```
 
-No zip64, no encryption, no entry over 64 MB. `agprof check` verifies this.
+No zip64, no encryption, no entry over 64 MB. `agprof check` verifies the entry sizes, that every entry named in the manifest exists and passes its CRC, that rows are sorted by time, and lists series with many missing samples.
 
 ### manifest.json
 
-Everything the run index and the first screen need. Target size: under 50 KB.
+Everything the run index and the first screen need. Target size: under 50 KB (the series section lists one column per signal, which is most of it).
 
 ```jsonc
 {
-  "format": 1,                       // the viewer refuses a higher major version with a clear message
-  "meta": {                          // same content as the prototype's meta
-    "name": "qwen-4gpu", "t0_unix": 1764500000.0, "duration_s": 685.1,
-    "model": "...", "hardware": "...", "versions": {"trl": "...", "vllm": "...", "torch": "..."},
-    "config": {...}, "gpus": [...], "processes": [...]
+  "format": 1,                       // the viewer refuses a higher version with a clear message
+  "meta": {                          // name, t0_unix, duration_s, model, dataset, hardware, versions, config, gpus,
+    ...                              // processes, notes, the builder's summary numbers, optional findings
   },
-  "summary": {                       // headline numbers for the index card, computed by the builder
-    "steps": 60, "step_s_mean": 9.5, "samples_per_min": 425, "stale_frac": 0.05,
-    "trainer_computing": 0.47, "trainer_waiting": 0.44, "gen_tps": 52000, "worst_pause_s": 0.11
+  "summary": {                       // the run's row in the index, over the steady window
+    "name": "...", "label": "...", "date": "2026-12-01 10:02", "trl": "39a92dee8+pr8677", "steps": 60, "wall_s": 685,
+    "step_mean": 9.5, "step_median": 8.6, "busy": 0.47, "wait": 0.44, "pause_wait": 0.004, "pause_max": 0.11,
+    "stale_tok": 0.05, "tok_s": 52000, "samples_min": 425
   },
   "capture": {
     "complete": true,                // false when end.json is missing
-    "collectors": {"spans": "ok", "pyspy": "off", "kernels": "ok", "vllm_metrics": "ok", "diag": "off"},
-    "hooks": {"clip": "missing: AsyncGRPOTrainer._clip_grad_norm"},   // only hooks that did not attach
+    "collectors": {"spans": "ok", "requests": "ok", "telemetry": "ok", "kernels": "ok", "health_probe": "ok",
+                   "flames": {"trainer_r0": {"ok": true, "samples": 31000}, "vllm_api_0": {"ok": false, "log": "..."}}},
+    "hooks": {"clip": "missing: _clip_grad_norm"},    // only hooks that did not attach
+    "hooks_ok": ["backward", "fetch", "forward", "loop.requests", ...],
     "hook_errors": 0,
-    "overhead": {"trainer_r0": {"span_logging_s": 0.41, "records": 9120}, ...},
-    "profiled_steps": [30, 31]       // steps slowed by torch.profiler, excluded from the summary
+    "overhead": {"trainer_r0": {"span_logging_s": 0.41, "records": 9120}},
+    "profiled_steps": [45, 46],      // steps slowed by torch.profiler, excluded from the summary
+    "build_problems": {}             // section -> error, for a section the builder could not write
   },
-  "dict": {"lanes": ["trainer_r0", "trainer_r1", "rollout", "vllm_0"], "names": ["wait_data", "forward", ...]},
+  "dict": {"lanes": ["rollout", "trainer_r0", "trainer_r1", "vllm_0"], "names": ["backpressure", "backward", ...]},
   "sections": {
-    "overview": {"entry": "overview.bin", "buckets": 4096, "cols": [...]},
-    "spans":    {"chunk_s": 600, "chunks": [{"entry": "spans/0000.bin", "t0": 0, "t1": 600, "rows": 5310}, ...], "cols": [...]},
-    "requests": {...}, "series": {...},
-    "flames":   {"trainer_r0": {"entry": "flames/trainer_r0.json", "window": [212.0, 371.5], "rate_hz": 100}},
+    "overview": {"entry": "overview.bin", "buckets": 4096, "cols": [{"name": "lane/trainer_r0/forward", "dtype": "u8"}, ...]},
+    "spans":    {"cols": [...], "chunks": [{"entry": "spans/0000.bin", "rows": 6108, "t0": 0.9, "t1": 684.0}],
+                 "attrs": "spans/attrs.json", "max_span_s": 21.3},
+    "requests": {"cols": [...], "chunks": [...]},
+    "series":   {"cols": [...], "chunks": [...], "extra": "series/extra.json"},
+    "steps":    {"entry": "steps.json", "rows": 60},
+    "flames":   {"trainer_r0": {"entry": "flames/trainer_r0.json", "window": [212.0, 271.5], "rate_hz": 100}},
     "kernels":  {"entry": "kernels.json", "window": [300.1, 318.9]}
-  }
+  },
+  "extras": {"health_probes": "extra/health_probes.json"}
 }
 ```
 
@@ -88,15 +99,15 @@ A section that was not captured is absent from `sections`. The viewer treats abs
 
 ### Column entries (`.bin`)
 
-Spans, requests and series are tables of numbers. Each entry is the columns laid end to end as little-endian typed arrays. The manifest gives each column's name and dtype; with the chunk's `rows` that fixes every offset. The viewer wraps the inflated buffer in typed arrays without parsing anything.
+Spans, requests and series are tables of numbers. Each entry is the columns laid end to end as little-endian typed arrays, each column padded to a multiple of 8 bytes. The manifest gives each column's name and dtype; with the chunk's `rows` that fixes every offset, and the padding lets the viewer lay typed arrays straight over the inflated buffer.
 
 | Section | Columns |
 |---|---|
-| spans | `t0` f64, `t1` f64, `lane` u8, `name` u8 (both index into `dict`), `step` i32 (-1 = none), `attr` u32 (index into a small JSON side table in the same entry, 0 = none) |
-| requests | `t0` f64, `t_done` f64, `server` u8, `prompt_tokens` u32, `completion_tokens` u32, `version` u32, `fate` u8 (0 trained, 1 dropped stale, 2 dropped other, 3 unfinished), `group` u32 |
-| series | `t` f64, then one f32 column per signal (`gpu.0.util`, `proc.rollout.cpu_pct`, `vllm.0.running`, `queue.depth`, ...) |
+| spans | `t0` f64, `t1` f64, `lane` u8, `name` u8 (both index into `dict`), `step` i32, `attr` u32 (1-based index into `spans/attrs.json`, 0 = none) |
+| requests | `t0` f64, `t_first` f64, `t_done` f64, `server` i32, `prompt_tokens` i32, `completion_tokens` i32, `version` i32, `fate` i32 (0 trained, 1 dropped stale, 2 dropped other, 3 unfinished) |
+| series | `t` f64, then one f32 column per signal, named by its path (`gpu/0/util`, `proc/rollout/cpu_pct`, `vllm/0/running`, `queue/depth`, ...) |
 
-Missing samples are `NaN`. They are never written as 0. A missed `/metrics` scrape drawn as zero looked like vLLM stopping in the prototype.
+A missing integer is -2^31. Missing samples are `NaN`. They are never written as 0. A missed `/metrics` scrape drawn as zero looked like vLLM stopping in the prototype.
 
 Times are seconds since `meta.t0_unix`.
 
@@ -104,15 +115,17 @@ Times are seconds since `meta.t0_unix`.
 
 The whole run in a fixed number of buckets (4,096), whatever its length. This is what makes a long run open as fast as a short one.
 
-- For each lane and bucket: the fraction of the bucket spent in each of that lane's states (u8, 0 to 255). The timeline colours a pixel by the largest fraction and can show the mix on hover.
-- For each series and bucket: min, max, mean (f32). Drawing min and max keeps spikes visible after downsampling, which a plain mean would hide.
+- For each lane and bucket: the fraction of the bucket spent in each of that lane's states (u8, 0 to 255), columns `lane/<lane>/<state>`.
+- For each series and bucket: min, max, mean (f32), columns `series/<signal>/min|max|mean`. Drawing min and max keeps spikes visible after downsampling, which a plain mean would hide.
 - For requests: count started, count done, tokens generated per bucket.
+
+The builder writes the overview today; the viewer does not draw from it yet (see VIEWER.md).
 
 ### Chunks
 
-Detail sections are split by time. The builder picks one `chunk_s` for the run so that the largest chunk stays under about 2 MB compressed. The runs captured so far (about 11 minutes, 6,100 spans, 5,400 requests, 1,370 samples) fit in one chunk per section, so short runs cost one read per section, as today.
+Detail sections are split into chunks of consecutive rows (rows are sorted by start time): at most 250,000 spans or requests, or 40,000 samples, per chunk. Each chunk records its first and last start time. The runs captured so far (about 11 minutes, 6,100 spans, 5,400 requests, 1,370 samples) fit in one chunk per section.
 
-A span that crosses a chunk boundary is stored in the chunk where it starts; the manifest gives each section the length of its longest span (`max_span_s`) so the viewer knows how far back to look.
+A span that crosses a chunk boundary is stored in the chunk where it starts; `max_span_s` in the manifest is the longest span, so a reader knows how far back to look.
 
 ### Why not keep one `run.json`
 

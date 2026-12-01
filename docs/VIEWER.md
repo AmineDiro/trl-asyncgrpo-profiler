@@ -7,16 +7,20 @@ One static page, three ways to give it bundles. No server-side code in any of th
 ```bash
 agprof exec -- vllm serve ...            # start vLLM so py-spy can attach to it (see HOOKS.md)
 agprof build profiles/qwen-4gpu          # capture dir -> profiles/qwen-4gpu.agprof (automatic at the end of profile())
-agprof check profiles/qwen-4gpu.agprof   # validate: format, sizes, fraction of missing samples per signal, hook status
-agprof ls profiles/                      # one line per bundle: name, steps, step time, samples/min, stale %
+agprof check profiles/qwen-4gpu.agprof   # validate: format, entries, sizes, row order, missing samples per signal, hook status
+agprof ls profiles/                      # one line per bundle: name, steps, step time, computing, starved, stale, tok/s, samples/min
 agprof view profiles/                    # local viewer on every bundle under the path; opens the browser
-agprof push profiles/*.agprof --repo me/asyncgrpo-profiles   # upload to a Hub dataset repo, update its index.json
-agprof annotate run.agprof findings.json # attach hand-written findings shown at the top of the run
 ```
+
+Without the package installed, `python -m trl_asyncgrpo_profile.cli <command>` is the same thing.
+
+Not built yet: `agprof push` (upload to a Hub dataset repo and maintain its `index.json`) and `agprof annotate` (attach findings to an existing bundle; today a `findings.json` in the capture directory is picked up by `agprof build`).
 
 `agprof view` is a small stdlib HTTP server: it serves the viewer files, an `index.json` made from the manifests it finds, and the bundles with Range support. It binds to localhost and picks a free port. On a cluster, `agprof view --port 8123` plus an SSH tunnel does the job; nothing leaves the machine.
 
 ## Space
+
+Status: the page already runs from any static host (it only needs `index.html`, the `.js` files, and optionally an `index.json` plus bundles next to them). Drag and drop and `?run=<url>` work. The Space itself is not deployed, and `?repo=` with Hub sign-in is not built.
 
 A static Space serving the same viewer files. Three sources of runs:
 
@@ -30,7 +34,7 @@ The page URL keeps the selected run, window and layer, so a view can be shared a
 
 ## Loading
 
-What "fast" means here, as targets to test against:
+What "fast" means here, as targets to test against. The reader records its own timings (`AG.timing.marks` in the page: directory, manifest, entries read, run object, first paint), and the viewer check prints them.
 
 | Step | Reads | Target |
 |---|---|---|
@@ -39,9 +43,9 @@ What "fast" means here, as targets to test against:
 | Zoom in | the span, request and series chunks that overlap the window | under 300 ms per chunk, cached |
 | Open a drilldown | that flame or `kernels.json` | on demand only |
 
-How:
+How (the first item is built; the rest is the plan for long runs):
 
-- **Never read the whole file.** The zip directory is read from the last 64 KB. Each entry is then one slice (local) or one Range request (remote).
+- **Never read the whole file.** The zip directory is read from the last 64 KB. Each entry is then one slice (local) or one Range request (remote). If a server ignores Range, the reader falls back to the whole file. Today the page still asks for every entry of the run it opens, and turns the columns back into the objects the drawing code was written for.
 - **Overview first.** At full zoom-out every pixel of the timeline covers more time than a bucket, so the overview is all that is needed. Detail chunks are fetched when the window is narrow enough that a bucket is wider than about two pixels, and only for the visible window.
 - **No parsing for tables.** Column entries become typed arrays over the inflated buffer. Spans are sorted by start time, so the visible range is a binary search.
 - **Inflate and index off the main thread.** A worker owns the bundle reader and posts typed arrays back as transferables. The page stays responsive while a chunk loads.

@@ -181,6 +181,10 @@ class Procs:
                     role = r
             if role is None and (cmd.startswith("py-spy") or "/py-spy" in cmd) and ppid == os.getpid():
                 role = "py-spy"
+            if role is None and launchers and under_launcher(pid):
+                # an unnamed process of the server, e.g. the GPU worker each engine spawns under data parallelism: the
+                # builder names it from its parent and from the GPU NVML lists it on
+                role = f"other:{pid}"
             if role is not None:
                 found[pid] = (p, ppid, cmd, role)
         for pid, (p, ppid, cmd, role) in found.items():

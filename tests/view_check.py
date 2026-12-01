@@ -14,9 +14,12 @@ paths = sys.argv[2:]
 first = next(str(p) for a in paths for p in ([Path(a)] if a.endswith(".agprof") else sorted(Path(a).rglob("*.agprof"))))
 PORT = 8765
 srv = subprocess.Popen([sys.executable, "-m", "trl_asyncgrpo_profile.cli", "view", *paths, "--port", str(PORT), "--no-browser"])
-time.sleep(2)
+import socket
+for _ in range(240):
+    try: socket.create_connection(("127.0.0.1", PORT), timeout=1).close(); break
+    except OSError: time.sleep(0.5)
 errors = []
-ready = "window.AGPROF_READY === true"
+shown = lambda n: f"(window.AGPROF_SHOWN || 0) >= {n}"
 try:
     with sync_playwright() as p:
         b = p.chromium.launch(executable_path=str(next(Path.home().glob(".cache/ms-playwright/chromium_headless_shell-1187/*/headless_shell"))))
@@ -24,11 +27,13 @@ try:
             page = b.new_page(viewport={"width": 1500, "height": 1000}, color_scheme=scheme)
             page.on("console", lambda m: errors.append(f"[{m.type}] {m.text}") if m.type in ("error", "warning") else None)
             page.on("pageerror", lambda e: errors.append(f"[pageerror] {e}"))
-            page.goto(f"http://127.0.0.1:{PORT}/"); page.wait_for_function(ready, timeout=60000); page.wait_for_timeout(800)
+            page.goto(f"http://127.0.0.1:{PORT}/"); page.wait_for_function(shown(1), timeout=60000); page.wait_for_timeout(800)
             page.screenshot(path=str(out / f"{scheme}-full.png"), full_page=True)
             if scheme == "light":
-                print("timing", page.evaluate("AG.timing.marks"))
-                print("runs in index", page.locator("#runs tbody tr").count(), "| capture note:", page.locator("#capnote").inner_text() if page.locator("#capnote").is_visible() else "none")
+                print("timing", page.evaluate("window.__timing"))
+                n_runs = page.locator("#runs tbody tr").count()
+                print("runs in index", n_runs, "| header:", page.locator("#lede").inner_text()[:200].replace("\n", " "))
+                print("capture note:", page.locator("#capnote").inner_text() if page.locator("#capnote").is_visible() else "none")
                 page.click("#maptoggle"); page.wait_for_timeout(400)
                 for l in ["blocking", "waste", "cpu", "gpu", "mem", "net"]:
                     page.click(f'#layers button[data-l="{l}"]'); page.wait_for_timeout(300)
@@ -39,6 +44,8 @@ try:
                     for i in range(page.locator("#d-tabs button").count()):
                         page.locator("#d-tabs button").nth(i).click(); page.wait_for_timeout(400)
                         page.locator("#drill").screenshot(path=str(out / f"drill-{node}-{i}.png"))
+                for i in range(page.locator("#d-pick button").count()):
+                    page.locator("#d-pick button").nth(i).click(); page.wait_for_timeout(300)
                 for i in range(page.locator("#rank button").count()):
                     page.locator("#rank button").nth(i).click(); page.wait_for_timeout(700)
                     page.locator("#drill").screenshot(path=str(out / f"find-{i}-drill.png"))
@@ -49,17 +56,26 @@ try:
                 page.screenshot(clip=clip, path=str(out / "tl-hover.png"))
                 for _ in range(6): page.mouse.wheel(0, -200); page.wait_for_timeout(60)
                 page.wait_for_timeout(400); page.screenshot(clip=clip, path=str(out / "tl-zoom.png"))
+                k = 1
+                # switching runs happens in place: the page must not reload (a reload loses a private Space's token)
+                page.evaluate("window.__noreload = 1")
+                for i in range(1, n_runs):
+                    page.locator("#runs tbody tr").nth(i).click(); k += 1
+                    page.wait_for_function(shown(k), timeout=60000); page.wait_for_timeout(500)
+                    print("switched to", page.evaluate("R.meta.name"), page.evaluate("window.__timing"))
+                    page.screenshot(path=str(out / f"switch-{i}.png"), full_page=True)
                 # the drop path: same code as drag and drop, through the file input
-                page.set_input_files("#addfile", first)
-                page.wait_for_url("**run=local**", timeout=60000); page.wait_for_function(ready, timeout=60000); page.wait_for_timeout(600)
-                n_local = page.locator("#runs .forget").count()
-                print("local runs after adding a file:", n_local, "| url:", page.url)
-                if n_local != 1: errors.append("dropped bundle did not come back as a local run")
+                page.set_input_files("#addfile", first); k += 1
+                page.wait_for_function(shown(k), timeout=60000); page.wait_for_timeout(600)
+                print("local runs after adding a file:", page.locator("#runs .forget").count(), "| url:", page.url)
+                if page.locator("#runs .forget").count() != 1: errors.append("added bundle is not listed as a local run")
+                if page.evaluate("window.__noreload") != 1: errors.append("the page reloaded while switching or adding runs")
                 page.screenshot(path=str(out / "local-run.png"))
-                page.reload(); page.wait_for_function(ready, timeout=60000)
+                page.reload(); page.wait_for_function(shown(1), timeout=60000)
                 if page.locator("#runs .forget").count() != 1: errors.append("local run did not survive a reload")
-                page.locator("#runs .forget").first.click(); page.wait_for_function(ready, timeout=60000)
-                if page.locator("#runs .forget").count() != 0: errors.append("forget did not remove the local run")
+                print("after reload, current run:", page.evaluate("CURRENT"))
+                page.locator("#runs .forget").first.click(); page.wait_for_timeout(1500)
+                if page.locator("#runs .forget").count() != 0: errors.append("forget did not take the local run off the list")
             page.close()
         b.close()
 finally:

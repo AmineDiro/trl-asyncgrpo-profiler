@@ -167,9 +167,13 @@ function renderDrill() {
   }
   $("#d-eyebrow").textContent = `drilldown · window ${fmtS(S.w0)} → ${fmtS(S.w1)}`;
   $("#d-title").textContent = title; $("#d-desc").textContent = desc;
+  // component picker: the only way to change component while the system map is collapsed
+  const comps = [...R.trainers.map((t) => [t, `Trainer rank ${t.slice(9)}`]), ["rollout", "Rollout worker"], ["queue", "Rollout queue"], ...R.vllms.map((v) => [v, `vLLM ${v.slice(5)}`]), ["sync", "Weight sync"], ["system", "Whole system"]];
+  $("#d-pick").innerHTML = comps.map(([k, l]) => `<button data-n="${k}" aria-pressed="${k === id}">${l}</button>`).join("");
+  $$("#d-pick button").forEach((b) => (b.onclick = () => select(b.dataset.n)));
   if (!DRILL.tab || !tabs.find((t) => t.k === DRILL.tab)) DRILL.tab = tabs[0].k;
-  $("#d-tabs").innerHTML = tabs.map((t) => `<button role="tab" data-k="${t.k}" aria-selected="${t.k === DRILL.tab}">${t.label}</button>`).join("") + `<button role="tab" data-k="__sys" style="margin-left:auto">Whole system ›</button>`;
-  $$("#d-tabs button").forEach((b) => (b.onclick = () => { if (b.dataset.k === "__sys") return select("system"); DRILL.tab = b.dataset.k; renderDrill(); }));
+  $("#d-tabs").innerHTML = tabs.map((t) => `<button role="tab" data-k="${t.k}" aria-selected="${t.k === DRILL.tab}">${t.label}</button>`).join("");
+  $$("#d-tabs button").forEach((b) => (b.onclick = () => { DRILL.tab = b.dataset.k; renderDrill(); }));
   const pane = $("#d-pane"); pane.innerHTML = "";
   tabs.find((t) => t.k === DRILL.tab).fn(pane);
 }
