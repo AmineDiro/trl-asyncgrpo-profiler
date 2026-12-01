@@ -88,6 +88,17 @@ def build_run(RAW, NAME, warmup_steps=5):
     pyspy = jload("pyspy.json")
     pyspy_exit = jload("pyspy_exit.json")
 
+    # Captures made before the per-step sync callback was hooked have one whole-sync span (the sync at the start of
+    # training) and the parts of every other sync. Rebuild the missing whole-sync spans from their parts.
+    for lane, recs in trainer.items():
+        have = {r.get("step") for r in recs if r["k"] == "span" and r["name"] == "sync"}
+        parts = {}
+        for r in recs:
+            if r["k"] == "span" and r["name"] in ("sync_pause", "sync_gather", "sync_transfer", "sync_resume") and r.get("step") not in have:
+                a = parts.setdefault(r.get("step"), [r["t0"], r["t1"]])
+                a[0], a[1] = min(a[0], r["t0"]), max(a[1], r["t1"])
+        for step, (t0, t1) in parts.items():
+            recs.append({"k": "span", "lane": lane, "name": "sync", "t0": t0, "t1": t1, "step": step, "attrs": {"derived": True}})
     spans_raw = [r for recs in trainer.values() for r in recs if r["k"] == "span"]
     spans_raw += [r for r in rollout if r["k"] == "span"]
     r0 = trainer.get("trainer_r0", [])
