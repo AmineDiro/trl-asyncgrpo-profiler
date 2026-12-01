@@ -50,6 +50,20 @@ def build_tools(rollout, req_done, T0, END, ts):
         return None, None, None, None
     rel = lambda t: round(t - T0, 4)  # noqa: E731
 
+    # A record marked `nested` (made automatically inside a wrapped call) or `outer` (a wrapper whose call a manual
+    # span describes) is listed with the calls but its time is already in another record: it adds to no total.
+    # A wrapper's `inner_wait_s` is the part of its time the records inside spent waiting.
+    def counted(r):
+        a = r.get("a") or {}
+        return not (a.get("nested") or a.get("outer"))
+
+    def wait_run(r):
+        run = r["t1"] - r["t0"]
+        shift = min(run, max(0.0, float((r.get("a") or {}).get("inner_wait_s") or 0.0)))
+        return r["t0"] - r["tq"] + shift, run - shift
+
+    tot = [r for r in recs if counted(r)]
+
     names = sorted({r["name"] for r in recs})
     ni = {n: i for i, n in enumerate(names)}
     attrs, tools = [], {k: [] for k in ("tq", "t0", "t1", "name", "ok", "ro", "g", "turn", "attr")}
@@ -88,11 +102,11 @@ def build_tools(rollout, req_done, T0, END, ts):
 
     series = None
     if recs and ts:
-        slots = [int((r.get("a") or {}).get("slots") or 1) for r in recs]
+        slots = [int((r.get("a") or {}).get("slots") or 1) for r in tot]
         series = {
             "waiting": count_at([r["tq"] for r in recs], [r["t0"] for r in recs]),
-            "running": count_at([r["t0"] for r in recs], [r["t1"] for r in recs]),
-            "slots_held": count_at([r["t0"] for r in recs], [r["t1"] for r in recs], slots),
+            "running": count_at([r["t0"] for r in tot], [r["t1"] for r in tot]),
+            "slots_held": count_at([r["t0"] for r in tot], [r["t1"] for r in tot], slots),
         }
         last = max(r["t1"] for r in recs)
         first = min(r["tq"] for r in recs)
@@ -101,15 +115,16 @@ def build_tools(rollout, req_done, T0, END, ts):
 
     # per rollout: where its wall time went
     by_ro = collections.defaultdict(list)
-    for r in recs:
+    for r in tot:
         if r.get("ro") is not None:
             by_ro[r["ro"]].append(r)
     rollouts = {k: [] for k in ("id", "g", "t0", "t1", "gen_s", "n_req", "n_tools", "wait_s", "run_s", "ok", "gen",
                                 "pre_s", "between_s", "post_s")}
     per_name = {n: {"wait": [], "run": [], "fail": 0} for n in names}
-    for r in recs:
-        per_name[r["name"]]["wait"].append(r["t0"] - r["tq"])
-        per_name[r["name"]]["run"].append(r["t1"] - r["t0"])
+    for r in tot:
+        w, x = wait_run(r)
+        per_name[r["name"]]["wait"].append(w)
+        per_name[r["name"]]["run"].append(x)
         per_name[r["name"]]["fail"] += 0 if r["ok"] else 1
     ro_split = []  # per rollout: {name: [wait, run]}
     for r in sorted(ro_recs, key=lambda r: r["t0"]):
@@ -117,8 +132,9 @@ def build_tools(rollout, req_done, T0, END, ts):
         calls = by_ro.get(r["id"], [])
         split = collections.defaultdict(lambda: [0.0, 0.0])
         for c in calls:
-            split[c["name"]][0] += c["t0"] - c["tq"]
-            split[c["name"]][1] += c["t1"] - c["t0"]
+            w, x = wait_run(c)
+            split[c["name"]][0] += w
+            split[c["name"]][1] += x
         rollouts["id"].append(r["id"])
         rollouts["g"].append(r.get("g", -1))
         rollouts["t0"].append(rel(r["t0"]))
@@ -146,7 +162,7 @@ def build_tools(rollout, req_done, T0, END, ts):
     rollouts["split"] = ro_split
 
     wall = sum(b - a for a, b in zip(rollouts["t0"], rollouts["t1"]))
-    summ = {"calls": len(recs), "rollouts": len(ro_recs), "limits": limits}
+    summ = {"calls": len(tot), "rollouts": len(ro_recs), "limits": limits}
     if ro_recs:
         gen, wait, run = sum(rollouts["gen_s"]), sum(rollouts["wait_s"]), sum(rollouts["run_s"])
         summ["calls_per_rollout"] = round(sum(rollouts["n_tools"]) / len(ro_recs), 2)

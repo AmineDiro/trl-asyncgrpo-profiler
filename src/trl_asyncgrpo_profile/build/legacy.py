@@ -455,7 +455,10 @@ def build_run(RAW, NAME, warmup_steps=5):
     qrecs = sorted((r for r in rollout if r["k"] == "q"), key=lambda r: r["t"])
     qt = [r["t"] for r in qrecs]
     queue = {k: [] for k in ("depth", "in_flight", "score_queue", "kv_cap", "token_allowance_left")}
-    has_lag = any(isinstance(r.get("lag"), list) and r["lag"][0] is not None for r in qrecs)
+    # event-loop lag of the rollout worker: one `lag` record per late wake-up, covering the time the loop was blocked.
+    # (Captures made before those records existed carry a (max, mean) pair on each gauge record instead.)
+    lag_recs = [r for r in rollout if r["k"] == "lag"]
+    has_lag = not lag_recs and any(isinstance(r.get("lag"), list) and r["lag"][0] is not None for r in qrecs)
     if has_lag:
         queue["loop_lag_s"] = []
     for t in ts:
@@ -473,6 +476,15 @@ def build_run(RAW, NAME, warmup_steps=5):
         if has_lag:
             lag = q.get("lag")
             queue["loop_lag_s"].append(round(lag[0], 4) if isinstance(lag, list) and lag[0] is not None else None)
+    if lag_recs:
+        # every sample inside a blocked interval (at least the first one after its start) shows how long it lasted
+        lag = [None if v is None else 0.0 for v in queue["depth"]]
+        for r in lag_recs:
+            i0 = bisect.bisect_left(ts, r["t0"])
+            for i in range(i0, min(len(ts), max(i0 + 1, bisect.bisect_right(ts, r["t1"])))):
+                lag[i] = max(lag[i] or 0.0, round(r["t1"] - r["t0"], 4))
+        queue["loop_lag_s"] = lag
+        has_lag = True
     series["queue"] = queue
 
     from .tools import build_http_errors, build_tools, build_waits
