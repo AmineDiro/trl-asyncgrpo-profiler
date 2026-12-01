@@ -37,13 +37,13 @@ class Flame {
   }
   path(n) { const p = []; const walk = (x, acc) => { if (x === n) { p.push(...acc, x); return true; } return x.ch.some((c) => walk(c, [...acc, x])); }; walk(this.root, []); return p; }
   draw() {
-    const RH = 19;
+    const RH = this.opts.rh || 19;
     const depth = (n) => 1 + Math.max(0, ...n.ch.filter((c) => c.v / this.zoom.v > 0.002).map(depth));
     const anc = this.path(this.zoom);
     const rows = Math.min(60, anc.length - 1 + depth(this.zoom));
     const [ctx, w] = setupCanvas(this.c, rows * RH + 2);
     ctx.fillStyle = cssv("--panel"); ctx.fillRect(0, 0, w, rows * RH + 2);
-    ctx.font = `11.5px ${cssv("--font-mono")}`; ctx.textBaseline = "middle";
+    ctx.font = `${RH > 22 ? 12.5 : 11.5}px ${cssv("--font-mono")}`; ctx.textBaseline = "middle";
     this.rects = [];
     const box = (n, x, y, ww, faded) => {
       const col = this.opts.color ? this.opts.color(n) : cssv("--c-fwd");
@@ -202,10 +202,12 @@ function paneKernels(p) {
   const tot = cats.reduce((a, c) => a + c[1], 0);
   const CC = { gemm: "--c-fwd", attention: "--c-bwd", nccl: "--c-xfer", elementwise: "--c-score", optimizer: "--c-opt", memcpy: "--c-gen", other: "--c-collate", idle: "--c-idle" };
   p.innerHTML = `<div class="small">torch.profiler on rank 0, steps ${K.steps?.join("–")} (t = ${fmtS(K.window[0])} → ${fmtS(K.window[1])}). Idle = GPU stream had nothing running.</div>
-  <div class="why" style="border:0;padding:0"><div class="w sev0"><div class="bars" style="height:14px">${cats.map(([k, v]) => `<span style="width:${(100 * v) / tot}%;background:var(${CC[k] || "--c-other"})" title="${k} ${pct(v / tot)}"></span>`).join("")}</div><div class="bl">${cats.map(([k, v]) => `<span><i style="display:inline-block;width:8px;height:8px;border-radius:2px;background:var(${CC[k] || "--c-other"});margin-right:4px"></i>${k} ${pct(v / tot)} (${fmtS(v / 1000)})</span>`).join("")}</div></div></div>
+  <div class="why" style="border:0;padding:0"><div class="w sev0"><div class="bars" style="height:22px">${cats.map(([k, v]) => `<span data-kc="${k}" style="width:${(100 * v) / tot}%;background:var(${CC[k] || "--c-other"})"></span>`).join("")}</div><div class="bl">${cats.map(([k, v]) => `<span data-kc="${k}"><i style="display:inline-block;width:8px;height:8px;border-radius:2px;background:var(${CC[k] || "--c-other"});margin-right:4px"></i>${k} ${pct(v / tot)} (${fmtS(v / 1000)})</span>`).join("")}</div></div></div>
   <canvas class="ktl" style="width:100%;height:34px;display:block"></canvas>
   ${K.stacks && Object.keys(K.stacks).length ? `<div class="klay"></div><h4 style="margin:10px 0 0;font-size:14px">GPU time flame: phase → module → kernel</h4><div class="small">Click a block to zoom in.</div><div class="crumbs"></div><canvas class="flame"></canvas>` : ""}
   <h4 style="margin:6px 0 0;font-size:14px">Top kernels</h4><div class="ktop"></div>`;
+  const KCDESC = { idle: "No kernel was running on the GPU: the trainer was waiting for data, on the CPU, or between launches.", elementwise: "Element-wise tensor ops: adds, multiplies, casts, activations, layer norm pieces, copies between dtypes.", gemm: "Matrix multiplies: the linear layers (projections and MLP).", nccl: "NCCL collectives between trainer ranks: FSDP all-gather of parameters, reduce-scatter of gradients, broadcasts.", attention: "The attention kernel itself (flash attention forward and backward).", memcpy: "Copies between host and GPU memory.", optimizer: "Optimizer update kernels.", other: "Kernels that match none of the categories above." };
+  $$("[data-kc]", p).forEach((e) => { const k = e.dataset.kc, v = K.by_category[k]; e.onmousemove = (ev) => showTip(ev, `${SW(cssv(CC[k] || "--c-other"))}<b>${esc(k)}</b><br>${fmtS(v / 1000)} · ${pct(v / tot)} of the profiled window<br><span class="muted">${KCDESC[k] || ""}</span>`); e.onmouseleave = hideTip; });
   if (K.timeline?.length) {
     const c = $(".ktl", p); const [ctx, w, h] = setupCanvas(c, 34);
     const a = K.window[0], b = K.window[1];
@@ -217,45 +219,96 @@ function paneKernels(p) {
   }
   if (K.stacks && Object.keys(K.stacks).length) {
     kernelTables($(".klay", p), K);
-    new Flame($(".flame", p), stacksToTree(K.stacks, "GPU time"), { color: (n) => cssv(CC[kcat(n.name)] || "--c-fwd"), kind: (n) => "GPU kernel category: " + kcat(n.name), fmt: (v) => fmtS(v / 1000), onZoom: (a, f) => crumbs($(".crumbs", p), a, f) });
+    new Flame($(".flame", p), stacksToTree(K.stacks, "GPU time"), { rh: 28, color: (n) => cssv(CC[kcat(n.name)] || "--c-fwd"), kind: (n) => "GPU kernel category: " + kcat(n.name), fmt: (v) => fmtS(v / 1000), onZoom: (a, f) => crumbs($(".crumbs", p), a, f) });
   }
   const mx = Math.max(...K.top.map((k) => k.cuda_ms));
   $(".ktop", p).innerHTML = `<table><tr><th>kernel</th><th>category</th><th class="n">calls</th><th class="n">GPU time</th><th style="width:22%"></th></tr>${K.top.slice(0, 20).map((k) => `<tr><td class="mono" style="font-size:12px;word-break:break-all">${esc(k.name.slice(0, 110))}</td><td>${k.category}</td><td class="n">${fmtN(k.calls)}</td><td class="n">${fmtS(k.cuda_ms / 1000)}</td><td><div class="kbar" style="width:${(100 * k.cuda_ms) / mx}%;background:var(${CC[k.category] || "--c-other"})"></div></td></tr>`).join("")}</table>`;
 }
 // GPU time per layer and per module, from the profiler's module stacks ("phase;model;layers.3;mlp;down_proj;kernel" -> ms)
 const KPH = [["forward", "forward", "--c-fwd"], ["recompute", "backward: recompute (gradient checkpointing reruns the forward)", "--c-collate"], ["backward", "backward: gradients", "--c-bwd"]];
+const KM = { metric: "total", layer: null };
 function kernelTables(box, K) {
-  const layers = new Map(), mods = new Map(), outside = new Map();
-  const add = (m, k, ph, v) => { if (!m.has(k)) m.set(k, { forward: 0, recompute: 0, backward: 0, other: 0 }); m.get(k)[ph] += v; };
+  const layers = new Map(), mods = new Map(), outside = new Map(), perLayer = new Map();
+  const zero = () => ({ forward: 0, recompute: 0, backward: 0, other: 0 });
+  const add = (m, k, ph, v) => { if (!m.has(k)) m.set(k, zero()); m.get(k)[ph] += v; };
   let total = 0;
   for (const [key, ms] of Object.entries(K.stacks)) {
     const parts = key.split(";"); total += ms;
     const ph = parts[0] === "backward" ? (parts[1] === "recompute" ? "recompute" : "backward") : parts[0] === "forward" ? "forward" : "other";
     const li = parts.findIndex((x) => /^layers\.\d+$/.test(x));
-    if (li < 0) { add(outside, parts.slice(0, -1).filter((x) => x !== "model").join(" · ") || parts[0], ph === "other" ? "other" : ph, ms); continue; }
-    add(layers, +parts[li].slice(7), ph, ms);
-    const mod = parts.slice(li + 1, -1).join(".") || (ph === "backward" ? "(whole layer: backward kernels carry no module)" : "(layer itself)");
-    add(mods, mod, ph, ms);
+    if (li < 0) { add(outside, parts.slice(0, -1).filter((x) => x !== "model").join(" · ") || parts[0], ph, ms); continue; }
+    const L = +parts[li].slice(7);
+    add(layers, L, ph, ms);
+    const path = parts.slice(li + 1, -1);
+    add(mods, path.join(".") || (ph === "backward" ? "(whole layer: backward kernels carry no module)" : "(layer itself)"), ph, ms);
+    if (!perLayer.has(L)) perLayer.set(L, { mods: new Map(), kern: new Map() });
+    const P = perLayer.get(L);
+    add(P.mods, path.join(".") || (ph === "backward" ? "gradients (whole layer)" : "(layer itself)"), ph, ms);
+    const kk = parts[parts.length - 1] + "\u0001" + ph; P.kern.set(kk, (P.kern.get(kk) || 0) + ms);
   }
   const sum = (o) => o.forward + o.recompute + o.backward + o.other;
+  const val = (o) => (KM.metric === "total" ? sum(o) : o[KM.metric]);
+  const nStep = K.steps?.length || 2;
+  const tipOf = (name, o) => `<b>${esc(name)}</b><br>` + KPH.map(([k, l, c]) => `${SW(cssv(c))}${l.split(":")[0] === "backward" ? l.replace("backward: ", "") : l}: <b>${o[k] ? fmtS(o[k] / 1000) : "–"}</b>`).join("<br>") + (o.other ? `<br>${SW(cssv("--c-other"))}other: <b>${fmtS(o.other / 1000)}</b>` : "") + `<br><span class="muted">total ${fmtS(sum(o) / 1000)} · ${pct(sum(o) / total, 1)} of GPU kernel time · ${fmtS(sum(o) / 1000 / nStep)} per step</span>`;
+  const TIPS = [];
+  const tip = (name, o) => { TIPS.push(tipOf(name, o)); return `data-kt="${TIPS.length - 1}"`; };
   const bar = (o, mx) => `<div class="kstack" style="width:${(100 * sum(o)) / mx}%">${KPH.map(([k, , c]) => o[k] ? `<span style="flex:${o[k]};background:var(${c})"></span>` : "").join("")}${o.other ? `<span style="flex:${o.other};background:var(--c-other)"></span>` : ""}</div>`;
-  const cell = (v) => `<td class="n">${v ? fmtS(v / 1000) : "–"}</td>`;
-  const table = (title, note, rows, first) => {
+  const cell = (v, c) => `<td class="n">${v ? `<i class="kdot" style="background:var(${c})"></i>${fmtS(v / 1000)}` : "–"}</td>`;
+  const table = (title, note, rows, first, click) => {
     const mx = Math.max(...rows.map(([, o]) => sum(o)), 1e-9);
-    return `<h4 style="margin:12px 0 0;font-size:14px">${title}</h4><div class="small">${note}</div><table class="klt"><tr><th>${first}</th><th class="n">forward</th><th class="n">recompute</th><th class="n">gradients</th><th class="n">total</th><th class="n">share</th><th style="width:34%"></th></tr>` +
-      rows.map(([k, o]) => `<tr><td class="mono">${esc(String(k))}</td>${cell(o.forward)}${cell(o.recompute)}${cell(o.backward)}<td class="n"><b>${fmtS(sum(o) / 1000)}</b></td><td class="n">${pct(sum(o) / total, 1)}</td><td>${bar(o, mx)}</td></tr>`).join("") + `</table>`;
+    return `<h4 style="margin:14px 0 0;font-size:14px">${title}</h4><div class="small">${note}</div><table class="klt"><tr><th>${first}</th><th class="n">forward</th><th class="n">recompute</th><th class="n">gradients</th><th class="n">total</th><th class="n">share</th><th style="width:34%"></th></tr>` +
+      rows.map(([k, o, id]) => `<tr ${tip(String(k), o)} ${click && id != null ? `data-layer="${id}" class="clk${KM.layer === id ? " on" : ""}"` : ""}><td class="mono">${esc(String(k))}</td>${cell(o.forward, "--c-fwd")}${cell(o.recompute, "--c-collate")}${cell(o.backward, "--c-bwd")}<td class="n"><b>${fmtS(sum(o) / 1000)}</b></td><td class="n">${pct(sum(o) / total, 1)}</td><td>${bar(o, mx)}</td></tr>`).join("") + `</table>`;
   };
   const legend = `<div class="bl" style="margin-top:6px;display:flex;gap:16px;flex-wrap:wrap">${KPH.map(([, l, c]) => `<span><i style="display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;background:var(${c})"></i>${l}</span>`).join("")}</div>`;
-  const lrows = [...layers.entries()].sort((a, b) => a[0] - b[0]).map(([k, o]) => ["layer " + k, o]);
+  const lrows = [...layers.entries()].sort((a, b) => a[0] - b[0]).map(([k, o]) => ["layer " + k, o, k]);
   const lsum = lrows.reduce((a, [, o]) => a + sum(o), 0);
   const mrows = [...mods.entries()].sort((a, b) => sum(b[1]) - sum(a[1]));
   const orows = [...outside.entries()].sort((a, b) => sum(b[1]) - sum(a[1])).filter(([, o]) => sum(o) / total >= 0.001);
-  box.innerHTML = `<h4 style="margin:12px 0 0;font-size:14px">GPU kernel time: ${fmtS(total / 1000)} over ${K.steps?.length || 2} profiled steps</h4><div class="small">Sum of kernel durations on rank 0's GPU. ${pct(lsum / total)} is inside the ${lrows.length} transformer layers.</div>${legend}`
+
+  // model map: one block per part of the model, in execution order, coloured by GPU time
+  const heat = (f) => `color-mix(in srgb, var(--heat3) ${Math.round(8 + 80 * clamp(f, 0, 1))}%, var(--panel))`;
+  const pre = orows.filter(([k]) => /^forward$|embed/.test(k)), post = orows.filter(([k]) => !/^forward$|embed/.test(k));
+  const blocks = [...pre.map(([k, o]) => [k === "forward" ? "embed + glue" : k, o, null]), ...lrows.map(([k, o, id]) => [String(id), o, id]), ...post.map(([k, o]) => [k.replace(/^(forward|backward) · /, ""), o, null])];
+  const bmx = Math.max(...blocks.map(([, o]) => val(o)), 1e-9);
+  const metrics = [["total", "Total"], ["forward", "Forward"], ["recompute", "Recompute"], ["backward", "Gradients"]];
+  let h = `<h4 style="margin:12px 0 0;font-size:14px">Model map: GPU kernel time per block</h4><div class="small">${fmtS(total / 1000)} of kernel time over ${nStep} profiled steps on rank 0; ${pct(lsum / total)} is inside the ${lrows.length} transformer layers. Darker = more time. Click a layer to open it.</div>
+    <div class="seg" id="km-metric" style="margin:8px 0 6px">${metrics.map(([k, l]) => `<button data-m="${k}" aria-pressed="${KM.metric === k}">${l}</button>`).join("")}</div>
+    <div class="kmap">${blocks.map(([k, o, id]) => `<div class="kb${id != null ? " lay" : " wide"}${KM.layer === id && id != null ? " on" : ""}" ${id != null ? `data-layer="${id}"` : ""} ${tip(id != null ? "layer " + id : k, o)} style="background:${heat(val(o) / bmx)}"><b>${esc(k)}</b><span>${val(o) >= 1 ? fmtS(val(o) / 1000) : "–"}</span></div>`).join("")}</div>
+    <div class="small" style="margin-top:4px">Memory per block is not in this capture: torch.profiler ran without memory profiling.</div><div id="km-detail"></div>`;
+  h += legend
     + table("By module, summed over layers", "Forward and recompute kernels are attributed to the submodule that launched them. Gradient kernels are attributed to the layer only.", mrows, "module")
-    + table("Per layer", "One row per transformer layer.", lrows, "layer")
+    + table("Per layer", "One row per transformer layer. Hover a row for the split; click it to open the layer.", lrows, "layer", true)
     + (orows.length ? table("Outside the layers", "Embedding, final norm, head and loss, NCCL collectives, optimizer and weight sync.", orows, "where") : "");
+  box.innerHTML = h;
+
+  const detail = () => {
+    const L = KM.layer, D = $("#km-detail", box);
+    if (L == null || !perLayer.has(L)) { D.innerHTML = ""; return; }
+    const P = perLayer.get(L), lo = layers.get(L);
+    // submodule tree of this layer: direct children as boxes, their children inside
+    const tree = new Map();
+    for (const [path, o] of P.mods) { const [top, ...rest] = path.split("."); if (!tree.has(top)) tree.set(top, { self: zero(), ch: new Map() }); const T = tree.get(top); if (rest.length) T.ch.set(rest.join("."), o); else T.self = o; }
+    const tot = (T) => { const o = { ...T.self }; for (const c of T.ch.values()) for (const k in o) o[k] += c[k]; return o; };
+    const tops = [...tree.entries()].map(([k, T]) => [k, T, tot(T)]);
+    const mx = Math.max(...tops.flatMap(([, T, o]) => [sum(o), ...[...T.ch.values()].map(sum)]), 1e-9);
+    const kr = [...P.kern.entries()].map(([k, ms]) => { const [name, ph] = k.split("\u0001"); return [name, ph, ms]; }).sort((a, b) => b[2] - a[2]).slice(0, 12);
+    const phc = { forward: "--c-fwd", recompute: "--c-collate", backward: "--c-bwd", other: "--c-other" };
+    D.innerHTML = `<div class="kdetail"><div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap"><h4 style="margin:0;font-size:15px">Layer ${L}</h4><span class="mono small">${fmtS(sum(lo) / 1000)} · ${pct(sum(lo) / total, 1)} of GPU kernel time · forward ${fmtS(lo.forward / 1000)} · recompute ${fmtS(lo.recompute / 1000)} · gradients ${fmtS(lo.backward / 1000)}</span><span class="seg" style="margin-left:auto"><button id="km-prev">‹ layer ${L - 1}</button><button id="km-next">layer ${L + 1} ›</button><button id="km-close">Close</button></span></div>
+      <div class="small">Blocks are this layer's submodules, sized equally and coloured by time. Hover for the split.</div>
+      <div class="kmods">${tops.map(([k, T, o]) => `<div class="km" ${tip(`layer ${L} · ${k}`, o)} style="background:${heat(sum(o) / mx)}"><b>${esc(k)}</b><span>${fmtS(sum(o) / 1000)}</span>${T.ch.size ? `<div class="kmc">${[...T.ch.entries()].sort((a, b) => sum(b[1]) - sum(a[1])).map(([ck, co]) => `<div ${tip(`layer ${L} · ${k}.${ck}`, co)} style="background:${heat(sum(co) / mx)}"><b>${esc(ck)}</b><span>${fmtS(sum(co) / 1000)}</span></div>`).join("")}</div>` : ""}</div>`).join("")}</div>
+      <h4 style="margin:10px 0 0;font-size:13px">Top kernels in layer ${L}</h4><table class="klt"><tr><th>kernel</th><th>phase</th><th>category</th><th class="n">GPU time</th><th style="width:24%"></th></tr>${kr.map(([n, ph, ms]) => `<tr><td class="mono" style="font-size:12px;word-break:break-all">${esc(n.slice(0, 100))}</td><td><i class="kdot" style="background:var(${phc[ph]})"></i>${ph === "backward" ? "gradients" : ph}</td><td>${kcat(n)}</td><td class="n">${fmtS(ms / 1000)}</td><td><div class="kbar" style="width:${(100 * ms) / kr[0][2]}%;background:var(${phc[ph]})"></div></td></tr>`).join("")}</table></div>`;
+    const go = (n) => { if (perLayer.has(n)) { KM.layer = n; kernelTables(box, K); } };
+    $("#km-prev", D).onclick = () => go(L - 1); $("#km-next", D).onclick = () => go(L + 1);
+    $("#km-close", D).onclick = () => { KM.layer = null; kernelTables(box, K); };
+    wireTips(D);
+  };
+  const wireTips = (root) => $$("[data-kt]", root).forEach((e) => { e.onmousemove = (ev) => showTip(ev, TIPS[+e.dataset.kt]); e.onmouseleave = hideTip; });
+  detail();
+  wireTips(box);
+  $$("#km-metric button", box).forEach((b) => (b.onclick = () => { KM.metric = b.dataset.m; kernelTables(box, K); }));
+  $$("[data-layer]", box).forEach((e) => (e.onclick = () => { const n = +e.dataset.layer; KM.layer = KM.layer === n ? null : n; kernelTables(box, K); if (KM.layer != null) $("#km-detail", box).scrollIntoView({ block: "nearest", behavior: "smooth" }); }));
 }
-function kcat(name) { const n = name.toLowerCase(); return /nccl/.test(n) ? "nccl" : /attn|attention|flash/.test(n) ? "attention" : /gemm|matmul|linear|cutlass|mm\b/.test(n) ? "gemm" : /adam|optim/.test(n) ? "optimizer" : /memcpy|copy/.test(n) ? "memcpy" : "other"; }
+function kcat(name) { const n = name.toLowerCase(); return /nccl/.test(n) ? "nccl" : /attn|attention|flash/.test(n) ? "attention" : /gemm|matmul|linear|cutlass|nvjet|mm\b/.test(n) ? "gemm" : /elementwise|silu_|catarray/.test(n) ? "elementwise" : /adam|optim/.test(n) ? "optimizer" : /memcpy|copy/.test(n) ? "memcpy" : "other"; }
 
 function lineChart(c, series, w0, w1, opts = {}) {
   const [ctx, w, h] = setupCanvas(c, opts.h || 90);
