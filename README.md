@@ -2,11 +2,11 @@
 
 Profile a TRL `AsyncGRPOTrainer` run and look at where the time goes: trainer stages, the rollout worker, vLLM, the queue between them, GPUs, CPU stacks and GPU kernels, on one timeline.
 
-![The top of a profile: run index, time budget and ranked bottlenecks](figures/overview.png)
+![Timeline of a profiled run over seven optimizer steps](figures/timeline-hero.png)
 
-*The top of the viewer for a real 4-GPU run: the runs you have, where trainer rank 0's time went, and the bottlenecks ranked.*
+*Seven optimizer steps of a real 4-GPU run on one time axis: each trainer rank's stages (red = waiting for data), why rank 0 waits, the load of both vLLM engines, how many rollouts run against how many may (hatched = new rollouts on hold), the queue, and GPU utilization.*
 
-**Status: first working version**, checked on one setup (see [What was checked](#what-was-checked)). Not built: the hosted viewer Space with Hub sign-in, overview-based drawing and lazy loading for long runs, rotation of capture files, API-server diagnostics, multi-node capture.
+**Status: first working version**, checked on one setup (see [What was checked](#what-was-checked)). Not built: overview-based drawing and lazy loading for long runs, rotation of capture files, API-server diagnostics, multi-node capture.
 
 ## Quickstart
 
@@ -64,8 +64,9 @@ agprof check profiles/my-run.agprof   # what was captured, what was not
 agprof annotate profiles/my-run.agprof --label "4 GPUs, chunk size 1" --tag fix   # name it in the run list
 agprof annotate profiles/my-run.agprof findings.json                              # attach written findings
 
-agprof push profiles/*.agprof --repo me/asyncgrpo-profiles    # keep them in a private Hub dataset repo
-agprof view --repo me/asyncgrpo-profiles                      # look at them from any machine
+agprof push profiles/*.agprof --space me/asyncgrpo-runs       # publish them as a private Space: a page to share
+agprof push profiles/*.agprof --repo me/asyncgrpo-profiles    # or keep them in a private Hub dataset repo
+agprof view --repo me/asyncgrpo-profiles                      # and look at them from any machine
 ```
 
 `agprof view` serves the page from your machine only. On a remote machine it prints the `ssh -L` line to reach it. You can also drop `.agprof` files on the page: they are read in your browser and not uploaded. `agprof` alone lists every command with an example.
@@ -74,9 +75,9 @@ agprof view --repo me/asyncgrpo-profiles                      # look at them fro
 
 [docs/GUIDE.md](docs/GUIDE.md) explains every part of the page: what it shows, where the numbers come from, and what a problem looks like there.
 
-![Timeline](figures/timeline.png)
+![The top of a profile: run index, time budget and ranked bottlenecks](figures/overview.png)
 
-*The timeline: each trainer rank's stages, why the trainer waits, each vLLM engine's load, how many rollouts run against how many may, the queue, and GPU utilization, on one time axis.*
+*The top of the page: the runs you have, where trainer rank 0's time went in the window, and the bottlenecks ranked.*
 
 ![Model map of GPU kernel time with one layer open](figures/kernels-map.png)
 
@@ -90,7 +91,7 @@ agprof view --repo me/asyncgrpo-profiles                      # look at them fro
 
 *The system map: the components, the flows between them and their numbers for the current window.*
 
-The figures are generated from a real bundle by `sbatch tools/figures.sbatch` (or `python tools/figures.py figures/ <bundle>...` with Playwright installed). The script fails if the page logs a console error.
+The figures are generated in the viewer's dark theme from a real bundle by `sbatch tools/figures.sbatch` (or `python tools/figures.py figures/ <bundle>...` with Playwright installed). The script fails if the page logs a console error.
 
 ## Documents
 
@@ -100,7 +101,7 @@ The figures are generated from a real bundle by `sbatch tools/figures.sbatch` (o
 | [docs/DESIGN.md](docs/DESIGN.md) | Goals, the three parts (capture, bundle, viewer), what is measured, milestones |
 | [docs/HOOKS.md](docs/HOOKS.md) | How the context attaches to a trainer, every hook point in TRL, what happens when TRL changes |
 | [docs/FORMAT.md](docs/FORMAT.md) | The capture directory and the `.agprof` bundle |
-| [docs/VIEWER.md](docs/VIEWER.md) | CLI, the Space, how loading stays fast on long runs |
+| [docs/VIEWER.md](docs/VIEWER.md) | CLI, publishing to a Space, how loading stays fast on long runs |
 | [docs/sketch/](docs/sketch/) | The pseudocode the implementation started from |
 | [examples/](examples/) | A real training script with `profile()` and its Slurm job |
 
@@ -125,6 +126,7 @@ All on Slurm, 2026-12-01, with TRL `39a92dee8` plus PR #8677, vLLM 0.34.0, torch
 - **CLI without the ML stack** (`tests/cli.sbatch`): in a fresh `uv venv` with only the base install (no torch, numpy, trl, psutil or huggingface_hub), `ls`, `check`, `annotate` and `view` work, and the viewer check passes with zero console errors on bundles annotated there: the page shows the label, the tag, the written finding and the intro. The expected failures (no bundle, not a bundle, a truncated bundle, a missing extra, bad findings) each print one line and exit 2. A taken port falls back to a free one, and in an SSH session `view` prints the `ssh -L` line.
 - **Start time of `agprof --help`**: 32.6 s before the lazy imports (median of 5, training venv on network storage, because importing the package imported torch, transformers and trl), 0.10 s after in the same venv, 0.06 s in the fresh venv.
 - **Hub** (`tests/cli.sbatch`, with the `[hub]` extra): the two real bundles pushed to a private dataset repo in two pushes, `index.json` rewritten each time (2 rows with path, label and tag), pulled back byte-identical, and opened with `agprof view --repo` in headless Chromium with zero console errors. A repo that does not exist gives a one-line error. Every entry of the pushed bundles was searched for the user name, the host name and absolute paths of the machine: none found.
+- **Publishing to a Space** (`tests/space.sbatch`, against a live private Space): `agprof push --space` created a static private Space, a second push added a run, `--remove` dropped one, and pushing both again left two. Headless Chromium on the live Space (with an Authorization header, which is not the token-in-URL iframe a browser gets for a private Space) opened both runs, the first drawn about 0.5 s after navigation. Switching runs, adding a local file and forgetting it caused no document load; every request went to the Space's own origin apart from Google Fonts; zero console errors apart from the fonts' CORS noise that the header causes in this harness. Not checked: the Space opened by a person in a browser through huggingface.co, and a public Space.
 - **Install line** (`tests/install.sbatch`): `uvx --from git+https://github.com/AmineDiro/trl-asyncgrpo-profiler agprof ...` from an empty uv cache, with the pushed main, runs `agprof`, `ls` and `check` in an environment with no torch, numpy, trl or huggingface_hub. The `uv pip install "...[capture,flames] @ git+..."` line for the training environment was not run; the real runs used the source tree on `PYTHONPATH`.
 - **Figures**: `tools/figures.sbatch` regenerates `figures/` from the second real run; it refuses to write if the page logs a console error.
 

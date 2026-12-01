@@ -29,17 +29,25 @@ Expected failures (no bundle found, a file that is not a bundle, a missing extra
 
 ## Space
 
-Status: the page already runs from any static host (it only needs `index.html`, the `.js` files, and optionally an `index.json` plus bundles next to them). Adding files and `?run=<url>` work, and runs switch in place without a page reload. The Space itself is not deployed, and `?repo=` with Hub sign-in in the browser is not built; until then `agprof view --repo` covers Hub-hosted runs from the command line.
+```bash
+agprof push runs/*.agprof --space me/asyncgrpo-runs [--public] [--title "My runs"]
+agprof push --space me/asyncgrpo-runs --remove my-run
+```
 
-A static Space serving the same viewer files. Three sources of runs:
+`push --space` publishes runs as a static Hugging Face Space, in one commit: the viewer files, each bundle, an `index.json` rebuilt from the manifests of every bundle in the Space (those already there plus the new ones), and a `README.md` with the Space front matter (`sdk: static`). The Space is created private unless `--public`; an existing Space keeps its visibility and its title unless `--title` is given. Running it again adds runs, replaces runs with the same file name, and refreshes the viewer files. `--remove` drops a run by its name, label or file name. The command prints the Space URL.
 
-1. **Drop a file.** Drag one or more `.agprof` files onto the page (or use the file picker). They are read in the browser with `File.slice`; nothing is uploaded. Dropped bundles are kept in the browser's private file storage (OPFS) so they are still listed after a reload, with a "forget" button per run and a notice when storage is refused or full (the run still opens, it is just not kept).
-2. **A Hub dataset repo.** `?repo=me/asyncgrpo-profiles` lists the repo's runs from its `index.json` and reads each bundle with Range requests against the repo's `resolve` URL. A private repo needs a token: the Space uses Hugging Face sign-in (`hf_oauth: true` works on static Spaces) and sends the token only to `huggingface.co`.
-3. **A URL.** `?run=<https url of a .agprof>` for a single bundle anywhere that allows Range requests and CORS.
+Three things about static Spaces shaped this:
 
-The page URL keeps the selected run, window and layer, so a view can be shared as a link when the run is on the Hub.
+- **Bundles are published as text.** Each bundle goes up as `runs/<name>.agprof.b64.txt`, the base64 of the `.agprof`. A static Space serves text files from its own origin, but binary files are kept in the Hub's large-file store and served through a redirect to another origin. Reading a zip there would need Range requests and CORS to work across that redirect, with the access a private Space gives the page. The text form needs none of that: one plain request to the page's origin, read whole. It costs a third more bytes (931 KB for a 699 KB bundle) and gives up partial reads, which is acceptable while bundles are under a megabyte. The reader picks by the file name: `.b64.txt` is read whole, anything else with Range requests. `agprof view` keeps serving real `.agprof` files with Range.
+- **The page never navigates.** A private Space is shown in an iframe whose URL carries the access; a reload or a link that changes the page loses it and every request fails. Opening a run, adding a file and forgetting one all redraw in place, and the address bar is updated with `history.replaceState`.
+- **No compression and no cache headers** come from a static Space, so what is published is what is downloaded every time: about 150 KB of scripts and one bundle per run opened.
 
-`index.json` in a repo is the list `agprof push` writes: each bundle's `summary` plus its `file` path. The planned `?repo=` mode reads it, and would fall back to listing the repo's `.agprof` files and reading each manifest when it is missing.
+Other ways to give the page runs, which work on any static host:
+
+1. **Add a file.** Drag `.agprof` files onto the page or use "Add .agprof". They are read in the browser with `File.slice`; nothing is uploaded. They are kept in the browser's private file storage (OPFS) when it allows, so they are still listed after a reload, with a "forget" button; when storage is refused the run still opens and is tagged "this session only".
+2. **A URL.** `?run=<https url of a .agprof>` for a single bundle anywhere that allows CORS (Range is used when the server supports it).
+
+Not built: `?repo=<dataset repo>` with Hub sign-in in the browser. `agprof view --repo` covers dataset repos from the command line.
 
 ## Loading
 
