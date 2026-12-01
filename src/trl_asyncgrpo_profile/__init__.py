@@ -1,10 +1,10 @@
 """Profile a TRL AsyncGRPOTrainer run: `with profile(trainer, "profiles/my-run"): trainer.train()`."""
 
-from .capture.tools import capture_active, record_tool, set_tool_limit, tool_span
+from .capture.tools import capture_active, record_tool, set_tool_limit, tool_span, traced
 
 
 __version__ = "0.1.0"
-__all__ = ["Steps", "profile", "tool_span", "record_tool", "set_tool_limit", "capture_active"]
+__all__ = ["Steps", "profile", "tool_span", "traced", "record_tool", "set_tool_limit", "capture_active"]
 
 
 def __getattr__(name):

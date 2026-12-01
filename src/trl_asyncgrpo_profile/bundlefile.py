@@ -108,7 +108,7 @@ def check_bundle(path):
         for hook, state in (cap.get("hooks") or {}).items():
             notes.append(f"hook {hook}: {state}")
         for sec, err in (cap.get("build_problems") or {}).items():
-            problems.append(f"section {sec} failed to build: {err}")
+            notes.append(f"section {sec} failed to build and is missing from the bundle: {err}")
         fl = cap["collectors"].get("flames")
         if fl:
             notes.append("flames: " + ", ".join(f"{k} {'ok' if v.get('ok') else 'missing'}" for k, v in fl.items()))

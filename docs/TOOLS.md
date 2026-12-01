@@ -2,49 +2,65 @@
 
 What a rollout does between generation requests (tool calls, environment steps, grading) is recorded as tool spans, so the profile shows where rollouts wait on tools and what the tools do while they run.
 
-## Recording
+## What is recorded without any code
 
-Stock TRL tool calling needs nothing: the loop hooks wrap every tool passed to `_execute_tool_calls` and record one span per call.
+With `profile(...)` the rollout worker records, by itself: every rollout's phases, TRL's stock tool calls, every thread-pool call (`asyncio.to_thread`, `run_in_executor`) named after its function, waits on asyncio semaphores, locks, conditions and queues, and event-loop lag. A semaphore that tasks hold while they run thread calls becomes a pool, with its initial value as the pool size, and a task that holds every permit shows as a call taking the whole pool. HTTP requests, subprocesses, reward functions and environment methods can be recorded too, but those layers are off by default: `profile(..., auto=["threads", "waits", "lag", "http", "subprocess", "wrap"])`. What is patched and its limits are in [HOOKS.md](HOOKS.md#automatic-capture-in-the-rollout-child).
 
-Code that runs its own episode (a custom `generate_one`, an environment, a grader) records spans itself:
+What has run where: the thread and wait layers ran in one real text-to-SQL training run with a custom loop. The stock tool wrapper, the lag records and the three opt-in layers have only run in the unit tests (`tests/test_auto.py`), not under TRL.
+
+Automatic records are named from code (`mypkg.grading.grade`) and know nothing about what a call was for.
+
+## Adding detail with tool_span
 
 ```python
-from trl_asyncgrpo_profile import tool_span, set_tool_limit
+from trl_asyncgrpo_profile import tool_span, traced, record_tool
 
-set_tool_limit(16, pool="sql")                  # optional: how many calls can run at once
-
+# context manager: sync or async code; before started() the call is waiting, after it is running
 with tool_span("execute_sql_query", db="bike_share_1", fp=fingerprint(sql), q=sql) as sp:
-    async with pool_slot:                       # before started(): waiting for a slot
+    async with pool_slot:
         sp.started()
-        rows = await run(sql)                   # after started(): running
+        rows = await run(sql)
     sp.set(ok=True, rows=len(rows), outcome="ok")
+
+# decorator: one span per call of the function, with or without arguments
+@traced(db="inventory")
+def get_stock(item): ...
+
+# code that already has its own timestamps (time.time() values)
+record_tool("get_price", t_asked, t_started, t_finished, ok=True, db="price list")
 ```
 
-- `tool_span(name, **attrs)`: a context manager for sync and async code. An exception marks the call as failed and is re-raised. Without `started()` the whole span counts as running.
-- `record_tool(name, t_queued, t_start, t_end, ok=True, **attrs)`: the same record from times you already have.
-- `set_tool_limit(n, pool=...)`: the size of the pool the calls share. The viewer draws it as the lane's ceiling.
-- When no capture is active all three return at once (measured: under 1 µs per `tool_span`), so the calls can stay in the code.
-- Each record carries the rollout, the group and the number of generation turns done so far. They come from context variables set by the loop hooks, and they follow the call into `asyncio.to_thread` and tasks created inside the rollout.
-- The module imports nothing heavy. `from trl_asyncgrpo_profile import tool_span` does not import torch.
+- An exception inside a span marks the call as failed and is re-raised. Without `started()` the whole span counts as running.
+- A span covers what happens inside it: automatic records made while it is open are skipped, so nothing is counted twice. Under TRL's stock tool calling, a tool that opens a span is described by the span: the tool's own record is kept, marked `outer`, and adds to no total. A span opened inside another span is marked `nested` in the same way.
+- When no capture is active all of these return at once, so they can stay in the code. `from trl_asyncgrpo_profile import tool_span` does not import torch.
+- Each record carries the rollout, the group and the number of generation turns done so far, from context variables that follow the call into tasks and `asyncio.to_thread`.
 
 Attributes are free-form. The viewer gives a meaning to a few of them:
 
 | Attribute | Used for |
 |---|---|
 | `db` | third level of the tool flame, Database column |
-| `fp` | query shape (literals removed): last level of the tool flame |
+| `fp` | call shape (for SQL: the query with its literals removed): last level of the tool flame |
 | `q` | full text shown in the calls table |
 | `rows` | Rows column |
 | `outcome` | `ok`, `error`, `timeout`, ...; defaults to ok / error from `ok` |
-| `slots` | pool slots the call holds while it runs (default 1). An exclusive call that drains a 16-slot pool passes 16 |
+| `pool` | which pool the call used, when there are several |
+| `slots` | pool slots the call holds while it runs (default 1). 0: the call held no slot (the text-to-SQL runs use it for a call that waited for a result another rollout was computing) |
+| `nested`, `outer`, `inner`, `inner_wait_s` | set by the capture, see [FORMAT.md](FORMAT.md): a record marked `nested` or `outer` is listed but adds to no total |
+
+These names come from the text-to-SQL runs the Tools tab was built on. Neutral names are on the [roadmap](ROADMAP.md).
+
+A pool size the capture cannot see can be given with `set_tool_limit(n, pool="name")`; calls name their pool in the `pool` attribute.
+
+Size: attributes are stored once per call as JSON. Keep them short: in the text-to-SQL runs the query text, cut at 1,500 characters, made `tools.json` 1.5 MB compressed for 38,000 calls, half of the bundle. A fingerprint (`fp`) costs little because it repeats. There is no hard limit; `agprof check` reports entry sizes.
 
 Three more records come from the loop hooks: one `rollout` per `generate_one` (its start, end and generation requests); one request per `_post` to a completions endpoint made outside `generate_one_turn`, so a custom loop that samples by itself still gets its requests recorded; and one `http_err` per failed attempt inside TRL's `_retry`, which otherwise hides transport errors from every other hook.
 
 ## CPU stacks under tool code
 
-`profile(..., tool_frames=[...])` lists substrings of stack frames that belong to tool code (module or function names). py-spy already samples every thread of the rollout worker; the builder keeps stacks through tool code down to 0.02% of samples (0.2% for the rest), and the viewer can cut each stack at its first tool frame.
+`profile(..., tool_frames=[...])` lists substrings of stack frames that belong to tool code (module or function names); `_execute_tool_calls` is always in the list. py-spy already samples every thread of the rollout worker; the builder keeps stacks through tool code down to 0.02% of samples (0.2% for the rest), and the viewer can cut each stack at its first tool frame.
 
-`AGPROF_PYSPY_NATIVE=1` adds a second py-spy on the rollout worker with `--native`, so time inside C code (sqlite, for example) shows as C frames. Native unwinding stops the process for each sample, so it runs at 20 Hz (`AGPROF_PYSPY_NATIVE_RATE`) next to the 100 Hz Python-only sampler.
+`AGPROF_PYSPY_NATIVE=1` adds a second py-spy on the rollout worker with `--native`, so time inside C code shows as C frames. Native unwinding stops the process for each sample, so it runs at 20 Hz (`AGPROF_PYSPY_NATIVE_RATE`) next to the 100 Hz Python-only sampler.
 
 ## In the bundle
 

@@ -82,7 +82,9 @@ try:
                     print("after double-click:", page.locator("#sv-range").inner_text())
                     # a click on a bar opens the call on its page of the table
                     page.locator("#tool-waits button[data-i]").first.click(); page.wait_for_timeout(800)
-                    hit = page.evaluate("(() => { const sl = slotLayout(), T = R.tools; const i = sl.excl.find(i => T.t1[i] >= TOOLS.sv[0] && T.t0[i] <= TOOLS.sv[1]) ?? sl.rows[0].find(i => T.t1[i] >= TOOLS.sv[0]); const c = document.querySelector('#sv-c').getBoundingClientRect(); const x = c.left + 62 + ((Math.max(TOOLS.sv[0], (T.t0[i] + T.t1[i]) / 2) - TOOLS.sv[0]) / (TOOLS.sv[1] - TOOLS.sv[0])) * (c.width - 68); return { i, x, y: c.top + 110 + 26 + 8 }; })()")
+                    # zoom on the longest call of the first row so its bar is wide enough to click whatever the run looks like
+                    page.evaluate("(() => { const sl = slotLayout(), T = R.tools; if (sl.excl.length) return; const r = sl.rows[0]; if (!r.length) return; const i = r.reduce((a, b) => (T.t1[b] - T.t0[b] > T.t1[a] - T.t0[a] ? b : a), r[0]); const d = Math.max(1, T.t1[i] - T.t0[i]); TOOLS.sv = [T.t0[i] - d, T.t1[i] + d]; paneTools(document.querySelector('#tool-pane').parentElement); })()"); page.wait_for_timeout(600)
+                    hit = page.evaluate("(() => { const sl = slotLayout(), T = R.tools; const vis = sl.rows[0].filter(i => T.t1[i] >= TOOLS.sv[0] && T.t0[i] <= TOOLS.sv[1]); const i = sl.excl.find(i => T.t1[i] >= TOOLS.sv[0] && T.t0[i] <= TOOLS.sv[1]) ?? vis.reduce((a, b) => (T.t1[b] - T.t0[b] > T.t1[a] - T.t0[a] ? b : a), vis[0]); const c = document.querySelector('#sv-c').getBoundingClientRect(); const x = c.left + 62 + ((Math.max(TOOLS.sv[0], (T.t0[i] + T.t1[i]) / 2) - TOOLS.sv[0]) / (TOOLS.sv[1] - TOOLS.sv[0])) * (c.width - 68); return { i, x, y: c.top + 110 + 26 + (sl.rows.length > 40 ? 4 : 8) }; })()")
                     page.mouse.click(hit["x"], hit["y"]); page.wait_for_timeout(700)
                     print("bar click -> sub-tab:", page.evaluate("TOOLS.sub"), "| focus:", page.evaluate("TOOLS.focus"), "expected", hit["i"], "| page:", page.evaluate("TOOLS.page + 1"), "| highlighted rows:", page.locator("#tool-pane tr.cur").count(), "|", page.locator("#tc-range").inner_text() if page.locator("#tc-range").count() else "no table")
                     if page.evaluate("TOOLS.sub") != "calls" or page.locator("#tool-pane tr.cur").count() != 1: errors.append("a click on a slot bar did not open the call in the table")
@@ -98,8 +100,9 @@ try:
                     for key in page.locator('#tool-pane button[data-key]').all():
                         key.click(); page.wait_for_timeout(500)
                         page.locator("#drill").screenshot(path=str(out / f"tools-cpu-{key.inner_text().strip().replace(' ', '_')}.png"))
-                    page.click('#tool-pane button[data-all="1"]'); page.wait_for_timeout(500)
-                    page.locator("#drill").screenshot(path=str(out / "tools-cpu-whole.png"))
+                    if page.locator('#tool-pane button[data-all="1"]').count():   # absent when py-spy did not run
+                        page.click('#tool-pane button[data-all="1"]'); page.wait_for_timeout(500)
+                        page.locator("#drill").screenshot(path=str(out / "tools-cpu-whole.png"))
                 if k == "calls":
                     print("rows:", page.locator("#tool-pane tbody tr").count(), "| first:", page.locator("#tool-pane tbody tr").first.inner_text()[:200].replace("\n", " ").replace("\t", " | "))
                     print("paging:", page.locator("#tc-range").inner_text(), "| sort ms:", page.evaluate("window.__toolSortMs"))

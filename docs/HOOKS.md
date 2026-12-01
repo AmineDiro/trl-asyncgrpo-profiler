@@ -7,9 +7,11 @@ with profile(trainer, "profiles/qwen-4gpu", pyspy=Steps(20, 40), kernels=Steps(3
     trainer.train()
 ```
 
-`profile(trainer, out, *, vllm_url=None, pyspy=None, kernels=None, cuda_sync=True, sidecar=True, build=True, name=None, notes=None, meta=None, pyspy_bin=None)`
+`profile(trainer, out, *, vllm_url=None, pyspy=None, kernels=None, cuda_sync=True, sidecar=True, build=True, name=None, notes=None, meta=None, pyspy_bin=None, tool_frames=None, auto=True)`
 
-- `out`: capture directory. The bundle is written next to it as `<out>.agprof`.
+- `out`: capture directory. The bundle is written next to it as `<out>.agprof`. All ranks must run on one node, and one `profile()` block is one `trainer.train()` call. A directory that already holds the capture of another run (a second run, a requeued job) is never reused: the run is captured into `<out>.1`, `<out>.2`, ... with one warning. Refusing instead would cost a requeued job its profile, and raising would cost it its training. The context yields its config; `cfg.out` is the directory used.
+- `auto`: automatic capture in the rollout child, see below.
+- `tool_frames`: see [TOOLS.md](TOOLS.md).
 - `vllm_url`: defaults to the URL the trainer was configured with.
 - `pyspy=Steps(a, b)`, `kernels=Steps(a, b)`: optimizer steps `a` to `b - 1`. Both off by default.
 - `meta`: extra fields for the run's metadata, for example `{"dataset": "..."}` (the trainer does not know its dataset's name).
@@ -35,10 +37,12 @@ If the context is entered after the child has started, it raises: half a capture
 
 Enter, on every rank:
 
-1. `compat.probe(trainer)`: check every name in the table below. A missing one disables that hook and is recorded; it does not raise.
+1. Pick the capture directory (see `out` above). `compat.probe(trainer)`: check every name in the table below. A missing one disables that hook and is recorded; it does not raise.
 2. Open this rank's span log. Allow py-spy to attach to this process.
 3. Wrap the instance attributes listed below, remembering the originals.
 4. Rank 0: swap the loop class on the worker, write `capture.json` (config, versions, GPUs, hook status), start the sidecar.
+
+If step 3 or 4 fails, everything attached so far is put back before the error is raised.
 
 Exit, on every rank, also on exception or `KeyboardInterrupt`:
 
@@ -46,7 +50,7 @@ Exit, on every rank, also on exception or `KeyboardInterrupt`:
 2. Close the span log (writes the overhead record).
 3. Rank 0: stop the sidecar (which stops py-spy and waits for its output), wait up to 15 s for the other ranks and the rollout child to close their logs, write `end.json`, run the build in a separate process unless `build=False`.
 
-A failure inside a hook must never fail training. Each hook body is `try: record() except Exception: count the error`, and the wrapped call always runs. The error count goes into the manifest.
+A failure inside a hook must never fail training. Each hook body is `try: record() except Exception: count the error`, the wrapped call always runs, and the record writer itself never raises. The error count goes into the manifest.
 
 ## Hook points
 
@@ -56,7 +60,7 @@ Names as of TRL main at `39a92dee8`. "Private" means the name starts with an und
 
 | What is recorded | How it attaches | Private |
 |---|---|---|
-| step boundaries, `optimizer` | a `TrainerCallback`: `on_pre_optimizer_step`, `on_optimizer_step`, `on_step_end` | no |
+| step boundaries, `optimizer` | a `TrainerCallback`: `on_pre_optimizer_step`, `on_optimizer_step`, `on_step_end` (one `step` span per optimizer step, whatever `logging_steps` is; it runs from the step's `get_batch_samples` to its `on_step_end`, or to the end of its `trainer.log` call when there is one) | no |
 | `wait_data`, `fetch` | wrap `trainer.get_batch_samples`; replace `trainer.rollout_queue` with a proxy that times each blocking `get` (`get_train_dataloader`, called inside `train()`, hands that attribute to the dataset) | queue attribute |
 | sample fates | same queue proxy, comparing each sample's model version with `trainer.model_version` and `args.max_staleness` | yes |
 | `collate` | patch `DataCollatorForRollout.torch_call` on the class (the collator instance is only created inside `train()`), restored on exit | no |
@@ -66,13 +70,14 @@ Names as of TRL main at `39a92dee8`. "Private" means the name starts with an und
 | `sync_pause`, `sync_transfer`, `sync_resume` | wrap `pause`, `send_weights`, `resume` on `trainer.weight_transfer` | no |
 | `sync`, `sync_gather` | wrap `trainer._sync_weight` and `trainer._streaming_iter` | yes |
 | logged metrics | wrap `trainer.log` | no |
-| GPU kernels | start `torch.profiler` in the `get_batch_samples` wrap of the first step, stop it in the `log` wrap of the last | no |
+| GPU kernels | start `torch.profiler` in the `get_batch_samples` wrap of the first step, stop it in `on_step_end` of the last | no |
 
 ### Rollout loop (child process, mixin over the user's `loop_cls`)
 
 | What is recorded | How it attaches | Private |
 |---|---|---|
 | requests | override `generate_one_turn`; `generate_one` sets the group id in a context variable | no (documented override points) |
+| stock tool calls | override `_execute_tool_calls`, wrapping each tool callable for the call | yes |
 | `score`, groups kept or dropped | override `_score_group` | yes |
 | `backpressure`, `score_block` | override `_push_metrics`, reading `rollout/backpressure_s` and `rollout/score_block_s` | yes |
 | gauges | a thread reading `rollout_buffer.qsize()`, `_concurrency`, `_groups_to_score`, `_kv_cap`, `_rollouts_unqueued`, `_produced_tokens`, `_token_allowance`, `_tokens_per_rollout`, `model_version` | mostly yes |
@@ -102,14 +107,74 @@ agprof exec -- vllm serve deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B --port 8000 
 
 Without `agprof exec`, everything else still works and the vLLM flames show "not captured: no permission to attach". When vLLM runs on another host only `/metrics` and the health probe are captured.
 
+## Automatic capture in the rollout child
+
+`profile(..., auto=True)` (the default) records what rollouts do between generation requests with no call to the profiler in the user's code. It runs in the rollout child only; the trainer processes are not patched. `tool_span` stays available to add detail (see [TOOLS.md](TOOLS.md)).
+
+### Layers
+
+`auto=True` turns on `threads`, `waits` and `lag`: the layers that have run under TRL (one text-to-SQL run with a custom loop). `http`, `subprocess` and `wrap` have only run in the unit tests, so they are opt-in by name: `auto=["threads", "waits", "lag", "http"]`. `auto=False` turns everything off. An unknown layer name raises.
+
+| Layer | Default | What is patched | What it records |
+|---|---|---|---|
+| (always) | on | the loop hooks on `generate_one`, `generate_one_turn`, `_post`, `_execute_tool_calls` | per rollout: wall time, time inside generation requests, and the gaps before the first request, between requests and after the last one; one record per stock tool call |
+| `threads` | on | `asyncio.base_events.BaseEventLoop.run_in_executor` (so also `asyncio.to_thread`) | one tool record per call: `module.qualname` of the function (looking through `functools.partial` and `Context.run`), time queued for a worker thread, time running (it ends in the worker, so a busy event loop does not stretch it), the exception's type on failure. An executor that is not a `ThreadPoolExecutor` (a process pool) gets the function unchanged and one record from submit to done, with no queued/running split. |
+| `waits` | on | `asyncio.Semaphore.__init__/acquire/release`, `asyncio.Lock.__init__/acquire`, `asyncio.Condition.wait`, `asyncio.Queue.get/put` | a `wait` record for each wait of 5 ms or more inside a rollout: what was waited on, where it was created (`file:line`), its initial permits, the number of waiters. Each task's held permits are tracked: a thread call started while holding permits gets that semaphore as its `pool`, the number held as `slots`, and the wait for those permits as its waiting time. The semaphore's initial value becomes the pool size. |
+| `lag` | on | a heartbeat task started in `setup()` | a `lag` record each time the event loop wakes a task that sleeps 0.1 s more than 50 ms late, covering the time the loop was blocked by code that did not yield |
+| `http` | off | `aiohttp.ClientSession._request`, `httpx.AsyncClient.send` (if httpx is already imported when the loop is built) | one tool record per request to a host other than the vLLM server, named `http METHOD host:port`; the path, with ids replaced by `{id}`, and the status are attributes. With aiohttp the record ends when the response headers arrive. |
+| `subprocess` | off | `asyncio.create_subprocess_exec/shell` (the attributes of the `asyncio` package) | one tool record per subprocess, from just before it is started until it exits, with its return code |
+| `wrap` | off | the loop's `reward_funcs` list and `environment_factories` (each environment's `reset` and `get_reward`) | one tool record per call |
+
+The patches are installed at the top of the profiled loop's `__init__`, before TRL builds its own semaphores and sessions, and removed when the loop stops or fails to build. `auto.restore()` puts back every attribute that is still the one it installed; one that another library replaced in the meantime is left alone and counted (`not_restored`). The `wrap` layer changes objects, not attributes: the wrapped reward functions and environment methods stay in place and pass straight through once the capture has ended.
+
+### What a hook may do
+
+The wrapped call runs exactly once, with its own arguments, return value and exceptions. The bookkeeping around it sits in `try/except` and can only add to a counter (`hook_errors`). The record writer never raises: after a write error (a full disk) it stops writing. With no capture active the wrappers pass straight through.
+
+### Attribution and naming
+
+Records carry the rollout, the group and the number of generation turns done so far, read from context variables in the event-loop thread at the moment of the call. Tasks copy the context when they are created and `asyncio.to_thread` copies it into the thread, so this follows `create_task` and `gather`. `loop.run_in_executor` does not copy the context into the thread; the record is still attributed, because the context is read before the hand-off, but code inside that thread sees no rollout. TRL's own tool pool is such a path: the tool wrapper runs each sync tool inside a copy of the rollout's context, so a `tool_span` inside a tool is attributed.
+
+Names come from code. A function defined in the training script is named `__mp_main__.get_stock` (the rollout worker is a spawned process, which imports the script under that name); one from a package is `mypkg.grading.grade`. A pool is named after its semaphore: `Semaphore(3) created at train.py:36`.
+
+### No double counting
+
+- A record made while a manual `tool_span` is open in the same context is skipped and counted (`skipped_under_manual_span`). A task created inside a span stops being under it when the span closes.
+- When TRL runs a tool, the wrapper around the tool always writes the call's record. An automatic record made inside it (a thread-pool call) is marked `nested`: it is listed with the calls and adds to no total. If the tool opens a `tool_span`, the span is the record that counts and the wrapper's record is marked `outer`; the tool's time outside the span is then in no total.
+- TRL handing a sync tool to its thread pool is not recorded a second time as a thread call (`skipped_trl_tool`).
+- With the `wrap` layer, a sync reward function or environment method that TRL runs in a thread is recorded once, by the thread layer, under the wrapped name.
+
+### Limits on volume
+
+- Waits shorter than 5 ms are not recorded. Waits outside a rollout (idle worker loops waiting on a queue) are not recorded.
+- At most 500 automatic records per second per name (function, wait site, or host) and 2,000 per second overall. The rest are dropped and counted (`dropped_rate_cap`, `dropped_global_cap`).
+- The counters and the time spent in the hooks are written to the rollout log every 2 s; the last one ends up in the bundle as `meta.summary.auto_capture`. The Tools tab says when records were dropped.
+
+Cost per call: `tests/test_auto.py::test_overhead_per_call` prints it. On a CPU node with Python 3.12, one run: an uncontended `async with semaphore` took 0.80 µs unpatched, 1.34 µs with the patch installed and no capture, 2.86 µs while recording; a `run_in_executor` round trip took 46 to 63 µs in all three cases.
+
+### What it cannot see
+
+- A semaphore or lock created before the patches are installed has no creation site and no size: it shows as `Semaphore(?) created at ?`, with no pool size. This includes one created at module level in the training script or in a tool module. Create it in the loop's `setup()` or in the object that owns it.
+- Semaphores created on the same line (one per database, one per host) share one label, so they show as one pool of the size of one of them.
+- A permit released by another task than the one that acquired it stays counted as held by the acquirer, whose later thread calls are then shown in that semaphore's pool.
+- Outside the `threads` layer nothing has a waiting phase or a pool: an HTTP request made under a semaphore is recorded with zero waiting, and the wait shows only in the waits table.
+- Awaiting another task or a future (for example a result another rollout is computing), `asyncio.Event`, `asyncio.sleep`: not recorded waits. They show up only as a gap in the rollout's phases.
+- `threading` locks and semaphores, and waits inside worker threads.
+- A C extension or any synchronous code that blocks the event loop without a thread has no record of its own. It shows as loop lag on the timeline and as frames in the rollout worker's CPU stacks.
+- Sync HTTP clients (`requests`, `httpx.Client`), `subprocess.run`, and `asyncio.subprocess.create_subprocess_*` called through the submodule.
+- Details only the code knows: which database, the query text, rows returned. Add them with `tool_span`.
+- An event loop that is not asyncio's own (uvloop): `run_in_executor` cannot be patched there. Not tested.
+
+Planned, not built: sizes of thread pools read from the executors, pools told apart per instance, and an asyncio task sampler (see [ROADMAP.md](ROADMAP.md)).
+
 ## When TRL changes
 
 The hooks reach into private names, so they will break. The design makes that visible and limited:
 
-- **One table.** `compat.py` lists every name the hooks touch, the hook that needs it, and the TRL versions it was seen in. Nothing else in the package names a TRL internal.
-- **Probe on enter.** A missing name turns off one hook, logs one warning line naming it, and lands in `capture.hooks` in the manifest. The viewer greys out what depends on it and says why.
+- **One table, not complete yet.** `compat.py` lists the names the trainer and loop hooks probe, and the hook that needs each. Still named outside it: the attributes the hook bodies read (`trainer.state`, `args.max_staleness`, fields of samples and groups, the callback that holds `_sync_weight`), and, in `capture/auto.py`, `reward_funcs`, `environment_factories`, `_environment_pool` and the environment method names used by the opt-in `wrap` layer.
+- **Probe on enter.** A missing name turns off one hook, logs one warning line naming it, and lands in `capture.hooks` in the manifest. The methods the loop hooks override are probed on the user's loop class before the hooks are mixed in (the mixin defines the same names, so probing the mixed class would always find them). The loop hooks pass extra arguments through, so a new parameter in TRL does not break them.
 - **Version stamp.** The TRL version and commit are in every bundle.
-- **Nightly check.** CI runs a few steps of a tiny real model (`trl-internal-testing`) with a real vLLM server against TRL main and the latest release, and fails if any hook wrote zero records. No mocks: a mock of the trainer would keep passing after the trainer changed.
+- **No automatic check yet.** Nothing runs the hooks against new TRL versions. A nightly run of a tiny real model with a real vLLM server, failing when a hook wrote no record, is on the [roadmap](ROADMAP.md).
 
 ### What would make this stable (later, in TRL)
 

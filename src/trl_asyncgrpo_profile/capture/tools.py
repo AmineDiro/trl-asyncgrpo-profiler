@@ -25,6 +25,54 @@ _LOG = None  # the rollout child's SpanLog while a capture is active
 rollout_of: contextvars.ContextVar = contextvars.ContextVar("agprof_rollout", default=None)
 group_of: contextvars.ContextVar = contextvars.ContextVar("agprof_group", default=None)
 turn_reqs: contextvars.ContextVar = contextvars.ContextVar("agprof_turn_reqs", default=None)
+# The innermost manual tool_span entered in this context. Automatic capture skips what an open span already covers.
+# The span object is kept, not a depth: a task created inside a span copies the context, and must stop being
+# "under the span" when the span closes.
+manual: contextvars.ContextVar = contextvars.ContextVar("agprof_manual", default=None)
+# While a wrapped call runs (a TRL tool call, a wrapped async reward function), a marker
+# [automatic records made inside, their waiting seconds, the call's name, manual records made inside].
+# The wrapper always writes its own record; the marker says how the records inside relate to it (see cover_note).
+cover: contextvars.ContextVar = contextvars.ContextVar("agprof_cover", default=None)
+
+
+def new_cover(name):
+    return [0, 0.0, name, 0]
+
+
+def cover_note(cov, attrs, t_queued, t_start, manual_record=False):
+    """Tie a record made inside a wrapped call to that call. An automatic record is marked `nested`: it is a detail
+    of the wrapper's record, which already covers its time. A manual span is the user's own description of the
+    call, so it is the one that counts and the wrapper's record gets marked instead (`outer`, in cover_attrs)."""
+    if cov is None:
+        return
+    attrs.setdefault("tool", cov[2])
+    if manual_record:
+        cov[3] += 1
+    else:
+        cov[0] += 1
+        cov[1] += max(0.0, t_start - t_queued)
+        attrs["nested"] = 1
+
+
+def cover_attrs(cov, attrs):
+    """Attributes of a wrapper's own record, from what was recorded inside the call."""
+    if cov[3]:
+        attrs["outer"] = 1  # a manual span inside describes the call: this record does not add to any total
+    elif cov[0]:
+        attrs["inner"] = cov[0]
+        if cov[1] >= 0.001:
+            attrs["inner_wait_s"] = round(cov[1], 4)  # time the records inside spent waiting, part of this call's time
+    return attrs
+
+
+def manual_open() -> bool:
+    """Whether a manual tool_span entered in this context (or the one it was copied from) is still open."""
+    sp = manual.get()
+    while sp is not None:
+        if sp.open:
+            return True
+        sp = sp.parent
+    return False
 
 
 def _activate(log):
@@ -38,11 +86,17 @@ def capture_active() -> bool:
 
 def record_tool(name, t_queued, t_start, t_end, ok=True, **attrs):
     """One tool call: asked for at `t_queued`, started running at `t_start`, finished at `t_end` (`time.time()`)."""
+    _write(name, t_queued, t_start, t_end, ok, attrs, True)
+
+
+def _write(name, t_queued, t_start, t_end, ok, attrs, manual_record):
     log = _LOG
     if log is None:
         return
     try:
         reqs = turn_reqs.get()
+        if manual_record:
+            cover_note(cover.get(), attrs, t_queued, t_start, manual_record=True)
         log.rec("tool", name=str(name), tq=t_queued, t0=t_start, t1=t_end, ok=bool(ok), ro=rollout_of.get(),
                 g=group_of.get(), turn=len(reqs) if reqs is not None else None, a=attrs or None)  # fmt: skip
     except Exception:
@@ -56,10 +110,11 @@ def set_tool_limit(n, pool="tools"):
 
 
 class ToolSpan:
-    __slots__ = ("name", "t_queued", "t_start", "ok", "attrs")
+    __slots__ = ("name", "t_queued", "t_start", "ok", "attrs", "parent", "open")
 
-    def __init__(self, name, attrs):
+    def __init__(self, name, attrs, parent=None):
         self.name, self.attrs = name, attrs
+        self.parent, self.open = parent, True
         self.t_queued = time.time()
         self.t_start = None
         self.ok = True
@@ -91,7 +146,8 @@ def tool_span(name, **attrs):
     if _LOG is None:
         yield _NOOP
         return
-    sp = ToolSpan(name, attrs)
+    sp = ToolSpan(name, attrs, manual.get())
+    manual.set(sp)
     try:
         yield sp
     except BaseException as e:
@@ -99,5 +155,51 @@ def tool_span(name, **attrs):
         sp.attrs.setdefault("error", type(e).__name__)
         raise
     finally:
+        sp.open = False
+        if manual.get() is sp:  # not the case when the span is left in another context than it was entered in
+            manual.set(sp.parent)
         t1 = time.time()
+        if sp.parent is not None and sp.parent.open:
+            sp.attrs["nested"] = 1  # a span inside another span: the outer one already covers this time
         record_tool(sp.name, sp.t_queued, sp.t_start if sp.t_start is not None else sp.t_queued, t1, sp.ok, **sp.attrs)
+
+
+def traced(name=None, **attrs):
+    """Decorator form of `tool_span`: one span per call of the function, named after it unless `name` is given.
+    Works with and without parentheses.
+
+        @traced
+        def get_price(item): ...
+
+        @traced(db="inventory")
+        def get_stock(item): ...
+    """
+    import functools
+    import inspect
+
+    if callable(name):  # used as a bare `@traced`
+        return traced()(name)
+
+    def deco(fn):
+        label = name or fn.__name__
+        if inspect.iscoroutinefunction(fn):
+
+            @functools.wraps(fn)
+            async def wrapper(*a, **kw):
+                if _LOG is None:
+                    return await fn(*a, **kw)
+                with tool_span(label, **attrs):
+                    return await fn(*a, **kw)
+
+        else:
+
+            @functools.wraps(fn)
+            def wrapper(*a, **kw):
+                if _LOG is None:
+                    return fn(*a, **kw)
+                with tool_span(label, **attrs):
+                    return fn(*a, **kw)
+
+        return wrapper
+
+    return deco

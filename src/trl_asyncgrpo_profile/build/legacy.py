@@ -17,6 +17,31 @@ import re
 import sys
 
 
+# Training arguments whose text values say how the run was set up and cannot name a person, a place or a secret.
+CONFIG_TEXT_KEYS = {"optim", "lr_scheduler_type", "loss_type", "save_strategy", "eval_strategy", "logging_strategy", "dtype",
+                    "torch_dtype", "mixed_precision", "report_to", "importance_sampling_level"}  # fmt: skip
+
+
+def public_config(cfg):
+    """The part of the non-default training arguments that goes into a bundle: numbers and booleans, and text only
+    under the keys in CONFIG_TEXT_KEYS. Everything else (paths, tokens, project, run and repo names, URLs) stays out."""
+    out = {}
+    for k, v in cfg.items():
+        if isinstance(v, dict):
+            v = public_config(v)
+        elif isinstance(v, (list, tuple)):
+            v = [x for x in v if isinstance(x, (bool, int, float)) or (isinstance(x, str) and k in CONFIG_TEXT_KEYS)]
+        elif isinstance(v, str) and k not in CONFIG_TEXT_KEYS:
+            continue
+        if v is None or isinstance(v, (bool, int, float, str)) or v:
+            out[k] = v
+    return out
+
+
+class BuildError(Exception):
+    """The capture directory cannot be built into a bundle; the message says why."""
+
+
 def build_run(RAW, NAME, warmup_steps=5):
     WARMUP_STEPS = warmup_steps
 
@@ -103,6 +128,12 @@ def build_run(RAW, NAME, warmup_steps=5):
     spans_raw += [r for r in rollout if r["k"] == "span"]
     r0 = trainer.get("trainer_r0", [])
     r0_spans = [r for r in r0 if r["k"] == "span"]
+    if not r0_spans:
+        raise BuildError(f"{RAW}: no span from trainer rank 0 (trainer_r0.jsonl is missing or empty), so there is no run to build. "
+                         "The capture was probably interrupted before the first training step.")  # fmt: skip
+    # a part of the build that fails is left out of the bundle and named here (it ends up in the manifest's
+    # capture.build_problems); the rest of the run is still built
+    problems = {}
     step_spans = sorted((r for r in r0_spans if r["name"] == "step"), key=lambda r: r["step"])
     first = min(r["t0"] for r in r0_spans)
     T0 = first - 1.0
@@ -349,9 +380,9 @@ def build_run(RAW, NAME, warmup_steps=5):
     host = {k: [] for k in ("cpu_pct", "mem_used_gb", "net_lo_tx_mbs", "net_lo_rx_mbs", "net_eth_tx_mbs", "net_eth_rx_mbs")}
     prev = None
     for r in tel:
-        h = r["host"]
-        host["cpu_pct"].append(r2(h["cpu"]))
-        host["mem_used_gb"].append(r2(h["mem_used_gb"]))
+        h = r.get("host") or {}
+        host["cpu_pct"].append(r2(h.get("cpu")))
+        host["mem_used_gb"].append(r2(h.get("mem_used_gb")))
         for src, dst in (("lo_tx", "net_lo_tx_mbs"), ("lo_rx", "net_lo_rx_mbs"), ("eth_tx", "net_eth_tx_mbs"),
                          ("eth_rx", "net_eth_rx_mbs")):  # fmt: skip
             if prev is None or h.get(src) is None or prev[1].get(src) is None:
@@ -371,7 +402,7 @@ def build_run(RAW, NAME, warmup_steps=5):
         prev = None  # (scrape time, values) of the previous distinct scrape
         rate = None  # rates between the last two distinct scrapes
         for r in tel:
-            m = r["vllm"]
+            m = r.get("vllm") or {}
             t_scrape = m.get("t", r["t"])
             d = m.get(str(e))
             if d is None or t_scrape is None or r["t"] - t_scrape > MAX_AGE:
@@ -381,12 +412,16 @@ def build_run(RAW, NAME, warmup_steps=5):
             if prev is None or t_scrape > prev[0]:
                 if prev is not None:
                     dt = t_scrape - prev[0]
-                    rate = (
-                        r2((d["generation_tokens_total"] - prev[1]["generation_tokens_total"]) / dt),
-                        r2((d["prompt_tokens_total"] - prev[1]["prompt_tokens_total"]) / dt),
-                        d["num_preemptions_total"] - prev[1]["num_preemptions_total"],
-                    )
-                    new_preempt = rate[2]
+                    try:
+                        rate = (
+                            r2((d["generation_tokens_total"] - prev[1]["generation_tokens_total"]) / dt),
+                            r2((d["prompt_tokens_total"] - prev[1]["prompt_tokens_total"]) / dt),
+                            d["num_preemptions_total"] - prev[1]["num_preemptions_total"],
+                        )
+                    except (KeyError, TypeError):  # a counter this vLLM version does not export
+                        rate = None
+                        problems["vllm_metrics"] = "a token or preemption counter is missing from /metrics"
+                    new_preempt = rate[2] if rate else None
                 else:
                     new_preempt = None
                 prev = (t_scrape, d)
@@ -401,11 +436,12 @@ def build_run(RAW, NAME, warmup_steps=5):
         series["vllm"][str(e)] = v
     seen_scrapes = set()
     for r in tel:
-        scrape_s.append(r3(r["vllm"].get("scrape_s")))
-        key = r["vllm"].get("t", r["t"])
+        m = r.get("vllm") or {}
+        scrape_s.append(r3(m.get("scrape_s")))
+        key = m.get("t", r["t"])
         if key not in seen_scrapes:
             seen_scrapes.add(key)
-            scrape_err += "error" in r["vllm"]
+            scrape_err += "error" in m
     series["vllm_scrape_s"] = scrape_s
 
     # API-server responsiveness probe (GET /health every 0.5 s, 30 s timeout, each in its own thread; runs that have it).
@@ -466,6 +502,8 @@ def build_run(RAW, NAME, warmup_steps=5):
     qrecs = sorted((r for r in rollout if r["k"] == "q"), key=lambda r: r["t"])
     qt = [r["t"] for r in qrecs]
     queue = {k: [] for k in ("depth", "in_flight", "score_queue", "kv_cap", "token_allowance_left")}
+    # event-loop lag of the rollout worker: one `lag` record per late wake-up, covering the time the loop was blocked
+    lag_recs = [r for r in rollout if r["k"] == "lag"]
     for t in ts:
         i = bisect.bisect_right(qt, t) - 1
         if i < 0 or t - qt[i] > 2.0:
@@ -478,13 +516,26 @@ def build_run(RAW, NAME, warmup_steps=5):
         queue["score_queue"].append(q["score_q"])
         queue["kv_cap"].append(q["kv_cap"])
         queue["token_allowance_left"].append(q["allowance"] - q["produced_tokens"])
+    if lag_recs:
+        # every sample inside a blocked interval (at least the first one after its start) shows how long it lasted
+        lag = [None if v is None else 0.0 for v in queue["depth"]]
+        for r in lag_recs:
+            i0 = bisect.bisect_left(ts, r["t0"])
+            for i in range(i0, min(len(ts), max(i0 + 1, bisect.bisect_right(ts, r["t1"])))):
+                lag[i] = max(lag[i] or 0.0, round(r["t1"] - r["t0"], 4))
+        queue["loop_lag_s"] = lag
     series["queue"] = queue
 
-    from .tools import build_http_errors, build_tools
+    from .tools import build_http_errors, build_tools, build_waits
 
-    http_errors, http_summ = build_http_errors(rollout, T0, END)
-
-    tools, rollouts, tool_series, tool_summ = build_tools(rollout, done, T0, END, ts)
+    auto_summ = next((r for r in reversed(rollout) if r["k"] == "auto"), None)
+    waits, http_errors, http_summ, tools, rollouts, tool_series, tool_summ = [None] * 7
+    try:
+        waits = build_waits(rollout, T0, END)
+        http_errors, http_summ = build_http_errors(rollout, T0, END)
+        tools, rollouts, tool_series, tool_summ = build_tools(rollout, done, T0, END, ts)
+    except Exception as e:  # noqa: BLE001
+        problems["tools"] = repr(e)
     if tool_series:
         series["tools"] = tool_series
 
@@ -503,35 +554,38 @@ def build_run(RAW, NAME, warmup_steps=5):
     flames = {}
     flame_status = {}
     tool_frames = [f for f in (cap.get("tool_frames") or []) if f]
-    for lane in ("trainer_r0", "rollout", "rollout_native", "vllm_api_0", "vllm_engine_0"):
-        path = os.path.join(RAW, f"flame_{lane}.txt")
-        if lane == "rollout_native" and not os.path.exists(path) and not os.path.exists(os.path.join(RAW, f"pyspy_{lane}.log")):
-            continue
-        log_path = os.path.join(RAW, f"pyspy_{lane}.log")
-        log_tail = open(log_path).read()[-400:] if os.path.exists(log_path) else ""
-        if not os.path.exists(path) or os.path.getsize(path) == 0:
-            flame_status[lane] = {"ok": False, "log": log_tail}
-            continue
-        stacks = collections.Counter()
-        for line in open(path):
-            line = line.rstrip("\n")
-            if not line:
+    try:
+        for lane in ("trainer_r0", "rollout", "rollout_native", "vllm_api_0", "vllm_engine_0"):
+            path = os.path.join(RAW, f"flame_{lane}.txt")
+            if lane == "rollout_native" and not os.path.exists(path) and not os.path.exists(os.path.join(RAW, f"pyspy_{lane}.log")):
                 continue
-            stack, _, n = line.rpartition(" ")
-            frames = [clean_frame(f) for f in stack.split(";")]
-            frames = [re.sub(r"^thread \(0x[0-9A-Fa-f]+\)", "thread", f) for f in frames]
-            stacks[";".join(frames)] += int(n)
-        total = sum(stacks.values())
-        # stacks through tool code are kept down to a tenth of the usual cut: they are what the Tools tab filters on
-        kept = {s: n for s, n in stacks.items() if n >= 0.002 * total or (tool_frames and n >= 0.0002 * total and any(f in s for f in tool_frames))}
-        flames[lane] = {
-            "window": [r3(rel(pyspy["t0"])), r3(rel(pyspy["t0"] + pyspy["duration_s"]))],
-            "rate_hz": (pyspy.get("rates") or {}).get(lane, pyspy["rate_hz"]),
-            "total_samples": total,
-            "kept_samples": sum(kept.values()),
-            "stacks": kept,
-        }
-        flame_status[lane] = {"ok": True, "samples": total}
+            log_path = os.path.join(RAW, f"pyspy_{lane}.log")
+            log_tail = open(log_path).read()[-400:] if os.path.exists(log_path) else ""
+            if not os.path.exists(path) or os.path.getsize(path) == 0:
+                flame_status[lane] = {"ok": False, "log": log_tail}
+                continue
+            stacks = collections.Counter()
+            for line in open(path):
+                line = line.rstrip("\n")
+                if not line:
+                    continue
+                stack, _, n = line.rpartition(" ")
+                frames = [clean_frame(f) for f in stack.split(";")]
+                frames = [re.sub(r"^thread \(0x[0-9A-Fa-f]+\)", "thread", f) for f in frames]
+                stacks[";".join(frames)] += int(n)
+            total = sum(stacks.values())
+            # stacks through tool code are kept down to a tenth of the usual cut: they are what the Tools tab filters on
+            kept = {s: n for s, n in stacks.items() if n >= 0.002 * total or (tool_frames and n >= 0.0002 * total and any(f in s for f in tool_frames))}
+            flames[lane] = {
+                "window": [r3(rel(pyspy["t0"])), r3(rel(pyspy["t0"] + pyspy["duration_s"]))],
+                "rate_hz": (pyspy.get("rates") or {}).get(lane, pyspy["rate_hz"]),
+                "total_samples": total,
+                "kept_samples": sum(kept.values()),
+                "stacks": kept,
+            }
+            flame_status[lane] = {"ok": True, "samples": total}
+    except Exception as e:  # noqa: BLE001
+        problems["flames"] = repr(e)
 
     # ---------------------------------------------------------------------------------------------------------------------
     # GPU kernels (torch.profiler chrome trace of trainer rank 0)
@@ -567,202 +621,206 @@ def build_run(RAW, NAME, warmup_steps=5):
         return n[:80]
 
 
-    if os.path.exists(trace_path):
-        with gzip.open(trace_path, "rt") as f:
-            trace = json.load(f)
-        events = trace["traceEvents"]
-        anchors = []
-        for e in events:
-            if e.get("ph") == "X" and str(e.get("name", "")).startswith("pm_anchor::"):
-                anchors.append((float(e["name"].split("::")[1]), e["ts"]))
-        anchors.sort()
-        offset = anchors[0][0] - anchors[0][1] / 1e6  # unix seconds = ts/1e6 + offset
-        win = (anchors[0][0], anchors[-1][0])
+    try:
+        if os.path.exists(trace_path):
+            with gzip.open(trace_path, "rt") as f:
+                trace = json.load(f)
+            events = trace["traceEvents"]
+            anchors = []
+            for e in events:
+                if e.get("ph") == "X" and str(e.get("name", "")).startswith("pm_anchor::"):
+                    anchors.append((float(e["name"].split("::")[1]), e["ts"]))
+            anchors.sort()
+            offset = anchors[0][0] - anchors[0][1] / 1e6  # unix seconds = ts/1e6 + offset
+            win = (anchors[0][0], anchors[-1][0])
 
-        def to_unix(ts_us):
-            return ts_us / 1e6 + offset
+            def to_unix(ts_us):
+                return ts_us / 1e6 + offset
 
-        # The rank-0 spans (forward, backward, ...) give each launch its phase, by launch time.
-        phase_spans = sorted(
-            (r["t0"], r["t1"], r["name"])
-            for r in r0_spans
-            if r["name"] in ("forward", "backward", "optimizer", "clip", "sync", "collate", "fetch", "log")
-        )
-        phase_starts = [p[0] for p in phase_spans]
+            # The rank-0 spans (forward, backward, ...) give each launch its phase, by launch time.
+            phase_spans = sorted(
+                (r["t0"], r["t1"], r["name"])
+                for r in r0_spans
+                if r["name"] in ("forward", "backward", "optimizer", "clip", "sync", "collate", "fetch", "log")
+            )
+            phase_starts = [p[0] for p in phase_spans]
 
-        def phase_at(t):
-            i = bisect.bisect_right(phase_starts, t) - 1
-            # spans can nest (collate inside fetch): take the innermost that contains t
-            best = None
-            while i >= 0 and phase_spans[i][0] >= t - 600:
-                a, b, n = phase_spans[i]
-                if a <= t <= b:
-                    if best is None or (b - a) < (best[1] - best[0]):
-                        best = (a, b, n)
-                i -= 1
-            return best[2] if best else "other"
+            def phase_at(t):
+                i = bisect.bisect_right(phase_starts, t) - 1
+                # spans can nest (collate inside fetch): take the innermost that contains t
+                best = None
+                while i >= 0 and phase_spans[i][0] >= t - 600:
+                    a, b, n = phase_spans[i]
+                    if a <= t <= b:
+                        if best is None or (b - a) < (best[1] - best[0]):
+                            best = (a, b, n)
+                    i -= 1
+                return best[2] if best else "other"
 
-        def phase_span_at(t):
-            i = bisect.bisect_right(phase_starts, t) - 1
-            while i >= 0 and phase_spans[i][0] >= t - 600:
-                if phase_spans[i][0] <= t <= phase_spans[i][1]:
-                    return phase_spans[i]
-                i -= 1
-            return None
+            def phase_span_at(t):
+                i = bisect.bisect_right(phase_starts, t) - 1
+                while i >= 0 and phase_spans[i][0] >= t - 600:
+                    if phase_spans[i][0] <= t <= phase_spans[i][1]:
+                        return phase_spans[i]
+                    i -= 1
+                return None
 
-        # CPU ranges per thread, to find each launch's enclosing ops and module ranges
-        ranges = collections.defaultdict(list)
-        launches = collections.defaultdict(list)
-        kern = []
-        for e in events:
-            if e.get("ph") != "X":
-                continue
-            cat = e.get("cat", "")
-            args = e.get("args", {})
-            if cat in ("cpu_op", "user_annotation"):
-                ranges[(e["pid"], e["tid"])].append((e["ts"], e["ts"] + e.get("dur", 0), e["name"], args.get("Sequence number")))
-            elif cat in ("cuda_runtime", "cuda_driver"):
-                if "correlation" in args:
-                    launches[(e["pid"], e["tid"])].append((e["ts"], args["correlation"]))
-            elif cat in ("kernel", "gpu_memcpy", "gpu_memset"):
-                kern.append(e)
-        mod_clip_count = [0]
-        # The module ranges come from forward pre/post hooks that shared one Python stack of record_function contexts, so a
-        # module whose post-hook did not fire left its range open and shifted the closes of its ancestors (ranges of
-        # seconds). Their starts are exact; their ends are clipped to the next start of a module that is not a descendant,
-        # since the forward runs one module at a time on a thread.
-        for key, rs in ranges.items():
-            mods_idx = sorted((i for i, r in enumerate(rs) if r[2].startswith("mod::")), key=lambda i: rs[i][0])
-            clipped = 0
-            for n, i in enumerate(mods_idx):
-                a, b, name, seq = rs[i]
-                prefix = name + "."
-                for j in mods_idx[n + 1 :]:
-                    if rs[j][0] >= b:
+            # CPU ranges per thread, to find each launch's enclosing ops and module ranges
+            ranges = collections.defaultdict(list)
+            launches = collections.defaultdict(list)
+            kern = []
+            for e in events:
+                if e.get("ph") != "X":
+                    continue
+                cat = e.get("cat", "")
+                args = e.get("args", {})
+                if cat in ("cpu_op", "user_annotation"):
+                    ranges[(e["pid"], e["tid"])].append((e["ts"], e["ts"] + e.get("dur", 0), e["name"], args.get("Sequence number")))
+                elif cat in ("cuda_runtime", "cuda_driver"):
+                    if "correlation" in args:
+                        launches[(e["pid"], e["tid"])].append((e["ts"], args["correlation"]))
+                elif cat in ("kernel", "gpu_memcpy", "gpu_memset"):
+                    kern.append(e)
+            mod_clip_count = [0]
+            # The module ranges come from forward pre/post hooks that shared one Python stack of record_function contexts, so a
+            # module whose post-hook did not fire left its range open and shifted the closes of its ancestors (ranges of
+            # seconds). Their starts are exact; their ends are clipped to the next start of a module that is not a descendant,
+            # since the forward runs one module at a time on a thread.
+            for key, rs in ranges.items():
+                mods_idx = sorted((i for i, r in enumerate(rs) if r[2].startswith("mod::")), key=lambda i: rs[i][0])
+                clipped = 0
+                for n, i in enumerate(mods_idx):
+                    a, b, name, seq = rs[i]
+                    prefix = name + "."
+                    for j in mods_idx[n + 1 :]:
+                        if rs[j][0] >= b:
+                            break
+                        if not rs[j][2].startswith(prefix):
+                            rs[i] = (a, rs[j][0], name, seq)
+                            clipped += 1
+                            break
+                mod_clip_count[0] += clipped
+            # Sweep each thread: stack of open ranges at each launch
+            launch_ctx = {}  # correlation -> (stack names, seq numbers on stack)
+            launch_ts = {}  # correlation -> launch time (trace us)
+            launch_tid = {}  # correlation -> launching thread
+            layer_starts = {
+                key: sorted((r[0], r[2][5:]) for r in rs if re.fullmatch(r"mod::.*layers\.\d+", r[2]))
+                for key, rs in ranges.items()
+            }
+            seq_module = {}  # forward op sequence number -> deepest module path
+            for key in set(ranges) | set(launches):
+                rs = sorted(ranges.get(key, []), key=lambda x: (x[0], -x[1]))
+                ls = sorted(launches.get(key, []))
+                stack = []
+                ri = 0
+                for ts_l, corr in ls + [(math.inf, None)]:
+                    while ri < len(rs) and rs[ri][0] <= ts_l:
+                        a, b, name, seq = rs[ri]
+                        while stack and stack[-1][1] <= a:
+                            stack.pop()
+                        stack.append((a, b, name, seq))
+                        if seq is not None and not name.startswith("autograd::"):
+                            mods = [s[2] for s in stack if s[2].startswith("mod::")]
+                            if mods and seq not in seq_module:
+                                seq_module[seq] = mods[-1][5:]
+                        ri += 1
+                    if corr is None:
                         break
-                    if not rs[j][2].startswith(prefix):
-                        rs[i] = (a, rs[j][0], name, seq)
-                        clipped += 1
-                        break
-            mod_clip_count[0] += clipped
-        # Sweep each thread: stack of open ranges at each launch
-        launch_ctx = {}  # correlation -> (stack names, seq numbers on stack)
-        launch_ts = {}  # correlation -> launch time (trace us)
-        launch_tid = {}  # correlation -> launching thread
-        layer_starts = {
-            key: sorted((r[0], r[2][5:]) for r in rs if re.fullmatch(r"mod::.*layers\.\d+", r[2]))
-            for key, rs in ranges.items()
-        }
-        seq_module = {}  # forward op sequence number -> deepest module path
-        for key in set(ranges) | set(launches):
-            rs = sorted(ranges.get(key, []), key=lambda x: (x[0], -x[1]))
-            ls = sorted(launches.get(key, []))
-            stack = []
-            ri = 0
-            for ts_l, corr in ls + [(math.inf, None)]:
-                while ri < len(rs) and rs[ri][0] <= ts_l:
-                    a, b, name, seq = rs[ri]
-                    while stack and stack[-1][1] <= a:
+                    while stack and stack[-1][1] < ts_l:
                         stack.pop()
-                    stack.append((a, b, name, seq))
-                    if seq is not None and not name.startswith("autograd::"):
-                        mods = [s[2] for s in stack if s[2].startswith("mod::")]
-                        if mods and seq not in seq_module:
-                            seq_module[seq] = mods[-1][5:]
-                    ri += 1
-                if corr is None:
-                    break
-                while stack and stack[-1][1] < ts_l:
-                    stack.pop()
-                launch_ctx[corr] = [(s[2], s[3], s[0]) for s in stack]
-                launch_ts[corr] = ts_l
-                launch_tid[corr] = key
+                    launch_ctx[corr] = [(s[2], s[3], s[0]) for s in stack]
+                    launch_ts[corr] = ts_l
+                    launch_tid[corr] = key
 
-        def module_chain(path):
-            parts = path.split(".")
-            out = []
-            for p in parts:
-                if p.isdigit() and out:
-                    out[-1] = f"{out[-1]}.{p}"
-                else:
-                    out.append(p)
-            return out
+            def module_chain(path):
+                parts = path.split(".")
+                out = []
+                for p in parts:
+                    if p.isdigit() and out:
+                        out[-1] = f"{out[-1]}.{p}"
+                    else:
+                        out.append(p)
+                return out
 
-        by_cat = collections.Counter()
-        top = collections.defaultdict(lambda: [0.0, 0, None])
-        stacks = collections.Counter()
-        intervals = []
-        per_cat_intervals = collections.defaultdict(list)
-        wa, wb = win
-        for e in kern:
-            t0 = to_unix(e["ts"])
-            t1 = t0 + e.get("dur", 0) / 1e6
-            if t1 < wa or t0 > wb:
-                continue
-            corr = e.get("args", {}).get("correlation")
-            ctx = launch_ctx.get(corr, [])
-            # phase by launch time (CPU side), falling back to the kernel's own start
-            phase = phase_at(to_unix(launch_ts[corr]) if corr in launch_ts else t0)
-            name = e["name"]
-            cat = kernel_category(name, e.get("cat", ""), phase)
-            ms = e.get("dur", 0) / 1000.0
-            by_cat[cat] += ms
-            top[name][0] += ms
-            top[name][1] += 1
-            top[name][2] = cat
-            intervals.append((t0, t1))
-            per_cat_intervals[cat].append((t0, t1))
-            mods = [n[5:] for n, _, _ in ctx if n.startswith("mod::")]
-            label = phase
-            # A module range opened after the innermost autograd node started is gradient checkpointing re-running that
-            # layer's forward inside the backward (its saved-tensor unpack hook); module ranges opened earlier are stale.
-            evals = [a for n, _, a in ctx if n.startswith("autograd::engine::evaluate_function")]
-            recompute = [n[5:] for n, _, a in ctx if n.startswith("mod::") and evals and a > evals[-1]]
-            if phase == "backward" and recompute:
-                # gradient checkpointing re-runs the layer's forward on the autograd thread
-                label = "backward;recompute"
-                chain = module_chain(recompute[-1])
-            elif phase == "backward" and corr in launch_ts:
-                # Backward kernels carry no module range. With checkpointing each layer's gradient runs right after its
-                # recompute, so the layer is the last one recomputed on this thread within this backward span.
-                lt = launch_ts[corr]
-                span = phase_span_at(to_unix(lt))
-                starts = layer_starts.get(launch_tid.get(corr), [])
-                i = bisect.bisect_right(starts, (lt, "~")) - 1
-                if i >= 0 and span and to_unix(starts[i][0]) >= span[0]:
-                    chain = module_chain(starts[i][1])
+            by_cat = collections.Counter()
+            top = collections.defaultdict(lambda: [0.0, 0, None])
+            stacks = collections.Counter()
+            intervals = []
+            per_cat_intervals = collections.defaultdict(list)
+            wa, wb = win
+            for e in kern:
+                t0 = to_unix(e["ts"])
+                t1 = t0 + e.get("dur", 0) / 1e6
+                if t1 < wa or t0 > wb:
+                    continue
+                corr = e.get("args", {}).get("correlation")
+                ctx = launch_ctx.get(corr, [])
+                # phase by launch time (CPU side), falling back to the kernel's own start
+                phase = phase_at(to_unix(launch_ts[corr]) if corr in launch_ts else t0)
+                name = e["name"]
+                cat = kernel_category(name, e.get("cat", ""), phase)
+                ms = e.get("dur", 0) / 1000.0
+                by_cat[cat] += ms
+                top[name][0] += ms
+                top[name][1] += 1
+                top[name][2] = cat
+                intervals.append((t0, t1))
+                per_cat_intervals[cat].append((t0, t1))
+                mods = [n[5:] for n, _, _ in ctx if n.startswith("mod::")]
+                label = phase
+                # A module range opened after the innermost autograd node started is gradient checkpointing re-running that
+                # layer's forward inside the backward (its saved-tensor unpack hook); module ranges opened earlier are stale.
+                evals = [a for n, _, a in ctx if n.startswith("autograd::engine::evaluate_function")]
+                recompute = [n[5:] for n, _, a in ctx if n.startswith("mod::") and evals and a > evals[-1]]
+                if phase == "backward" and recompute:
+                    # gradient checkpointing re-runs the layer's forward on the autograd thread
+                    label = "backward;recompute"
+                    chain = module_chain(recompute[-1])
+                elif phase == "backward" and corr in launch_ts:
+                    # Backward kernels carry no module range. With checkpointing each layer's gradient runs right after its
+                    # recompute, so the layer is the last one recomputed on this thread within this backward span.
+                    lt = launch_ts[corr]
+                    span = phase_span_at(to_unix(lt))
+                    starts = layer_starts.get(launch_tid.get(corr), [])
+                    i = bisect.bisect_right(starts, (lt, "~")) - 1
+                    if i >= 0 and span and to_unix(starts[i][0]) >= span[0]:
+                        chain = module_chain(starts[i][1])
+                    else:
+                        chain = ["head_and_loss"]  # before the first recompute: lm head, loss, final norm
+                elif mods:
+                    chain = module_chain(mods[-1])
                 else:
-                    chain = ["head_and_loss"]  # before the first recompute: lm head, loss, final norm
-            elif mods:
-                chain = module_chain(mods[-1])
-            else:
-                ann = [n for n, _, _ in ctx if not n.startswith("aten::") and not n.startswith("autograd::")]
-                chain = [ann[-1][:60]] if ann else []
-            stacks[";".join([label, *chain, short_kernel(name)])] += ms
-        busy = union_len(intervals)
-        window_ms = (wb - wa) * 1000
-        by_cat_ms = {c: round(by_cat.get(c, 0.0), 2) for c in ("gemm", "attention", "nccl", "elementwise", "optimizer", "memcpy", "other")}
-        by_cat_ms["idle"] = round(window_ms - busy * 1000, 2)
-        timeline = []
-        for cat, iv in per_cat_intervals.items():
-            for a, b in merge(iv, gap=50e-6):
-                timeline.append([round(a - T0, 6), round(b - T0, 6), cat])
-        timeline.sort()
-        kernels = {
-            "window": [r3(rel(wa)), r3(rel(wb))],
-            "steps": sorted(prof_steps),
-            "window_ms": round(window_ms, 2),
-            "busy_ms": round(busy * 1000, 2),
-            "by_category": by_cat_ms,
-            "top": [
-                {"name": n[:160], "category": c, "cuda_ms": round(ms, 3), "calls": k}
-                for n, (ms, k, c) in sorted(top.items(), key=lambda x: -x[1][0])[:40]
-            ],
-            "timeline": timeline,
-            "stacks": {k: round(v, 3) for k, v in stacks.items() if v >= 0.01},
-            "kernel_count": len(intervals),
-            "module_ranges_clipped": mod_clip_count[0],
-        }
+                    ann = [n for n, _, _ in ctx if not n.startswith("aten::") and not n.startswith("autograd::")]
+                    chain = [ann[-1][:60]] if ann else []
+                stacks[";".join([label, *chain, short_kernel(name)])] += ms
+            busy = union_len(intervals)
+            window_ms = (wb - wa) * 1000
+            by_cat_ms = {c: round(by_cat.get(c, 0.0), 2) for c in ("gemm", "attention", "nccl", "elementwise", "optimizer", "memcpy", "other")}
+            by_cat_ms["idle"] = round(window_ms - busy * 1000, 2)
+            timeline = []
+            for cat, iv in per_cat_intervals.items():
+                for a, b in merge(iv, gap=50e-6):
+                    timeline.append([round(a - T0, 6), round(b - T0, 6), cat])
+            timeline.sort()
+            kernels = {
+                "window": [r3(rel(wa)), r3(rel(wb))],
+                "steps": sorted(prof_steps),
+                "window_ms": round(window_ms, 2),
+                "busy_ms": round(busy * 1000, 2),
+                "by_category": by_cat_ms,
+                "top": [
+                    {"name": n[:160], "category": c, "cuda_ms": round(ms, 3), "calls": k}
+                    for n, (ms, k, c) in sorted(top.items(), key=lambda x: -x[1][0])[:40]
+                ],
+                "timeline": timeline,
+                "stacks": {k: round(v, 3) for k, v in stacks.items() if v >= 0.01},
+                "kernel_count": len(intervals),
+                "module_ranges_clipped": mod_clip_count[0],
+            }
+    except Exception as e:  # noqa: BLE001
+        problems["kernels"] = repr(e)
+        kernels = None
 
     # ---------------------------------------------------------------------------------------------------------------------
     # Meta
@@ -800,12 +858,12 @@ def build_run(RAW, NAME, warmup_steps=5):
     trl_sha = (train_meta.get("versions") or {}).get("trl") or trl_sha
     vllm_args = open(os.path.join(RAW, "vllm_args.txt")).read().strip() if os.path.exists(os.path.join(RAW, "vllm_args.txt")) else ""
     vllm_args = re.sub(r"--port \d+ ", "", vllm_args)
+    # the value of any flag that names a secret never goes into a bundle
+    # (the flag's name must end with the word, so --max-num-batched-tokens and --tokenizer-mode are left alone,
+    # and everything up to the next flag goes: --api-key takes several values, and a value can hold a space)
+    vllm_args = re.sub(r"(--[\w-]*(?:key|token|secret|password))[ =](?!--)\S+(?: (?!--)\S+)*", r"\1 <redacted>", vllm_args, flags=re.I)
     attention = open(os.path.join(RAW, "vllm_attention")).read().strip() if os.path.exists(os.path.join(RAW, "vllm_attention")) else None
-    config = {
-        k: v
-        for k, v in (train_meta.get("config_non_default") or {}).items()
-        if not (isinstance(v, str) and v.startswith("/")) and k not in ("trackio_space_id", "project", "logging_dir", "hub_token")
-    }
+    config = public_config(train_meta.get("config_non_default") or {})
     config["vllm_serve"] = vllm_args
     config["vllm_attention_backend"] = attention
     config["token_budget"] = train_meta.get("token_budget")
@@ -813,7 +871,10 @@ def build_run(RAW, NAME, warmup_steps=5):
     config["score_centering"] = train_meta.get("score_centering")
     config["num_sampler_logprobs"] = train_meta.get("num_sampler_logprobs")
     config["accelerate"] = {"distributed_type": train_meta.get("fsdp"), "mixed_precision": train_meta.get("mixed_precision"),
-                            "num_processes": train_meta.get("world_size"), "fsdp_version": 2}  # fmt: skip
+                            "num_processes": train_meta.get("world_size"), "fsdp_version": train_meta.get("fsdp_version")}  # fmt: skip
+    # how the trainer ranks share the model, from accelerate's distributed type ("DistributedType.FSDP", "MULTI_GPU", "NO")
+    dist = str(train_meta.get("fsdp") or "").upper()
+    dist_label = (" FSDP" + str(train_meta.get("fsdp_version") or "")) if "FSDP" in dist else " DDP" if "MULTI_GPU" in dist else ""
 
     overhead = {}
     for lane, recs in [*trainer.items(), ("rollout", rollout)]:
@@ -828,9 +889,9 @@ def build_run(RAW, NAME, warmup_steps=5):
         "name": NAME,
         "t0_unix": round(T0, 3),
         "duration_s": r3(DUR),
-        "model": cap.get("model") if cap else "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B",
-        "dataset": cap.get("dataset") if cap else "sail/Sanity-Test-R1D-1.5B",
-        "hardware": f"1 node, {len(gpus_meta)} x {gpu_name} ({sum(g['role'] == 'trainer' for g in gpus_meta)} trainer FSDP2, {sum(g['role'] == 'vllm' for g in gpus_meta)} vLLM DP)",
+        "model": cap.get("model"),
+        "dataset": cap.get("dataset"),
+        "hardware": f"1 node, {len(gpus_meta)} x {gpu_name} ({sum(g['role'] == 'trainer' for g in gpus_meta)} trainer{dist_label}, {sum(g['role'] == 'vllm' for g in gpus_meta)} vLLM)",
         "versions": {"trl": trl_sha, "vllm": ver.get("vllm"), "torch": ver.get("torch"), "cuda": ver.get("cuda"),
                      "transformers": ver.get("transformers"), "nvidia_driver": sampler_status.get("driver")},  # fmt: skip
         "config": config,
@@ -858,7 +919,7 @@ def build_run(RAW, NAME, warmup_steps=5):
     meta["host"] = {k: job.get(k) for k in ("cpus", "mem_mb", "ngpu", "api_servers")}
 
     meta["tool_frames"] = tool_frames
-    run = {"http_errors": http_errors, "tools": tools, "rollouts": rollouts, "meta": meta, "health_probes": health_probes, "health_probes_keepalive": health_probes_keepalive, "spans": spans, "requests": requests, "steps": steps, "series": series, "flames": flames, "kernels": kernels}
+    run = {"build_problems": problems, "waits": waits, "http_errors": http_errors, "tools": tools, "rollouts": rollouts, "meta": meta, "health_probes": health_probes, "health_probes_keepalive": health_probes_keepalive, "spans": spans, "requests": requests, "steps": steps, "series": series, "flames": flames, "kernels": kernels}
 
     # ---------------------------------------------------------------------------------------------------------------------
     # Summary
@@ -929,6 +990,13 @@ def build_run(RAW, NAME, warmup_steps=5):
     summ["series_null_frac"] = {k: v for k, v in _null_frac({k: v for k, v in series.items() if k != "t"}).items()}
     if http_summ:
         summ["http_errors"] = http_summ
+    if waits:
+        summ["waits"] = {"count": waits["count"], "total_s": waits["total_s"], "top": waits["groups"][:5]}
+    if auto_summ:
+        summ["auto_capture"] = {k: v for k, v in auto_summ.items() if k != "k"}
+    if lag_recs:
+        lags = [v for v in queue["loop_lag_s"] if v is not None]
+        summ["loop_lag_s"] = {"max": max(lags, default=None), "p99": sorted(lags)[int(0.99 * (len(lags) - 1))] if lags else None}
     if tool_summ:
         summ["tools"] = tool_summ
     meta["summary"] = summ

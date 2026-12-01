@@ -9,6 +9,23 @@ def _q(v, q):
     return round(v[min(len(v) - 1, int(q * len(v)))], 3) if v else None
 
 
+def build_waits(rollout, T0, END):
+    """Waits on asyncio locks, semaphores, conditions and queues inside rollouts, grouped by what was waited on."""
+    recs = [r for r in rollout if r["k"] == "wait" and r["t1"] >= T0 and r["t0"] <= END]
+    if not recs:
+        return None
+    by = collections.defaultdict(list)
+    for r in recs:
+        by[(r["what"], r.get("site") or "?", r.get("n"))].append(r)
+    groups = []
+    for (what, site, n), rs in by.items():
+        d = [r["t1"] - r["t0"] for r in rs]
+        groups.append({"what": what, "site": site, "permits": n, "count": len(rs), "total_s": round(sum(d), 2), "p50_s": _q(d, 0.5),
+                       "p90_s": _q(d, 0.9), "max_s": round(max(d), 3), "max_waiters": max((r.get("waiters") or 0) for r in rs)})  # fmt: skip
+    groups.sort(key=lambda g: -g["total_s"])
+    return {"groups": groups[:40], "count": len(recs), "total_s": round(sum(r["t1"] - r["t0"] for r in recs), 1)}
+
+
 def build_http_errors(rollout, T0, END):
     """Failed HTTP attempts the rollout loop retried: [t, error index, label index] rows, or None when none recorded."""
     recs = sorted((r for r in rollout if r["k"] == "http_err" and T0 <= r["t"] <= END), key=lambda r: r["t"])
@@ -32,6 +49,20 @@ def build_tools(rollout, req_done, T0, END, ts):
     if not recs and not ro_recs:
         return None, None, None, None
     rel = lambda t: round(t - T0, 4)  # noqa: E731
+
+    # A record marked `nested` (made automatically inside a wrapped call) or `outer` (a wrapper whose call a manual
+    # span describes) is listed with the calls but its time is already in another record: it adds to no total.
+    # A wrapper's `inner_wait_s` is the part of its time the records inside spent waiting.
+    def counted(r):
+        a = r.get("a") or {}
+        return not (a.get("nested") or a.get("outer"))
+
+    def wait_run(r):
+        run = r["t1"] - r["t0"]
+        shift = min(run, max(0.0, float((r.get("a") or {}).get("inner_wait_s") or 0.0)))
+        return r["t0"] - r["tq"] + shift, run - shift
+
+    tot = [r for r in recs if counted(r)]
 
     names = sorted({r["name"] for r in recs})
     ni = {n: i for i, n in enumerate(names)}
@@ -71,11 +102,11 @@ def build_tools(rollout, req_done, T0, END, ts):
 
     series = None
     if recs and ts:
-        slots = [int((r.get("a") or {}).get("slots") or 1) for r in recs]
+        slots = [int((r.get("a") or {}).get("slots") or 1) for r in tot]
         series = {
-            "waiting": count_at([r["tq"] for r in recs], [r["t0"] for r in recs]),
-            "running": count_at([r["t0"] for r in recs], [r["t1"] for r in recs]),
-            "slots_held": count_at([r["t0"] for r in recs], [r["t1"] for r in recs], slots),
+            "waiting": count_at([r["tq"] for r in tot], [r["t0"] for r in tot]),
+            "running": count_at([r["t0"] for r in tot], [r["t1"] for r in tot]),
+            "slots_held": count_at([r["t0"] for r in tot], [r["t1"] for r in tot], slots),
         }
         last = max(r["t1"] for r in recs)
         first = min(r["tq"] for r in recs)
@@ -84,14 +115,16 @@ def build_tools(rollout, req_done, T0, END, ts):
 
     # per rollout: where its wall time went
     by_ro = collections.defaultdict(list)
-    for r in recs:
+    for r in tot:
         if r.get("ro") is not None:
             by_ro[r["ro"]].append(r)
-    rollouts = {k: [] for k in ("id", "g", "t0", "t1", "gen_s", "n_req", "n_tools", "wait_s", "run_s", "ok", "gen")}
+    rollouts = {k: [] for k in ("id", "g", "t0", "t1", "gen_s", "n_req", "n_tools", "wait_s", "run_s", "ok", "gen",
+                                "pre_s", "between_s", "post_s")}
     per_name = {n: {"wait": [], "run": [], "fail": 0} for n in names}
-    for r in recs:
-        per_name[r["name"]]["wait"].append(r["t0"] - r["tq"])
-        per_name[r["name"]]["run"].append(r["t1"] - r["t0"])
+    for r in tot:
+        w, x = wait_run(r)
+        per_name[r["name"]]["wait"].append(w)
+        per_name[r["name"]]["run"].append(x)
         per_name[r["name"]]["fail"] += 0 if r["ok"] else 1
     ro_split = []  # per rollout: {name: [wait, run]}
     for r in sorted(ro_recs, key=lambda r: r["t0"]):
@@ -99,8 +132,9 @@ def build_tools(rollout, req_done, T0, END, ts):
         calls = by_ro.get(r["id"], [])
         split = collections.defaultdict(lambda: [0.0, 0.0])
         for c in calls:
-            split[c["name"]][0] += c["t0"] - c["tq"]
-            split[c["name"]][1] += c["t1"] - c["t0"]
+            w, x = wait_run(c)
+            split[c["name"]][0] += w
+            split[c["name"]][1] += x
         rollouts["id"].append(r["id"])
         rollouts["g"].append(r.get("g", -1))
         rollouts["t0"].append(rel(r["t0"]))
@@ -111,16 +145,34 @@ def build_tools(rollout, req_done, T0, END, ts):
         rollouts["wait_s"].append(round(sum(v[0] for v in split.values()), 3))
         rollouts["run_s"].append(round(sum(v[1] for v in split.values()), 3))
         rollouts["ok"].append(1 if r.get("ok", True) else 0)
+        # gaps around the generation requests: before the first, between consecutive ones, after the last
+        turns = sorted((req_done[i]["t0"], req_done[i]["t1"]) for i in r.get("reqs") or [] if i in req_done)
+        if turns:
+            pre = max(0.0, turns[0][0] - r["t0"])
+            post = max(0.0, r["t1"] - turns[-1][1])
+            between = sum(max(0.0, b[0] - a[1]) for a, b in zip(turns, turns[1:]))
+        else:
+            pre, between, post = max(0.0, r["t1"] - r["t0"]), 0.0, 0.0
+        rollouts["pre_s"].append(round(pre, 3))
+        rollouts["between_s"].append(round(between, 3))
+        rollouts["post_s"].append(round(post, 3))
         # its generation turns, as flat [t0, t1, t0, t1, ...]
         rollouts["gen"].append([rel(x) for i in r.get("reqs") or [] if i in req_done for x in (req_done[i]["t0"], req_done[i]["t1"])])
         ro_split.append({ni[n]: [round(v[0], 3), round(v[1], 3)] for n, v in split.items()})
     rollouts["split"] = ro_split
 
     wall = sum(b - a for a, b in zip(rollouts["t0"], rollouts["t1"]))
-    summ = {"calls": len(recs), "rollouts": len(ro_recs), "limits": limits}
+    summ = {"calls": len(tot), "rollouts": len(ro_recs), "limits": limits}
     if ro_recs:
         gen, wait, run = sum(rollouts["gen_s"]), sum(rollouts["wait_s"]), sum(rollouts["run_s"])
         summ["calls_per_rollout"] = round(sum(rollouts["n_tools"]) / len(ro_recs), 2)
+        # known for any loop, with or without tool records
+        summ["rollout_phases"] = {
+            "generate": round(gen / wall, 4) if wall else None,
+            "before_first_turn": round(sum(rollouts["pre_s"]) / wall, 4) if wall else None,
+            "between_turns": round(sum(rollouts["between_s"]) / wall, 4) if wall else None,
+            "after_last_turn": round(sum(rollouts["post_s"]) / wall, 4) if wall else None,
+        }
         summ["rollout_wall_s_mean"] = round(wall / len(ro_recs), 2)
         summ["rollout_time_share"] = {
             "generate": round(gen / wall, 4) if wall else None,
@@ -140,10 +192,10 @@ def build_tools(rollout, req_done, T0, END, ts):
             "run_max_s": round(max(v["run"]), 3), "wait_total_s": round(sum(v["wait"]), 1), "run_total_s": round(sum(v["run"]), 1)}
         for n, v in per_name.items() if v["run"]
     }  # fmt: skip
-    worst = sorted(recs, key=lambda r: r["tq"] - r["t0"])[:8]
-    summ["worst_waits"] = [{"name": r["name"], "t": rel(r["tq"]), "wait_s": round(r["t0"] - r["tq"], 2), "run_s": round(r["t1"] - r["t0"], 2),
-                            **{k: v for k, v in (r.get("a") or {}).items() if k in ("db", "outcome", "slots")}} for r in worst]  # fmt: skip
-    slow = sorted(recs, key=lambda r: r["t0"] - r["t1"])[:8]
-    summ["slowest_runs"] = [{"name": r["name"], "t": rel(r["t0"]), "run_s": round(r["t1"] - r["t0"], 2), "wait_s": round(r["t0"] - r["tq"], 2),
-                             **{k: v for k, v in (r.get("a") or {}).items() if k in ("db", "outcome", "slots", "fp")}} for r in slow]  # fmt: skip
+    keep = lambda r, keys: {k: v for k, v in (r.get("a") or {}).items() if k in keys}  # noqa: E731
+    split = [(r, *wait_run(r)) for r in tot]
+    summ["worst_waits"] = [{"name": r["name"], "t": rel(r["tq"]), "wait_s": round(w, 2), "run_s": round(x, 2), **keep(r, ("db", "outcome", "slots"))}
+                           for r, w, x in sorted(split, key=lambda s: -s[1])[:8]]  # fmt: skip
+    summ["slowest_runs"] = [{"name": r["name"], "t": rel(r["t0"]), "run_s": round(x, 2), "wait_s": round(w, 2), **keep(r, ("db", "outcome", "slots", "fp"))}
+                            for r, w, x in sorted(split, key=lambda s: -s[2])[:8]]  # fmt: skip
     return (tools if recs else None), rollouts, series, summ

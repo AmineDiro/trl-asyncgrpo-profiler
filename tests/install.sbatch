@@ -1,14 +1,17 @@
 #!/bin/bash
 # The README's laptop install line, from a clean environment: uvx from the GitHub repo, no ML stack.
+# Site settings come from the environment, nothing here is tied to one cluster. Submit from the repository root, after
+# `mkdir -p tests/logs`, with your partition on the command line: sbatch -p <cpu partition> tests/install.sbatch ...
+#   AGPROF_VENV         a Python environment with numpy (and the training stack, where the script says so)
+#   AGPROF_CHROMIUM_ENV optional: a script printing the `export LD_LIBRARY_PATH=...` lines headless Chromium needs on
+#                       nodes without its system libraries
 #SBATCH --job-name=agprof-install
-#SBATCH --partition=hopper-cpu
-#SBATCH --qos=low
 #SBATCH --cpus-per-task=2
 #SBATCH --mem=8G
 #SBATCH --time=00:15:00
-#SBATCH --output=/fsx/amine_dirhoussi/trl-asyncgrpo-profile/tests/logs/%x-%j.out
+#SBATCH --output=tests/logs/%x-%j.out
 set -uo pipefail
-L=/fsx/amine_dirhoussi/trl-asyncgrpo-profile
+L=$(cd "${SLURM_SUBMIT_DIR:-.}" && pwd)
 URL=git+https://github.com/AmineDiro/trl-asyncgrpo-profiler
 T=$(mktemp -d /tmp/agprof-install.XXXXXX); export UV_CACHE_DIR=$T/uv-cache UV_TOOL_DIR=$T/uv-tools HOME_BAK=$HOME
 echo "repo page, unauthenticated: HTTP $(curl -s -o /dev/null -w "%{http_code}" https://github.com/AmineDiro/trl-asyncgrpo-profiler)"

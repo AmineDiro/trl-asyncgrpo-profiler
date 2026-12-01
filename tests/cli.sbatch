@@ -2,16 +2,19 @@
 # The CLI on a machine without the ML stack: a fresh venv with only the base install runs ls, check, view, annotate;
 # with the [hub] extra, push / pull / view --repo against a real private dataset repo. Also times `agprof --help`
 # before and after the lazy imports.   sbatch tests/cli.sbatch [hub_repo]
+# Site settings come from the environment, nothing here is tied to one cluster. Submit from the repository root, after
+# `mkdir -p tests/logs`, with your partition on the command line: sbatch -p <cpu partition> tests/cli.sbatch ...
+#   AGPROF_VENV         a Python environment with numpy (and the training stack, where the script says so)
+#   AGPROF_CHROMIUM_ENV optional: a script printing the `export LD_LIBRARY_PATH=...` lines headless Chromium needs on
+#                       nodes without its system libraries
 #SBATCH --job-name=agprof-cli
-#SBATCH --partition=hopper-cpu
-#SBATCH --qos=low
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=16G
 #SBATCH --time=00:30:00
-#SBATCH --output=/fsx/amine_dirhoussi/trl-asyncgrpo-profile/tests/logs/%x-%j.out
+#SBATCH --output=tests/logs/%x-%j.out
 set -uo pipefail
-L=/fsx/amine_dirhoussi/trl-asyncgrpo-profile
-REPO=${1:-aminediroHF/agprof-test-bundles}
+L=$(cd "${SLURM_SUBMIT_DIR:-.}" && pwd)
+REPO=${1:?a private dataset repo to push the test bundles to, for example <user>/agprof-test-bundles}
 BEFORE=${BEFORE:-76cdbc5}
 T=$(mktemp -d /tmp/agprof-cli.XXXXXX); mkdir -p $T/before $T/pkg $T/b $T/empty
 say() { echo; echo "=== $*"; }
@@ -28,7 +31,7 @@ for _ in range(6):
     t = time.perf_counter(); r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); ts.append(time.perf_counter() - t)
 print(f"{label}: first {ts[0]:.2f} s, then median {statistics.median(ts[1:]):.2f} s, min {min(ts[1:]):.2f} s (rc {r.returncode})")
 PY
-TV=/fsx/amine_dirhoussi/envs/t2sql-main-v034/bin/python
+TV=${AGPROF_VENV:?set AGPROF_VENV to the training environment, see the top of this file}/bin/python
 PYTHONPATH=$T/before/src python3 $T/time.py "before, training venv" $TV -m trl_asyncgrpo_profile.cli --help
 PYTHONPATH=$T/pkg/src python3 $T/time.py "after,  training venv" $TV -m trl_asyncgrpo_profile.cli --help
 PYTHONPATH=$T/pkg/src $TV -c "import sys, trl_asyncgrpo_profile, trl_asyncgrpo_profile.cli; print('after: modules loaded by the CLI import:', sorted(m for m in ('torch','numpy','trl','transformers','psutil') if m in sys.modules) or 'none of torch/numpy/trl/transformers/psutil')"
@@ -71,7 +74,7 @@ ls $T/b
 
 say "viewer on the annotated bundles (base install + playwright, no numpy)"
 uv pip install -q playwright==1.55.0
-source <(/fsx/amine_dirhoussi/trackio-dashboard/tools/chromium-libs.sh $HOME/.cache/chromium-libs)
+[ -z "${AGPROF_CHROMIUM_ENV:-}" ] || source <("$AGPROF_CHROMIUM_ENV")
 EXPECT='{"label": "4 GPUs, library capture", "tag": "fix", "finding": "Annotated finding: the trainer waits for rollouts", "intro": "Test annotation: the stock trainer"}' \
   python $L/tests/view_check.py $L/tests/out/shots-cli $T/b; echo "viewer rc=$?"
 

@@ -1,18 +1,21 @@
 #!/bin/bash
 # Publish the two real bundles to a private Space with `agprof push --space`, then check the live Space in Chromium.
 #   sbatch tests/space.sbatch [space]
+# Site settings come from the environment, nothing here is tied to one cluster. Submit from the repository root, after
+# `mkdir -p tests/logs`, with your partition on the command line: sbatch -p <cpu partition> tests/space.sbatch ...
+#   AGPROF_VENV         a Python environment with numpy (and the training stack, where the script says so)
+#   AGPROF_CHROMIUM_ENV optional: a script printing the `export LD_LIBRARY_PATH=...` lines headless Chromium needs on
+#                       nodes without its system libraries
 #SBATCH --job-name=agprof-space
-#SBATCH --partition=hopper-cpu
-#SBATCH --qos=low
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=16G
 #SBATCH --time=00:30:00
-#SBATCH --output=/fsx/amine_dirhoussi/trl-asyncgrpo-profile/tests/logs/%x-%j.out
+#SBATCH --output=tests/logs/%x-%j.out
 set -uo pipefail
-L=/fsx/amine_dirhoussi/trl-asyncgrpo-profile
-SPACE=${1:-aminediroHF/agprof-runs-test}
+L=$(cd "${SLURM_SUBMIT_DIR:-.}" && pwd)
+SPACE=${1:?a private Space to publish the test runs to, for example <user>/agprof-runs-test}
 export PYTHONPATH=$L/src
-source <(/fsx/amine_dirhoussi/trackio-dashboard/tools/chromium-libs.sh $HOME/.cache/chromium-libs)
+[ -z "${AGPROF_CHROMIUM_ENV:-}" ] || source <("$AGPROF_CHROMIUM_ENV")
 run() { uv run -q --no-project --with playwright==1.55.0 --with "huggingface_hub>=0.30" "$@"; }
 agprof() { run python -m trl_asyncgrpo_profile.cli "$@"; }
 export HF_TOKEN=$(run python -c "from huggingface_hub import get_token; print(get_token() or '')")

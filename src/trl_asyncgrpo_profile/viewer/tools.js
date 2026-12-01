@@ -10,8 +10,9 @@ let TOOLS = TOOLS_DEFAULT();
 
 function prepTools() {
   TOOLS = TOOLS_DEFAULT();
-  const T = R.tools;
-  if (!T || !T.tq?.length) { R.tl = null; return; }
+  const EMPTY = { tq: [], t0: [], t1: [], name: [], ok: [], ro: [], g: [], turn: [], attr: [], names: [], attrs: [], limits: {} };
+  const T = R.tools && R.tools.tq?.length ? R.tools : R.rollouts?.t0?.length || R.waits ? EMPTY : null;
+  if (!T) { R.tl = null; return; }
   const n = T.tq.length, A = (i) => (T.attr[i] ? T.attrs[T.attr[i] - 1] || {} : {});
   // several declared pools (for example one for tool calls and one for grading): calls name theirs in the `pool`
   // attribute; the limit shown on the lane is the total
@@ -22,19 +23,26 @@ function prepTools() {
   R.tl.maxWait = Math.max(1, ...(S.waiting || []).map((v) => v || 0));
   R.tl.cap = R.tl.limit || Math.max(1, ...(S.slots_held || []).map((v) => v || 0));
   R.tl.outcome = (i) => A(i).outcome || (T.ok[i] ? "ok" : "error");
+  // A record marked `nested` (made automatically inside a wrapped call) or `outer` (a wrapper whose call a manual span
+  // describes) is listed with the calls, but its time is already in another record: it adds to no total.
+  R.tl.dup = (i) => { const a = A(i); return !!(a.nested || a.outer); };
+  // [waiting, running] seconds of a call; a wrapper's `inner_wait_s` is the part of its time the records inside waited
+  R.tl.wr = (i) => { const run = T.t1[i] - T.t0[i], sh = Math.min(run, Math.max(0, +A(i).inner_wait_s || 0)); return [T.t0[i] - T.tq[i] + sh, run - sh]; };
 }
 // calls that overlap the window, as indices
 function toolsIn(w0, w1) { const { T, n } = R.tl, out = []; for (let i = 0; i < n; i++) if (T.t1[i] >= w0 && T.tq[i] <= w1) out.push(i); return out; }
 // where rollout wall time went in the window: generate, waiting for a tool slot, running tools, other
 function toolShare(w0, w1) {
   const Ro = R.rollouts; if (!Ro?.t0?.length) return null;
-  let wall = 0, gen = 0, wait = 0, run = 0, n = 0;
+  let wall = 0, gen = 0, wait = 0, run = 0, n = 0, pre = 0, btw = 0, post = 0;
   for (let i = 0; i < Ro.t0.length; i++) {
     if (Ro.t1[i] < w0 || Ro.t0[i] > w1) continue;
     n++; wall += Ro.t1[i] - Ro.t0[i]; gen += Ro.gen_s[i]; wait += Ro.wait_s[i]; run += Ro.run_s[i];
+    if (Ro.pre_s) { pre += Ro.pre_s[i]; btw += Ro.between_s[i]; post += Ro.post_s[i]; }
   }
   if (!wall) return null;
-  return { n, wall, gen: gen / wall, wait: wait / wall, run: run / wall, other: Math.max(0, wall - gen - wait - run) / wall };
+  return { n, wall, gen: gen / wall, wait: wait / wall, run: run / wall, other: Math.max(0, wall - gen - wait - run) / wall,
+    phases: Ro.pre_s ? { pre: pre / wall, between: btw / wall, post: post / wall } : null };
 }
 
 // ---------------------------------------------------------------- timeline lane
@@ -105,9 +113,9 @@ const quant = (v, q) => { if (!v.length) return null; const s = [...v].sort((a, 
 const hatchCss = (c) => `repeating-linear-gradient(135deg, ${c} 0 2px, color-mix(in srgb, ${c} 25%, transparent) 2px 6px)`;
 
 function toolOverview(p) {
-  const { T, A } = R.tl, S = STATS, idx = toolsIn(S.w0, S.w1), sh = toolShare(S.w0, S.w1);
+  const { T, A } = R.tl, S = STATS, idx = toolsIn(S.w0, S.w1).filter((i) => !R.tl.dup(i)), sh = toolShare(S.w0, S.w1);
   const by = T.names.map(() => ({ wait: [], run: [], fail: 0 }));
-  for (const i of idx) { const b = by[T.name[i]]; b.wait.push(T.t0[i] - T.tq[i]); b.run.push(T.t1[i] - T.t0[i]); if (!T.ok[i]) b.fail++; }
+  for (const i of idx) { const b = by[T.name[i]], [w, r] = R.tl.wr(i); b.wait.push(w); b.run.push(r); if (!T.ok[i]) b.fail++; }
   const sum = (v) => v.reduce((a, b) => a + b, 0);
   const maxTot = Math.max(1e-9, ...by.map((b) => sum(b.wait) + sum(b.run)));
   let h = "";
@@ -117,6 +125,19 @@ function toolOverview(p) {
       <div class="tbar">${seg.map(([l, v, c, hat]) => (v > 0.002 ? `<i style="flex:${v};background:${hat ? hatchCss(c) : c}" data-tip="${esc(l)}: ${pct(v, 1)} of rollout wall time"></i>` : "")).join("")}</div>
       <div class="legend" style="border:0;padding:4px 0 0">${seg.map(([l, v, c, hat]) => `<span><i style="background:${hat ? hatchCss(c) : c}"></i>${l} <b>${pct(v, 1)}</b></span>`).join("")}</div>`;
   }
+  if (sh?.phases) {
+    const ph = [["generation requests", sh.gen, stageColor("generating")], ["before the first request", sh.phases.pre, cssv("--c-collate")], ["between requests", sh.phases.between, cssv("--c-opt")], ["after the last request", sh.phases.post, cssv("--c-bwd")]];
+    h += `<h4 class="th">Where in a rollout the time sits <span class="small">known for any loop: the gaps around the generation requests, whatever the code does in them</span></h4>
+      <div class="tbar">${ph.map(([l, v, c]) => (v > 0.002 ? `<i style="flex:${v};background:${c}" data-tip="${esc(l)}: ${pct(v, 1)} of rollout wall time"></i>` : "")).join("")}</div>
+      <div class="legend" style="border:0;padding:4px 0 0">${ph.map(([l, v, c]) => `<span><i style="background:${c}"></i>${l} <b>${pct(v, 1)}</b></span>`).join("")}</div>`;
+  }
+  if (R.waits?.groups?.length) {
+    h += `<h4 class="th">Waits on locks, semaphores and queues <span class="small">inside rollouts, 5 ms or longer, whole run: ${fmtN(R.waits.count)} waits, ${fmtS(R.waits.total_s)} in total</span></h4><table class="ttab"><thead><tr><th>Waited on</th><th>Created at</th><th>Permits</th><th>Waits</th><th>Total</th><th>p50</th><th>p90</th><th>Longest</th><th>Most waiters</th></tr></thead><tbody>${R.waits.groups.slice(0, 8).map((g) => `<tr><td>asyncio.${esc(g.what)}</td><td class="mono">${esc(String(g.site))}</td><td>${g.permits ?? "–"}</td><td>${fmtN(g.count)}</td><td class="mono">${fmtS(g.total_s)}</td><td class="mono">${fmtS(g.p50_s)}</td><td class="mono">${fmtS(g.p90_s)}</td><td class="mono">${fmtS(g.max_s)}</td><td>${fmtI(g.max_waiters)}</td></tr>`).join("")}</tbody></table>`;
+  }
+  // records the automatic capture did not write: say so next to the numbers they are missing from
+  const ac = R.meta?.summary?.auto_capture?.counts, lost = ac ? (ac.dropped_rate_cap || 0) + (ac.dropped_global_cap || 0) : 0;
+  if (lost || ac?.hook_errors) h += `<p class="small" style="margin-top:10px"><b class="r">Incomplete:</b> ${lost ? `${fmtN(lost)} automatic records were dropped by the rate cap (${fmtN(ac.dropped_rate_cap || 0)} per name, ${fmtN(ac.dropped_global_cap || 0)} overall), so calls and waits below are undercounted where the same call ran more than ${fmtN(R.meta.summary.auto_capture.max_records_per_s || 500)} times a second. ` : ""}${ac?.hook_errors ? `${fmtN(ac.hook_errors)} records were lost to errors inside the capture hooks.` : ""}</p>`;
+  if (!R.tl.n) { p.innerHTML = h + `<p class="small" style="margin-top:12px">No tool call was recorded in this run: no stock tool call, no thread-pool call inside a rollout, and no <code>tool_span</code>.</p><h4 class="th">Slowest rollouts in the window</h4><div id="tool-slow"></div>`; tipify(p); slowestRollouts(p); return; }
   h += `<h4 class="th">By tool <span class="small">${fmtN(idx.length)} calls in the window. Hatched = waiting for a slot, solid = running.</span></h4><table class="ttab"><thead><tr><th>Tool</th><th>Calls</th><th>Failed</th><th>Wait p50</th><th>Wait p90</th><th>Wait max</th><th>Run p50</th><th>Run p90</th><th>Run max</th><th style="width:30%">Total time</th></tr></thead><tbody>`;
   T.names.forEach((nm, k) => {
     const b = by[k]; if (!b.run.length) return;
@@ -131,7 +152,10 @@ function toolOverview(p) {
   tipify(p);
   const view = slotView($("#tool-slots", p), p.parentElement);
   longestWaits($("#tool-waits", p), view);
-  // slowest rollouts
+  slowestRollouts(p);
+}
+function slowestRollouts(p) {
+  const { T } = R.tl, S = STATS;
   const Ro = R.rollouts, cand = [];
   if (Ro?.t0) for (let i = 0; i < Ro.t0.length; i++) if (Ro.t1[i] >= S.w0 && Ro.t0[i] <= S.w1) cand.push(i);
   cand.sort((a, b) => Ro.t1[b] - Ro.t0[b] - (Ro.t1[a] - Ro.t0[a]));
@@ -145,20 +169,22 @@ function toolOverview(p) {
   tipify($("#tool-slow", p));
   $$("#tool-slow .trow", p).forEach((d) => (d.onclick = () => { TOOLS.ro = +d.dataset.ro; TOOLS.sub = "rollout"; paneTools(p.parentElement); }));
 }
-function tipify(root) { $$("[data-tip]", root).forEach((e) => { e.onmousemove = (ev) => showTip(ev, e.dataset.tip); e.onmouseleave = hideTip; }); }
+// data-tip holds plain text (tool names come from the bundle). The browser decodes the attribute, and showTip assigns
+// HTML, so the text is escaped again here.
+function tipify(root) { $$("[data-tip]", root).forEach((e) => { e.onmousemove = (ev) => showTip(ev, esc(e.dataset.tip)); e.onmouseleave = hideTip; }); }
 function callTip(i) {
   const { T, A } = R.tl, a = A(i), wait = T.t0[i] - T.tq[i], run = T.t1[i] - T.t0[i];
-  return `${SW(toolColor(T.name[i]))}<b>${esc(T.names[T.name[i]])}</b>${a.db ? ` on <b>${esc(String(a.db))}</b>` : ""}<br>waited <b>${fmtS(wait)}</b> for a slot, ran <b>${fmtS(run)}</b>, ${esc(R.tl.outcome(i))}${a.slots > 1 ? ` · held ${a.slots} slots` : ""}<br><span class="mono">asked at ${fmtS(T.tq[i])}${T.ro[i] >= 0 ? ` · rollout ${T.ro[i]}` : ""}${T.turn[i] >= 0 ? ` · after turn ${T.turn[i]}` : ""}${a.rows != null ? ` · ${fmtI(a.rows)} rows` : ""}</span>${a.fp ? `<br><span class="muted mono">${esc(String(a.fp).slice(0, 140))}</span>` : ""}`;
+  return `${SW(toolColor(T.name[i]))}<b>${esc(T.names[T.name[i]])}</b>${a.db ? ` on <b>${esc(String(a.db))}</b>` : ""}${a.nested && a.tool ? ` <span class="muted">inside ${esc(String(a.tool))}, counted there</span>` : a.outer ? ` <span class="muted">described by a tool_span inside it, counted there</span>` : ""}<br>waited <b>${fmtS(wait)}</b> for a slot, ran <b>${fmtS(run)}</b>, ${esc(R.tl.outcome(i))}${a.slots > 1 ? ` · held ${a.slots} slots` : ""}<br><span class="mono">asked at ${fmtS(T.tq[i])}${T.ro[i] >= 0 ? ` · rollout ${T.ro[i]}` : ""}${T.turn[i] >= 0 ? ` · after turn ${T.turn[i]}` : ""}${a.rows != null ? ` · ${fmtI(a.rows)} rows` : ""}</span>${a.fp ? `<br><span class="muted mono">${esc(String(a.fp).slice(0, 140))}</span>` : ""}`;
 }
 
 // tool wall-time flame: tool -> phase -> db -> query shape. Width = seconds summed over calls.
 function toolFlame(p) {
-  const { T, A } = R.tl, S = STATS, idx = toolsIn(S.w0, S.w1);
+  const { T, A } = R.tl, S = STATS, idx = toolsIn(S.w0, S.w1).filter((i) => !R.tl.dup(i));
   const mk = (name, extra = {}) => ({ name, v: 0, n: 0, mx: 0, ch: new Map(), ...extra });
   const root = mk("tool calls");
   const add = (path, v) => { let cur = root; cur.v += v; cur.n++; for (const [name, extra] of path) { if (!cur.ch.has(name)) cur.ch.set(name, mk(name, extra)); cur = cur.ch.get(name); cur.v += v; cur.n++; cur.mx = Math.max(cur.mx, v); } };
   for (const i of idx) {
-    const a = A(i), k = T.name[i], wait = T.t0[i] - T.tq[i], run = T.t1[i] - T.t0[i];
+    const a = A(i), k = T.name[i], [wait, run] = R.tl.wr(i);
     const tail = [];
     if (a.db != null) tail.push([String(a.db), { k }]);
     tail.push([a.fp ? String(a.fp) : R.tl.outcome(i), { k }]);
@@ -340,7 +366,7 @@ function slotLayout() {
   const groups = tl.pools ? tl.pools.map((p) => ({ ...p, free: [], rows: [] })) : [{ name: null, size: tl.limit || 0, free: [], rows: [] }];
   const groupOf = (i) => (tl.pools ? groups.find((g) => g.name === A(i).pool) || groups[0] : groups[0]);
   const order = [];
-  for (let i = 0; i < n; i++) if (T.t1[i] > T.t0[i] && (A(i).slots ?? 1) !== 0) order.push(i);
+  for (let i = 0; i < n; i++) if (T.t1[i] > T.t0[i] && (A(i).slots ?? 1) !== 0 && !tl.dup(i)) order.push(i);
   order.sort((a, b) => T.t0[a] - T.t0[b]);
   const excl = [];
   for (const i of order) {
@@ -362,8 +388,8 @@ function slotLayout() {
   // sorted times for counting calls waiting (per tool) and running at any instant
   const byName = T.names.map(() => ({ q: [], s: [] })), runS = [], runE = [];
   for (let i = 0; i < n; i++) {
-    if (T.t0[i] > T.tq[i]) { byName[T.name[i]].q.push(T.tq[i]); byName[T.name[i]].s.push(T.t0[i]); }
-    if (T.t1[i] > T.t0[i] && (A(i).slots ?? 1) !== 0) { runS.push(T.t0[i]); runE.push(T.t1[i]); }
+    if (T.t0[i] > T.tq[i] && !tl.dup(i)) { byName[T.name[i]].q.push(T.tq[i]); byName[T.name[i]].s.push(T.t0[i]); }
+    if (T.t1[i] > T.t0[i] && (A(i).slots ?? 1) !== 0 && !tl.dup(i)) { runS.push(T.t0[i]); runE.push(T.t1[i]); }
   }
   const num = (a, b) => a - b;
   for (const b of byName) { b.q.sort(num); b.s.sort(num); }
@@ -397,7 +423,7 @@ function waitedBehind(i) {
 function slotView(host, pane) {
   const tl = R.tl, { T, A } = tl, sl = slotLayout(), S = STATS;
   if (!TOOLS.sv || TOOLS.svWin !== S.w0 + ":" + S.w1) { TOOLS.sv = [S.w0, S.w1]; TOOLS.svWin = S.w0 + ":" + S.w1; }
-  const RH = 16, AH = 110, GAP = 26, L = 62, nrows = sl.rows.length, H = AH + GAP + nrows * RH + 22;
+  const nrows = sl.rows.length, RH = nrows > 40 ? 9 : 16, AH = 110, GAP = 26, L = 62, H = AH + GAP + nrows * RH + 22;   // many slots: thinner rows
   host.innerHTML = `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:4px 0 6px"><span class="seg"><button id="sv-out" title="Zoom out">−</button><button id="sv-in" title="Zoom in">+</button><button id="sv-reset" title="Back to the drilldown window">Reset</button></span><span class="small mono" id="sv-range"></span><span class="small">drag to zoom · wheel to zoom · double-click to reset · click a bar to open the call</span></div>
     <div style="position:relative"><canvas id="sv-c" style="width:100%;cursor:crosshair"></canvas><div id="sv-sel" style="position:absolute;top:0;height:${H - 20}px;background:color-mix(in srgb, var(--ink) 12%, transparent);border-left:1px solid var(--ink);border-right:1px solid var(--ink);pointer-events:none" hidden></div></div>
     <div class="legend" style="border:0;padding:4px 0">${T.names.map((nm, k) => `<span><i style="background:${toolColor(k)}"></i>${esc(nm)}</span>`).join("")}<span><i style="background:${hatchCss(cssv("--heat3"))}"></i>a call collecting every slot: it holds some and waits for the rest, nothing else can start</span><span><i style="background:transparent;border-top:2px solid var(--ink);height:0;margin-top:5px"></i>calls running</span></div>`;
@@ -440,14 +466,14 @@ function slotView(host, pane) {
     for (let r = 0; r < nrows; r++) {
       const y = top + r * RH;
       ctx.fillStyle = cssv("--soft"); ctx.fillRect(L, y + 1, W - L - 6, RH - 2);
-      ctx.fillStyle = cssv("--muted"); ctx.fillText(sl.labels[r], 4, y + RH / 2);
+      ctx.fillStyle = cssv("--muted"); if (RH >= 12 || r % 4 === 0) ctx.fillText(sl.labels[r], 4, y + RH / 2);
       const row = sl.rows[r];
       let lo = 0, hi = row.length; while (lo < hi) { const m = (lo + hi) >> 1; if (T.t1[row[m]] < a) lo = m + 1; else hi = m; }
       for (let j = Math.max(0, lo - 2); j < row.length; j++) {
         const i = row[j]; if (T.t0[i] > b) break; if (T.t1[i] < a) continue;
         const x0 = Math.max(L, X(T.t0[i])), x1 = Math.min(W - 6, X(T.t1[i])), ww = Math.max(1, x1 - x0);
         ctx.fillStyle = toolColor(T.name[i]); ctx.globalAlpha = T.ok[i] ? 0.92 : 0.55; ctx.fillRect(x0, y + 1.5, ww, RH - 3); ctx.globalAlpha = 1;
-        if (ww > 70) { const at = A(i), lbl = `${T.names[T.name[i]]}${at.db ? " · " + at.db : ""}`, mc = Math.floor((ww - 6) / 6.4); ctx.fillStyle = cssv("--panel"); ctx.fillText(lbl.length > mc ? lbl.slice(0, Math.max(0, mc - 1)) + "…" : lbl, x0 + 3, y + RH / 2 + 0.5); }
+        if (ww > 70 && RH >= 12) { const at = A(i), lbl = `${T.names[T.name[i]]}${at.db ? " · " + at.db : ""}`, mc = Math.floor((ww - 6) / 6.4); ctx.fillStyle = cssv("--panel"); ctx.fillText(lbl.length > mc ? lbl.slice(0, Math.max(0, mc - 1)) + "…" : lbl, x0 + 3, y + RH / 2 + 0.5); }
       }
     }
     // calls that take every slot. Collecting periods (several such calls can queue behind each other) are merged

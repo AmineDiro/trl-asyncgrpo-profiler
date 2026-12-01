@@ -8,6 +8,8 @@ Written during the run. Built for one property: whatever happens to the job, wha
 
 ```
 profiles/qwen-4gpu/
+  run_id                  written by the first process to arrive: which run this directory belongs to. A directory
+                          that holds another run is never reused; the next run goes to profiles/qwen-4gpu.1
   capture.json            written once on enter by rank 0: name, model, config, versions, hook status, collector settings
   trainer_r0.jsonl        one file per process, append only (plus a .pid file each, used to name processes)
   trainer_r1.jsonl
@@ -27,8 +29,17 @@ Rules:
 
 - One writer per file. No locks between processes.
 - Each line is one JSON object with a kind `k` and wall-clock times: `span`, `req0`, `req`, `group`, `sample`, `q`, `log`, `pid`, `hooks`, `overhead`. Same records as the prototype, plus `hooks` (which hook points were found).
+- The rollout log also holds what rollouts do between requests:
+  - `rollout`: one per `generate_one`: `id`, `g` (group), `t0`, `t1`, `reqs` (its request ids), `ok`.
+  - `tool`: one call: `name`, `tq` (asked for), `t0` (started running), `t1` (done), `ok`, `ro` (rollout id), `g`, `turn`, `a` (attributes or null). Attributes set by the capture: `src` (`tool` for a stock tool call, `thread`, `http`, `subprocess`, `reward`, `env`; absent on a manual span), `pool` and `slots` (the semaphore held during a thread call), `error`, `tool` (the stock tool call the record was made inside), `nested` (an automatic record inside a wrapped call, or a span inside a span), `outer` (a wrapper whose call a manual span describes), `inner` and `inner_wait_s` (on a wrapper: how many records were made inside, and how long they waited). A record marked `nested` or `outer` adds to no total; `inner_wait_s` of a wrapper counts as waiting.
+  - `tool_limit`: `pool`, `n`: the size of a pool, written when a call first uses it (`auto: true`) or by `set_tool_limit`.
+  - `wait`: one wait of 5 ms or more inside a rollout: `what` (`Semaphore`, `Lock`, `Condition`, `Queue.get`, `Queue.put`), `site`, `n` (initial permits), `t0`, `t1`, `waiters`, `ro`, `g`, `turn`.
+  - `lag`: `t0`, `t1`: the event loop was blocked for this long.
+  - `auto`: every 2 s, the automatic capture's layer status and counters (`records`, `dropped_rate_cap`, `dropped_global_cap`, `skipped_under_manual_span`, `skipped_trl_tool`, `hook_errors`, `not_restored`, ...) and `cost_s`, the time spent in its hooks. The builder keeps the last one.
+  - `http_err`: one failed attempt inside TRL's `_retry`.
 - Writers buffer and flush at least every 2 s. A crash loses at most the last 2 s of one process.
-- The builder ignores a last line that does not parse, and any file that is missing.
+- The builder ignores a last line that does not parse, and any file that is missing. A part of the build that fails (the kernel trace, the CPU stacks, the tool tables) is left out and named in the manifest's `capture.build_problems` (`agprof check` lists it as a note); a directory with no span from trainer rank 0 is an error.
+- When the bundle is written, every string value is scrubbed: absolute paths under the usual roots and the home directory's root become `<path>`, the host name becomes `node`, the user name is replaced where it is a path component. `meta.config` holds the non-default training arguments that are numbers or booleans, plus text for a short list of keys (`optim`, `lr_scheduler_type`, ...); the values after a `vllm serve` flag whose name ends in key, token, secret or password are replaced by `<redacted>`. Paths inside `http://` URLs are kept. This is a filter for the common cases, not a guarantee: read a bundle before publishing it.
 - Not built yet: rotation for long runs (close a file and open `rollout.0003.jsonl` every 64 MB, compress closed files). Today each process writes one file for the whole run.
 
 Measured on one 60-step run (4 GPUs, about 5,400 requests, 11 minutes): the trainer log grows about 25 KB per step, the rollout log 28 KB per step, telemetry 7 KB per second. The torch.profiler trace of two steps is 25 MB and is the largest file by far. It is read by the builder and not copied into the bundle.
@@ -48,7 +59,8 @@ series/0000.bin ...
 series/extra.json         anything under series that is not a per-sample list of numbers
 flames/<proc>.json        collapsed stacks
 kernels.json              GPU kernel view
-extra/<key>.json          other parts of the run, e.g. extra/health_probes.json
+extra/<key>.json          other parts of the run, e.g. extra/health_probes.json, extra/tools.json, extra/rollouts.json,
+                          extra/waits.json (waits grouped by what was waited on), extra/http_errors.json
 findings.json             optional, hand-written findings (a findings.json in the capture dir is picked up by the build)
 ```
 
