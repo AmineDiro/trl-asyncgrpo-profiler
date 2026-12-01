@@ -62,6 +62,7 @@ def push(bundles, repo, private=True, path_in_repo="runs"):
     return rows
 
 
+# the title is written as a quoted YAML string: a title with a colon in it is otherwise invalid front matter
 SPACE_README = """---
 title: {title}
 emoji: 🔥
@@ -120,7 +121,9 @@ def push_space(bundles, space, private=True, title=None, remove=(), viewer_dir=N
             with open(hf.hf_hub_download(space, "README.md", repo_type="space")) as f:
                 m = re.search(r"^title: (.+)$", f.read(), re.M)
             title = m.group(1).strip() if m else None
-        ops.append(hf.CommitOperationAdd(path_in_repo="README.md", path_or_fileobj=SPACE_README.format(title=title or "AsyncGRPO profiles").encode()))
+            if title and title[0] == title[-1] == '"':  # written quoted, see below
+                title = json.loads(title)
+        ops.append(hf.CommitOperationAdd(path_in_repo="README.md", path_or_fileobj=SPACE_README.format(title=json.dumps(title or "AsyncGRPO profiles", ensure_ascii=False)).encode()))
         ops.append(hf.CommitOperationAdd(path_in_repo="index.json", path_or_fileobj=json.dumps(rows, indent=1).encode()))
         page = (".html", ".js", ".css")
         viewer = sorted(n for n in os.listdir(viewer_dir) if n.endswith(page))

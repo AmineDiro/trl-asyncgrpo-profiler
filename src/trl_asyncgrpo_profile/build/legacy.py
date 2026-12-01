@@ -88,6 +88,24 @@ def build_run(RAW, NAME, warmup_steps=5):
         return total
 
 
+    def subtract(a, b):
+        """The parts of the intervals `a` that no interval of `b` covers. Both sorted and non-overlapping."""
+        out, j = [], 0
+        for x0, x1 in a:
+            cur = x0
+            while j < len(b) and b[j][1] <= cur:
+                j += 1
+            k = j
+            while k < len(b) and b[k][0] < x1:
+                if b[k][0] > cur:
+                    out.append((cur, b[k][0]))
+                cur = max(cur, b[k][1])
+                k += 1
+            if cur < x1:
+                out.append((cur, x1))
+        return out
+
+
     def merge(intervals, gap=0.0):
         out = []
         for a, b in sorted(intervals):
@@ -754,6 +772,7 @@ def build_run(RAW, NAME, warmup_steps=5):
             stacks = collections.Counter()
             intervals = []
             per_cat_intervals = collections.defaultdict(list)
+            comm_by_name = collections.defaultdict(list)  # NCCL kernel name -> its intervals
             wa, wb = win
             for e in kern:
                 t0 = to_unix(e["ts"])
@@ -773,6 +792,8 @@ def build_run(RAW, NAME, warmup_steps=5):
                 top[name][2] = cat
                 intervals.append((t0, t1))
                 per_cat_intervals[cat].append((t0, t1))
+                if cat == "nccl":
+                    comm_by_name[name].append((t0, t1))
                 mods = [n[5:] for n, _, _ in ctx if n.startswith("mod::")]
                 label = phase
                 # A module range opened after the innermost autograd node started is gradient checkpointing re-running that
@@ -808,6 +829,25 @@ def build_run(RAW, NAME, warmup_steps=5):
             for cat, iv in per_cat_intervals.items():
                 for a, b in merge(iv, gap=50e-6):
                     timeline.append([round(a - T0, 6), round(b - T0, 6), cat])
+            # Communication kernels run on their own stream, so they can run while compute kernels run. Split their time
+            # in two: alone on the GPU (nothing else was running: the step waits for the communication) and overlapped
+            # with compute (removing the communication would save little).
+            compute = [tuple(x) for x in merge([iv for cat, ivs in per_cat_intervals.items() if cat != "nccl" for iv in ivs])]
+            span = lambda ivs: sum(b - a for a, b in ivs)  # noqa: E731
+            nccl = [tuple(x) for x in merge(per_cat_intervals.get("nccl", []))]
+            alone = subtract(nccl, compute)
+            comm = {
+                "wall_ms": round(span(nccl) * 1000, 2),
+                "alone_ms": round(span(alone) * 1000, 2),
+                "overlapped_ms": round((span(nccl) - span(alone)) * 1000, 2),
+                "kernels": {},
+            }
+            for name, ivs in comm_by_name.items():
+                m = [tuple(x) for x in merge(ivs)]
+                a = span(subtract(m, compute))
+                comm["kernels"][name[:160]] = {"wall_ms": round(span(m) * 1000, 2), "alone_ms": round(a * 1000, 2), "calls": len(ivs)}
+            for a, b in merge(alone, gap=50e-6):
+                timeline.append([round(a - T0, 6), round(b - T0, 6), "nccl_alone"])
             timeline.sort()
             kernels = {
                 "window": [r3(rel(wa)), r3(rel(wb))],
@@ -820,6 +860,7 @@ def build_run(RAW, NAME, warmup_steps=5):
                     for n, (ms, k, c) in sorted(top.items(), key=lambda x: -x[1][0])[:40]
                 ],
                 "timeline": timeline,
+                "comm": comm,
                 "stacks": {k: round(v, 3) for k, v in stacks.items() if v >= 0.01},
                 "kernel_count": len(intervals),
                 "module_ranges_clipped": mod_clip_count[0],

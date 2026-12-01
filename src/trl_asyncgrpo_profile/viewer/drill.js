@@ -199,23 +199,38 @@ function paneCpu(p, key) {
 }
 function paneKernels(p) {
   const K = R.kernels;
-  const cats = Object.entries(K.by_category).sort((a, b) => b[1] - a[1]);
+  // communication kernels run on their own stream: `comm` says how much of their time nothing else ran on the GPU
+  const CM = K.comm && K.comm.wall_ms > 0 ? K.comm : null, fa = CM ? CM.alone_ms / CM.wall_ms : 0;
+  const KV = { ...K.by_category };
+  if (CM && KV.nccl) { KV["nccl alone"] = KV.nccl * fa; KV["nccl overlapped"] = KV.nccl * (1 - fa); delete KV.nccl; }
+  const cats = Object.entries(KV).sort((a, b) => b[1] - a[1]);
   const tot = cats.reduce((a, c) => a + c[1], 0);
-  const CC = { gemm: "--c-fwd", attention: "--c-bwd", nccl: "--c-xfer", elementwise: "--c-score", optimizer: "--c-opt", memcpy: "--c-gen", other: "--c-collate", idle: "--c-idle" };
+  const CC = { gemm: "--c-fwd", attention: "--c-bwd", nccl: "--c-xfer", "nccl alone": "--heat3", nccl_alone: "--heat3", "nccl overlapped": "--c-xfer", elementwise: "--c-score", optimizer: "--c-opt", memcpy: "--c-gen", other: "--c-collate", idle: "--c-idle" };
+  // overlapped communication is hatched: it is on the GPU, and mostly not on the step's critical path
+  const BG = (k) => (k === "nccl overlapped" ? `repeating-linear-gradient(135deg, var(--c-xfer) 0 2px, color-mix(in srgb, var(--c-xfer) 28%, transparent) 2px 6px)` : `var(${CC[k] || "--c-other"})`);
   p.innerHTML = `<div class="small">torch.profiler on rank 0, steps ${K.steps?.join("–")} (t = ${fmtS(K.window[0])} → ${fmtS(K.window[1])}). Idle = GPU stream had nothing running.</div>
-  <div class="why" style="border:0;padding:0"><div class="w sev0"><div class="bars" style="height:22px">${cats.map(([k, v]) => `<span data-kc="${k}" style="width:${(100 * v) / tot}%;background:var(${CC[k] || "--c-other"})"></span>`).join("")}</div><div class="bl">${cats.map(([k, v]) => `<span data-kc="${k}"><i style="display:inline-block;width:8px;height:8px;border-radius:2px;background:var(${CC[k] || "--c-other"});margin-right:4px"></i>${k} ${pct(v / tot)} (${fmtS(v / 1000)})</span>`).join("")}</div></div></div>
+  <div class="why" style="border:0;padding:0"><div class="w sev0"><div class="bars" style="height:22px">${cats.map(([k, v]) => `<span data-kc="${k}" style="width:${(100 * v) / tot}%;background:${BG(k)}"></span>`).join("")}</div><div class="bl">${cats.map(([k, v]) => `<span data-kc="${k}"><i style="display:inline-block;width:8px;height:8px;border-radius:2px;background:${BG(k)};margin-right:4px"></i>${k} ${pct(v / tot)} (${fmtS(v / 1000)})</span>`).join("")}</div></div></div>
+  ${CM ? `<div class="kcomm"><b>Communication (NCCL):</b> ${fmtS(CM.wall_ms / 1000)} on the GPU in this window. <span class="kc-a">${fmtS(CM.alone_ms / 1000)} alone</span> (nothing else was running, so the step waits for it) and <span class="kc-o">${fmtS(CM.overlapped_ms / 1000)} overlapped with compute</span> (removing it would save little). ${pct(fa)} of it is alone.</div>` : ""}
   <canvas class="ktl" style="width:100%;height:34px;display:block"></canvas>
   ${K.stacks && Object.keys(K.stacks).length ? `<div class="klay"></div><h4 style="margin:10px 0 0;font-size:14px">GPU time flame: phase → module → kernel</h4><div class="small">Click a block to zoom in.</div><div class="crumbs"></div><canvas class="flame"></canvas>` : ""}
   <h4 style="margin:6px 0 0;font-size:14px">Top kernels</h4><div class="ktop"></div>`;
   const KCDESC = { idle: "No kernel was running on the GPU: the trainer was waiting for data, on the CPU, or between launches.", elementwise: "Element-wise tensor ops: adds, multiplies, casts, activations, layer norm pieces, copies between dtypes.", gemm: "Matrix multiplies: the linear layers (projections and MLP).", nccl: "NCCL collectives between trainer ranks: FSDP all-gather of parameters, reduce-scatter of gradients, broadcasts.", attention: "The attention kernel itself (flash attention forward and backward).", memcpy: "Copies between host and GPU memory.", optimizer: "Optimizer update kernels.", other: "Kernels that match none of the categories above." };
-  $$("[data-kc]", p).forEach((e) => { const k = e.dataset.kc, v = K.by_category[k]; e.onmousemove = (ev) => showTip(ev, `${SW(cssv(CC[k] || "--c-other"))}<b>${esc(k)}</b><br>${fmtS(v / 1000)} · ${pct(v / tot)} of the profiled window<br><span class="muted">${KCDESC[k] || ""}</span>`); e.onmouseleave = hideTip; });
+  KCDESC["nccl alone"] = "NCCL kernels running while no other kernel ran on this GPU. The step is waiting for the communication: this is roughly what removing it would give back.";
+  KCDESC["nccl overlapped"] = "NCCL kernels running at the same time as compute kernels, on another stream. They show up as GPU time but mostly do not make the step longer.";
+  $$("[data-kc]", p).forEach((e) => { const k = e.dataset.kc, v = KV[k]; e.onmousemove = (ev) => showTip(ev, `${SW(cssv(CC[k] || "--c-other"))}<b>${esc(k)}</b><br>${fmtS(v / 1000)} · ${pct(v / tot)} of the profiled window<br><span class="muted">${KCDESC[k] || ""}</span>`); e.onmouseleave = hideTip; });
   if (K.timeline?.length) {
     const c = $(".ktl", p); const [ctx, w, h] = setupCanvas(c, 34);
     const a = K.window[0], b = K.window[1];
     ctx.fillStyle = cssv("--c-idle"); ctx.fillRect(0, 4, w, 20);
-    for (const [t0, t1, cat] of K.timeline) { ctx.fillStyle = cssv(CC[cat] || "--c-other"); ctx.fillRect(((t0 - a) / (b - a)) * w, 4, Math.max(0.5, ((t1 - t0) / (b - a)) * w), 20); }
+    for (const [t0, t1, cat] of K.timeline) { if (cat === "nccl_alone") continue; ctx.fillStyle = cssv(CC[cat] || "--c-other"); ctx.fillRect(((t0 - a) / (b - a)) * w, 4, Math.max(0.5, ((t1 - t0) / (b - a)) * w), 20); }
+    // communication alone on the GPU: thousands of sub-millisecond pieces. A pixel is marked only when they cover most of
+    // the time it stands for, so the strip shows where the step really waits and not a smear.
+    const cover = new Float32Array(Math.ceil(w) + 1), pxS = (b - a) / w;
+    for (const [t0, t1, cat] of K.timeline) { if (cat !== "nccl_alone") continue; let x0 = (t0 - a) / pxS, x1 = (t1 - a) / pxS; for (let x = Math.max(0, Math.floor(x0)); x <= Math.min(cover.length - 1, Math.floor(x1)); x++) cover[x] += Math.min(x1, x + 1) - Math.max(x0, x); }
+    ctx.fillStyle = cssv(CC.nccl_alone);
+    for (let x = 0; x < cover.length; x++) if (cover[x] > 0.5) ctx.fillRect(x, 4, 1, 20);
     ctx.fillStyle = cssv("--muted"); ctx.font = `10.5px ${cssv("--font-mono")}`; ctx.fillText("GPU stream activity, rank 0 (gaps = idle)", 2, 33);
-    c.onmousemove = (e) => { const bb = c.getBoundingClientRect(); const t = a + ((e.clientX - bb.left) / bb.width) * (b - a); const hit = K.timeline.find((x) => x[0] <= t && x[1] >= t); showTip(e, `<span class="mono">${fmtS(t)}</span><br>${SW(cssv(hit ? CC[hit[2]] || "--c-other" : "--c-idle"))}<b>${hit ? esc(hit[2]) : "idle"}</b>${hit ? ` <span class="mono">${fmtS(hit[1] - hit[0])}</span>` : "<br>no kernel running on the GPU"}`); };
+    c.onmousemove = (e) => { const bb = c.getBoundingClientRect(); const t = a + ((e.clientX - bb.left) / bb.width) * (b - a); const hit = K.timeline.find((x) => x[2] === "nccl_alone" && x[0] <= t && x[1] >= t) || K.timeline.find((x) => x[0] <= t && x[1] >= t); showTip(e, `<span class="mono">${fmtS(t)}</span><br>${SW(cssv(hit ? CC[hit[2]] || "--c-other" : "--c-idle"))}<b>${hit ? esc(hit[2] === "nccl_alone" ? "nccl, alone on the GPU" : hit[2]) : "idle"}</b>${hit ? ` <span class="mono">${fmtS(hit[1] - hit[0])}</span>` : "<br>no kernel running on the GPU"}`); };
     c.onmouseleave = hideTip;
   }
   if (K.stacks && Object.keys(K.stacks).length) {
@@ -223,7 +238,7 @@ function paneKernels(p) {
     new Flame($(".flame", p), stacksToTree(K.stacks, "GPU time"), { rh: 28, color: (n) => cssv(CC[kcat(n.name)] || "--c-fwd"), kind: (n) => "GPU kernel category: " + kcat(n.name), fmt: (v) => fmtS(v / 1000), onZoom: (a, f) => crumbs($(".crumbs", p), a, f) });
   }
   const mx = Math.max(...K.top.map((k) => k.cuda_ms));
-  $(".ktop", p).innerHTML = `<table><tr><th>kernel</th><th>category</th><th class="n">calls</th><th class="n">GPU time</th><th style="width:22%"></th></tr>${K.top.slice(0, 20).map((k) => `<tr><td class="mono" style="font-size:12px;word-break:break-all">${esc(k.name.slice(0, 110))}</td><td>${k.category}</td><td class="n">${fmtN(k.calls)}</td><td class="n">${fmtS(k.cuda_ms / 1000)}</td><td><div class="kbar" style="width:${(100 * k.cuda_ms) / mx}%;background:var(${CC[k.category] || "--c-other"})"></div></td></tr>`).join("")}</table>`;
+  $(".ktop", p).innerHTML = `<table><tr><th>kernel</th><th>category</th><th class="n">calls</th><th class="n">GPU time</th><th style="width:22%"></th></tr>${K.top.slice(0, 20).map((k) => `<tr><td class="mono" style="font-size:12px;word-break:break-all">${esc(k.name.slice(0, 110))}${CM?.kernels?.[k.name] ? `<div class="kc-n">alone on the GPU <b>${fmtS(CM.kernels[k.name].alone_ms / 1000)}</b> of ${fmtS(CM.kernels[k.name].wall_ms / 1000)} · the rest overlaps compute</div>` : ""}</td><td>${k.category}</td><td class="n">${fmtN(k.calls)}</td><td class="n">${fmtS(k.cuda_ms / 1000)}</td><td><div class="kbar" style="width:${(100 * k.cuda_ms) / mx}%;background:var(${CC[k.category] || "--c-other"})"></div></td></tr>`).join("")}</table>`;
 }
 // GPU time per layer and per module, from the profiler's module stacks ("phase;model;layers.3;mlp;down_proj;kernel" -> ms)
 const KPH = [["forward", "forward", "--c-fwd"], ["recompute", "backward: recompute (gradient checkpointing reruns the forward)", "--c-collate"], ["backward", "backward: gradients", "--c-bwd"]];
