@@ -1,0 +1,279 @@
+# Reading a profile
+
+This guide goes through the viewer from top to bottom. For each part: what it shows, where the numbers come from, how to read it, and what a problem looks like there. Terms are defined in the [glossary](#glossary) at the end. Where the data is captured is in [HOOKS.md](HOOKS.md); how it is stored is in [FORMAT.md](FORMAT.md).
+
+The screenshots are from a real run: DeepSeek-R1-Distill-Qwen-1.5B, 4 GPUs (2 trainer ranks, 2 vLLM engines behind 8 API servers), 60 steps. They are regenerated with `sbatch tools/figures.sbatch`.
+
+Two things hold everywhere on the page:
+
+- **The window.** Most numbers are computed over a time window, shown in each card's title (for example `2m 30s → 11m 6s`). The page opens on the *steady window*: from the start of the step after the first 15% of steps (at least 2 steps are skipped) to the end of the last step. This leaves out warm-up. Zooming the timeline changes the window, and the time budget, findings, map and drilldown all follow.
+- **Missing is not zero.** A sample that was not taken is drawn as a gap, and hovering it says "no sample here". A whole section that was not captured (py-spy off, a hook that did not attach, an interrupted run) is listed in a note under the header.
+
+## Header and run index
+
+![Header, run index, time budget and ranked bottlenecks](../figures/overview.png)
+
+The line under the title reads the window in one sentence: the share of time trainer rank 0 computed (forward + backward + optimizer), the share it waited for rollouts if above 3%, the share stuck in `/pause` if above 3%, and the share of generated tokens never trained on if above 5%. The chips give model, dataset, steps, wall time, number of generation requests, and versions.
+
+The **Runs** table has one row per bundle the page knows about: those next to the page (`agprof view`), and files you added (tagged *local*). Click a row to open that run. The page does not reload.
+
+![Run index](../figures/runs.png)
+
+Each number is computed when the bundle is built, over that run's steady window (`summary` in the manifest):
+
+| Column | What it is |
+|---|---|
+| Mean step | Mean duration of the optimizer steps in the window, on rank 0. A step runs from the moment the trainer asks for its batch to the end of its logging. |
+| Trainer computing | Time rank 0 spent in `forward`, `backward` and `optimizer`, divided by the window. |
+| Starved for rollouts | Time rank 0 spent in `waiting for data` (blocked reading the rollout queue), divided by the window. |
+| Stuck in /pause | Time rank 0 spent waiting for vLLM's reply to `/pause`, divided by the window. |
+| Worst /pause | The longest single `/pause` wait in the window. |
+| Tokens dropped stale | Completion tokens of requests whose sample the trainer dropped as stale, divided by the completion tokens of all requests that finished in the window. |
+| Generated tok/s | Completion tokens of requests that finished in the window, per second. |
+| Trained samples/min | Samples the steps in the window trained on, per minute. |
+
+Red bars are "lower is better", blue bars "higher is better". Bars are scaled to the largest value in the column, so they compare runs, not columns.
+
+What a problem looks like: a run whose mean step is fine but with a large "Tokens dropped stale" is generating work it throws away. In the runs this tool was built on, a lookahead accounting bug made 49% of tokens stale; with the fix (TRL #8677) the same job dropped 5% and trained twice as many samples per minute.
+
+## Time budget
+
+![Time budget](../figures/budget.png)
+
+Trainer rank 0's wall time in the window, as three rows of blocks. Top row: **Blocked**, **Working**, **Weight transfer**, **Untracked**. Second row: the stages in each group. Third row, under `waiting for data` only: why it was waiting (the same four causes as the timeline's "waiting because" strip, see below).
+
+- Blocked = `waiting for data` + `stuck in /pause`.
+- Working = `backward`, `forward`, `optimizer`, `pack + collate`, `logging`.
+- Weight transfer = the NCCL transfer and the resume call of each weight sync.
+- Untracked = time in the window not covered by any recorded stage.
+
+The widths come from the trainer spans ([HOOKS.md](HOOKS.md#trainer-each-rank)). With `cuda_sync=True` (the default) `forward` and `backward` include the GPU work they launched; with it off they only measure the time to launch it.
+
+Click a group header to zoom into it. Click a stage to pin its longest instance in the window on the timeline. Hover for exact times.
+
+How to read it: a healthy run is mostly Working. A wide `waiting for data` means generation is the limit; look at its third row to see which kind. A visible `stuck in /pause` block means weight syncs wait on vLLM's API servers.
+
+## Bottlenecks, ranked
+
+![Ranked bottlenecks and the collapsed system map](../figures/findings.png)
+
+Two kinds of content can appear here:
+
+- **Written findings.** If the bundle has a `findings.json` (attached with `agprof annotate`, or placed in the capture directory before the build), its items are shown in the order written. Each has a heading, a paragraph and a button that moves the page to the evidence: a layer, a component, optionally a range of steps and a drilldown tab. Its `intro` appears in "About this run", its `label` and `tag` in the run index.
+- **Automatic findings.** Without written findings, the page ranks three numbers for the current window and shows those above 5%, largest first: the share of time the trainer is starved for rollouts, the share it spends in `/pause`, and the share of generated tokens dropped as stale. They are recomputed when the window changes.
+
+The automatic text "The rollout worker holds new rollouts back N% of the time" is the share of the window covered by the rollout worker's *on hold* periods; "vLLM is paused" is the mean over engines of the share of the window between a `/pause` reply and the matching `/resume` reply.
+
+Below the findings sits the system map's bar. The map is collapsed by default (see [System map](#system-map)).
+
+## Timeline
+
+![Timeline](../figures/timeline.png)
+
+Every lane shares one time axis. The strip at the top is the whole run with the current view as a box; the lanes below show the view.
+
+**How to move.** Drag to pan. Wheel to zoom. Shift-drag, or drag on the ruler, to zoom to a clip. Double-click a span to fit it. `W` `A` `S` `D` zoom and pan, `0` shows the whole run. "Whole run" and "Steady state" jump to those windows; "◀ step" and "step ▶" move by one step. Click a span to pin it: the strip under the lanes then says what every other lane was doing during that span. Hover any lane for a card that names the colour under the cursor and gives its numbers at that moment.
+
+### The lanes
+
+**steps.** One box per optimizer step, numbered. Hover: step duration, samples trained on, samples dropped as stale.
+
+**trainer r0, r1, ...** One lane per trainer rank, coloured by stage:
+
+| Colour label | Meaning |
+|---|---|
+| waiting for data | Blocked reading the rollout queue: nothing to train on yet. Only on rank 0, which owns the queue. |
+| waiting for its batch (rank > 0) | The other ranks waiting for rank 0 to hand over their share of the batch. |
+| pack + collate | Packing samples into rows on the CPU. |
+| forward, backward | The passes on the GPU. |
+| grad clip, optimizer | Gradient clipping and the optimizer step. |
+| sync: /pause request | Asked vLLM to pause and waiting for its reply. |
+| sync: NCCL transfer | Sending the new weights to vLLM. |
+| sync: resume vLLM | Telling vLLM to resume generating. |
+| logging | Logging metrics. |
+| other / untracked | Time between the recorded stages. |
+
+**↳ waiting because.** Coloured only while rank 0 is `waiting for data`. The colour says what the rest of the system was doing at that moment, decided in this order:
+
+1. *vLLM is paused for a weight sync*: an engine is between pause and resume, so nothing new can arrive.
+2. *new rollouts are on hold, running ones not done*: the rollout worker is not starting new rollouts (see "rollouts running" below) and the trainer has to wait for the running ones to finish.
+3. *only a few rollouts are still running*: every engine has fewer than 35% of its run-average running requests. Most rollouts have finished and the last long ones hold up the next batch.
+4. *vLLM is at full load*: none of the above. Rollouts are running; they take longer than the trainer needs to consume them.
+
+**vLLM 0, 1, ...** One lane per engine. The orange area is the number of requests the engine is decoding (from vLLM's `/metrics`, sampled twice a second); the thin darker marks are the periods it is paused for a weight sync. A gap in the area is a scrape that got no answer, not an idle engine.
+
+**rollouts running.** The height of the lane is how many rollouts may run at once (the dashed line, labelled "N rollouts allowed at once": the KV-cache cap when the worker reports one, otherwise `max_concurrent_rollouts`). Orange is how many are running. Hatching marks the periods when new rollouts are *on hold*: there is room for more, but the worker does not start them, because queued and running rollouts already cover `max_staleness` training steps. Running rollouts keep generating while new ones are on hold, so orange and hatching show together. The thin green strip under the lane is reward scoring.
+
+**queue depth.** Samples waiting in the queue between the rollout worker and trainer rank 0.
+
+**API reply delay.** How long a `GET /health` on a new connection took to be answered, probed every 0.5 s. Darker is slower; the scale tops out at 10 s. It measures how responsive vLLM's API servers are, independently of the trainer.
+
+**Resource lanes.** Chosen with the buttons above the timeline: GPU utilization per GPU (default), CPU per process (100% = one core), GPU memory, or NVLink and loopback traffic. From NVML and psutil, sampled twice a second.
+
+### What problems look like here
+
+- **Generation is the limit.** Long red `waiting for data` blocks on r0, queue depth at zero while they last, and the strip under r0 saying *on hold* or *full load*. If it says *on hold* while "rollouts running" is far below its cap, the staleness budget, not vLLM, is limiting throughput: more engines will not help, a larger `max_staleness` or more tokens per step might.
+- **A slow `/pause`.** A long `sync: /pause request` block on r0 with the API reply delay lane dark over the same seconds, while the vLLM lanes keep generating. The request is waiting in the API servers, not in the engine. This is how the 24.5 s `/pause` stall was found (fixed by `VLLM_V1_OUTPUT_PROC_CHUNK_SIZE=1`).
+- **Stale-drop oscillation.** "rollouts running" swings between its cap and near zero every few steps, the queue fills in bursts, and the steps lane shows large "dropped as stale" counts right after each burst.
+- **A stalled rank.** One trainer lane in `forward` or `backward` much longer than the other for the same step.
+
+## System map
+
+![System map, time layer](../figures/map.png)
+
+Collapsed by default; "▸ System map" opens it. It draws the components (vLLM engines, API servers, rollout worker, queue, trainer ranks, weight sync) and the flows between them, with numbers for the current window. Click a component to open it in the drilldown. "Replay" animates the window.
+
+The layer buttons change what the map shows, and also which resource lanes the timeline shows:
+
+| Layer | Shows |
+|---|---|
+| Time | Where each component's wall time went in the window. |
+| Blocking | Who waits on whom. Red arrows run from the waiter to what it waits on. |
+| Waste | What became of the generated tokens: trained on, dropped as stale, or dropped for equal rewards. Edge width = share of tokens. |
+| CPU | CPU per process (1 core = 100%) with the hottest frame from py-spy. |
+| GPU | GPU utilization and power. The trainer bar is GPU time by kernel category from torch.profiler. |
+| Memory | GPU memory, KV cache and host memory per process. |
+| Network | NVLink during the weight transfer, loopback HTTP between the processes. |
+
+![Blocking layer](../figures/map-blocking.png)
+
+![Waste layer](../figures/map-waste.png)
+
+## Drilldown
+
+The row of buttons at the top picks a component; the tabs under its name pick a view. Everything is computed over the current window, except CPU stacks and GPU kernels, which cover the steps they were captured on (stated at the top of each).
+
+### Trainer rank N
+
+**Wall-time flame.** The rank's wall time in the window as nested blocks: stage, then sub-stage. Width = wall time. Hatched red blocks are time blocked on another component. Click to zoom, click the top bar to zoom out.
+
+![Trainer wall-time flame](../figures/drill-wall.png)
+
+**Per step.** One bar per optimizer step on rank 0, split into waiting for data, collate, forward, backward, optimizer and weight sync. Hover for numbers; click a bar to make that step the window. A few tall bars among short ones point at single slow steps, which the mean hides.
+
+![Per step](../figures/drill-steps.png)
+
+**GPU kernels**: see [GPU kernels](#gpu-kernels) below. It has its own button in the component row.
+
+**CPU stacks** (when `pyspy=Steps(...)` was set). A flame graph of py-spy samples (100 per second) of that process over the profiled steps, with a table of the frames with the most self time. Frame colours:
+
+| Kind | Frames |
+|---|---|
+| blocking | Waits, locks, sleeps, socket reads, queue gets, CUDA syncs. Hatched red. |
+| torch / CUDA | torch, CUDA, NCCL, Triton. |
+| vLLM | vLLM code. |
+| TRL | TRL code. |
+| asyncio / HTTP / IPC | asyncio, aiohttp, httpx, uvicorn, zmq, sockets. |
+| other Python | Any other Python frame. |
+| native | Frames with no Python file. |
+
+On a trainer profiled with `cuda_sync=True`, `torch.cuda.synchronize` and the hook wrappers (`attach.<locals>...`) appear as frames: that is the profiler waiting for the GPU so stage times are right, not training code.
+
+**Resources.** GPU utilization, memory, power, NVLink and PCIe throughput for the rank's GPU, and CPU and RSS of its process, over the window. Periods vLLM is paused are shaded.
+
+![Resources](../figures/drill-resources.png)
+
+### GPU kernels
+
+Present when the run was profiled with `kernels=Steps(...)`. Opened from the "GPU kernels" button in the component row, or the tab of the same name under Trainer rank 0. Everything here comes from torch.profiler on rank 0 over the profiled steps (two by default), not from the current window. Those steps run slower than the others and are left out of the summary numbers.
+
+![GPU kernels: categories, stream activity](../figures/kernels.png)
+
+From the top:
+
+- **Category bar.** GPU time of the profiled window by kind of kernel, with idle time. The strip under it is the GPU stream over time; gaps are moments with no kernel running.
+
+  | Category | Kernels |
+  |---|---|
+  | gemm | Matrix multiplies (cuBLAS, CUTLASS and similar). |
+  | attention | Attention kernels (flash attention and similar). |
+  | elementwise | Elementwise, reductions, indexing, norms, softmax, loss. |
+  | optimizer | Kernels run during the optimizer step. |
+  | nccl | NCCL communication between ranks. |
+  | memcpy | GPU memory copies and fills. |
+  | other | Anything not matched above. |
+  | idle | The GPU stream had nothing running. |
+
+- **Kernel time tables.** The sum of kernel durations, split three ways. Each row has three columns: `forward`, `recompute` (with gradient checkpointing the backward pass reruns each layer's forward before computing its gradients) and `gradients`.
+  - *By module, summed over layers*: one row per submodule of a transformer layer (`self_attn`, `mlp.down_proj`, ...), added up over all layers.
+  - *Per layer*: one row per transformer layer. A layer that costs more than its neighbours stands out here.
+  - *Outside the layers*: embedding, final norm, head and loss, NCCL collectives, optimizer and weight sync.
+
+![GPU kernel time per module and per layer](../figures/kernels-layers.png)
+
+- **GPU time flame.** The same kernel time as a flame: phase, then module, then kernel. Click to zoom.
+- **Top kernels.** The most expensive kernels by name, with their category and call count.
+
+One limit to keep in mind: forward and recompute kernels are attributed to the submodule that launched them, because the profiler sees them inside that module's call. Gradient kernels are launched by autograd outside any module call, so they are attributed to a layer (the last one recomputed before them) but not to a submodule. In the "By module" table they all sit in one row, "(whole layer: backward kernels carry no module)"; in the run shown that row is half of all kernel time. To see which layer the gradient time belongs to, use the "Per layer" table.
+
+How to read it: a large idle share in the category bar means the GPU waits on the CPU between kernels (look at the trainer's CPU stacks). Per-layer rows should be nearly equal for a uniform model; `recompute` close to `forward` is the cost of gradient checkpointing.
+
+### Rollout worker
+
+**Requests.** Every generation request that finished in the window. Left: latency (dispatch to last token) against completion length, one dot per request. Right: each request as a bar from dispatch to done, sorted by dispatch. Colour is what became of the request:
+
+| Fate | Meaning |
+|---|---|
+| trained | Its sample was pulled by the trainer and used in a step. |
+| dropped stale | The trainer pulled its sample and dropped it: the policy that generated it was more than `max_staleness` versions behind. |
+| dropped other | Its group was dropped before the queue (for example all rewards equal). |
+| unfinished | Still running, or not yet consumed, when the run ended. |
+
+A vertical band of the same colour in the right chart is a wave of requests that shared a fate; a band of "dropped stale" is generation that was wasted.
+
+![Requests](../figures/drill-requests.png)
+
+**Wall-time flame**, **CPU stacks**, **Resources**: as for the trainer, for the rollout child process. The Resources tab adds loopback traffic.
+
+### Rollout queue
+
+**Depth and staleness.** Queue depth and requests in flight over the window. Red shading on the depth chart marks trainer rank 0 waiting for data. Depth near zero while the trainer waits means generation is the limit; a queue that stays deep means the trainer is.
+
+![Rollout queue](../figures/drill-queue.png)
+
+### vLLM N
+
+**Wall-time flame.** The engine's time split into generating, paused and idle.
+
+**Load.** Running and waiting requests, generation and prompt throughput, KV cache usage, cumulative preemptions, from `/metrics`. Pauses are shaded.
+
+![vLLM load](../figures/drill-load.png)
+
+**Requests.** As for the rollout worker, for the requests of one server. vLLM does not report which engine served a request when several engines sit behind one endpoint, so with more than one engine this tab has no per-engine data; use the rollout worker's Requests tab.
+
+**CPU: api**, **CPU: engine.** py-spy flames of API server 0 and engine core 0. Read the "Top self time" table: the more of it is response building (logprob objects, detokenizing, JSON encoding) and the less is the event loop waiting, the closer the server is to saturated, at which point new connections such as `/pause` wait.
+
+![CPU stacks of a vLLM API server](../figures/drilldown-cpu.png)
+
+**Resources.** As for the trainer, for the engine's GPU and processes.
+
+### Weight sync
+
+**Per step.** One bar per sync in the window, split into pause, NCCL transfer and resume. A normal sync is short and mostly transfer; a bar that is mostly pause is the `/pause` request waiting in the API servers.
+
+![Weight sync](../figures/drill-sync.png)
+
+**NVLink.** NVLink throughput per GPU over the window: the transfers show as spikes on the trainer's and the engines' GPUs.
+
+### Whole system
+
+Every lane's wall time in the window side by side, as one flame. Click a block to zoom in.
+
+![Whole system](../figures/drill-system.png)
+
+## About this run
+
+At the bottom: the written intro and notes if any, the run's non-default configuration and the `vllm serve` command line. Paths, host names and the user name are removed when the bundle is built.
+
+## Glossary
+
+- **Step**: one optimizer step. It covers fetching a batch, the forward and backward passes over its micro-batches, the optimizer update, the weight sync and logging.
+- **Rollout**: one generated completion for a prompt (several requests if the task has several turns).
+- **Group**: the rollouts generated for one prompt (`num_generations` of them). Rewards are turned into advantages within a group.
+- **Sample**: one scored sequence put on the queue for the trainer.
+- **Model version**: a counter the trainer increases at each weight sync. Every request records the version vLLM had when it was dispatched.
+- **Stale**: a sample whose model version is more than `max_staleness` versions behind the trainer's when the trainer pulls it. Stale samples are dropped.
+- **`max_staleness` budget**: the amount of work the rollout worker allows itself to have queued or running, so that samples are not stale when they arrive: about `max_staleness` training steps' worth of tokens.
+- **Token allowance**: how the trainer tells the rollout worker that budget: the tokens it has consumed so far plus the lookahead. The worker starts a new rollout only while the tokens it has produced, plus an estimate for the rollouts still running, stay under the allowance.
+- **On hold**: the state of the rollout worker when that test fails. No new rollout starts until the trainer consumes samples. Shown hatched on the "rollouts running" lane.
+- **Engine vs API server**: vLLM runs one engine core per GPU (with data parallelism), which does the decoding, and a separate set of API server processes that speak HTTP, detokenize and build responses on the CPU. A request can be slow in either; the vLLM lanes and `/metrics` describe the engines, the API reply delay lane describes the API servers.

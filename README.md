@@ -2,33 +2,101 @@
 
 Profile a TRL `AsyncGRPOTrainer` run and look at where the time goes: trainer stages, the rollout worker, vLLM, the queue between them, GPUs, CPU stacks and GPU kernels, on one timeline.
 
-**Status: first working version**, checked on one setup (see "What was checked" below). Built: the capture context, the sidecar, the bundle writer, the CLI (`exec`, `build`, `check`, `ls`, `view`) and the viewer with local files and in-place run switching. Not built: `agprof push` and the Hub-backed run list (`?repo=`), the hosted Space, overview-based drawing and lazy loading for long runs, rotation of capture files, API-server diagnostics, multi-node capture. Each document says what is built and what is still a plan.
+![The top of a profile: run index, time budget and ranked bottlenecks](figures/overview.png)
 
-## What it looks like
+*The top of the viewer for a real 4-GPU run: the runs you have, where trainer rank 0's time went, and the bottlenecks ranked.*
+
+**Status: first working version**, checked on one setup (see [What was checked](#what-was-checked)). Not built: the hosted viewer Space with Hub sign-in, overview-based drawing and lazy loading for long runs, rotation of capture files, API-server diagnostics, multi-node capture.
+
+## Quickstart
+
+### 1. Install
+
+Two places, two installs. The package is not on PyPI yet; install from GitHub.
+
+```bash
+# in the training environment (next to trl and vllm): capture and bundle building
+uv pip install "trl-asyncgrpo-profile[capture,flames] @ git+https://github.com/AmineDiro/trl-asyncgrpo-profiler"
+
+# on a laptop, to look at bundles: no torch, no numpy, nothing to install permanently
+uvx --from git+https://github.com/AmineDiro/trl-asyncgrpo-profiler agprof view runs/
+```
+
+| Extra | Adds | Needed for |
+|---|---|---|
+| (none) | nothing, standard library only | `agprof view`, `ls`, `check`, `annotate`, `exec` |
+| `capture` | numpy, psutil, nvidia-ml-py | `profile()` in the training script, `agprof build` |
+| `flames` | py-spy | CPU stacks (`pyspy=Steps(...)`) |
+| `hub` | huggingface_hub | `agprof push`, `pull`, `view --repo` |
+| `all` | all of the above | |
+
+### 2. Capture
+
+Wrap `trainer.train()`. Nothing else in the training script changes, and you keep your own trainer class and `loop_cls`.
 
 ```python
 from trl import AsyncGRPOTrainer
-from trl_asyncgrpo_profile import profile
+from trl_asyncgrpo_profile import Steps, profile
 
 trainer = AsyncGRPOTrainer(model=..., args=..., train_dataset=..., reward_funcs=...)
 
-with profile(trainer, "profiles/qwen-4gpu"):
+with profile(trainer, "profiles/my-run",
+             pyspy=Steps(26, 32),      # optional: CPU stacks over these optimizer steps
+             kernels=Steps(45, 47)):   # optional: GPU kernels over these steps
     trainer.train()
 ```
 
-That writes one file, `profiles/qwen-4gpu.agprof`. Then:
+Start vLLM through `agprof exec` if you want its CPU stacks (everything else is captured without it):
 
 ```bash
-agprof view profiles/            # local viewer for every bundle in the folder
-agprof ls profiles/              # one line of headline numbers per bundle
+agprof exec -- vllm serve deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B --port 8000 ...
 ```
 
-or drop the file on the viewer page. The page is static: the file is read in your browser and is not uploaded anywhere.
+When training ends you have one file, `profiles/my-run.agprof` (under 1 MB for a 60-step run), next to the capture directory it was built from. [examples/](examples/) has a complete training script and its Slurm job.
+
+### 3. Look
+
+```bash
+agprof view profiles/                 # the viewer, on every bundle under the folder
+agprof ls profiles/                   # one line of headline numbers per bundle
+agprof check profiles/my-run.agprof   # what was captured, what was not
+
+agprof annotate profiles/my-run.agprof --label "4 GPUs, chunk size 1" --tag fix   # name it in the run list
+agprof annotate profiles/my-run.agprof findings.json                              # attach written findings
+
+agprof push profiles/*.agprof --repo me/asyncgrpo-profiles    # keep them in a private Hub dataset repo
+agprof view --repo me/asyncgrpo-profiles                      # look at them from any machine
+```
+
+`agprof view` serves the page from your machine only. On a remote machine it prints the `ssh -L` line to reach it. You can also drop `.agprof` files on the page: they are read in your browser and not uploaded. `agprof` alone lists every command with an example.
+
+## What you get
+
+[docs/GUIDE.md](docs/GUIDE.md) explains every part of the page: what it shows, where the numbers come from, and what a problem looks like there.
+
+![Timeline](figures/timeline.png)
+
+*The timeline: each trainer rank's stages, why the trainer waits, each vLLM engine's load, how many rollouts run against how many may, the queue, and GPU utilization, on one time axis.*
+
+![GPU kernel time per module and per layer](figures/kernels-layers.png)
+
+*GPU kernel time of the profiled steps, per submodule and per transformer layer, split into forward, recompute and gradients.*
+
+![CPU stacks of a vLLM API server](figures/drilldown-cpu.png)
+
+*CPU stacks of a vLLM API server, sampled with py-spy while training runs.*
+
+![System map](figures/map.png)
+
+*The system map: the components, the flows between them and their numbers for the current window.*
+
+The figures are generated from a real bundle by `sbatch tools/figures.sbatch` (or `python tools/figures.py figures/ <bundle>...` with Playwright installed). The script fails if the page logs a console error.
 
 ## Documents
 
 | | |
 |---|---|
+| [docs/GUIDE.md](docs/GUIDE.md) | How to read a profile, section by section, with a glossary |
 | [docs/DESIGN.md](docs/DESIGN.md) | Goals, the three parts (capture, bundle, viewer), what is measured, milestones |
 | [docs/HOOKS.md](docs/HOOKS.md) | How the context attaches to a trainer, every hook point in TRL, what happens when TRL changes |
 | [docs/FORMAT.md](docs/FORMAT.md) | The capture directory and the `.agprof` bundle |
@@ -54,7 +122,11 @@ All on Slurm, 2026-12-01, with TRL `39a92dee8` plus PR #8677, vLLM 0.34.0, torch
 
 - **Builder against the prototype's**: on the prototype's raw capture of its run, the library's builder gives the same spans, requests, steps, series, flames, kernels and all 22 summary numbers (`tests/legacy.sbatch`).
 - **Viewer**: headless Chromium opens the bundles through `agprof view`, clicks every map layer, drilldown tab and finding, zooms the timeline, switches runs without a page reload, adds a bundle through the file input (the code path drag and drop uses), reloads and finds it still listed, then forgets it. Zero console errors or warnings (`tests/view.sbatch`). Opening a run took about 150 ms to load and 100 ms to draw, served from localhost.
+- **CLI without the ML stack** (`tests/cli.sbatch`): in a fresh `uv venv` with only the base install (no torch, numpy, trl, psutil or huggingface_hub), `ls`, `check`, `annotate` and `view` work, and the viewer check passes with zero console errors on bundles annotated there: the page shows the label, the tag, the written finding and the intro. The expected failures (no bundle, not a bundle, a truncated bundle, a missing extra, bad findings) each print one line and exit 2. A taken port falls back to a free one, and in an SSH session `view` prints the `ssh -L` line.
+- **Start time of `agprof --help`**: 32.6 s before the lazy imports (median of 5, training venv on network storage, because importing the package imported torch, transformers and trl), 0.10 s after in the same venv, 0.06 s in the fresh venv.
+- **Hub** (`tests/cli.sbatch`, with the `[hub]` extra): the two real bundles pushed to a private dataset repo in two pushes, `index.json` rewritten each time (2 rows with path, label and tag), pulled back byte-identical, and opened with `agprof view --repo` in headless Chromium with zero console errors. A repo that does not exist gives a one-line error. Every entry of the pushed bundles was searched for the user name, the host name and absolute paths of the machine: none found.
+- **Figures**: `tools/figures.sbatch` regenerates `figures/` from the second real run; it refuses to write if the page logs a console error.
 
-Not checked: any other TRL version, model, or trainer option (LoRA sync, environments, a custom `loop_cls`); an interrupted run; a hook going missing; vLLM started without `agprof exec`; vLLM on another host; runs longer than 60 steps; browsers other than Chromium; loading over a real network; a real drag-and-drop gesture.
+Not checked: any other TRL version, model, or trainer option (LoRA sync, environments, a custom `loop_cls`); an interrupted run; a hook going missing; vLLM started without `agprof exec`; vLLM on another host; runs longer than 60 steps; browsers other than Chromium; reading a bundle with Range requests over a real network (the Hub path downloads whole files); a real drag-and-drop gesture; `agprof push --public`; pushing to a repo that already holds many bundles.
 
 Known effects of the profiler on the profile: with `cuda_sync=True` the trainer's CPU stacks show `torch.cuda.synchronize` and the hook wrappers as frames (17% of rank 0's samples in the run above). The two steps under torch.profiler are slower and are left out of the summary numbers.
