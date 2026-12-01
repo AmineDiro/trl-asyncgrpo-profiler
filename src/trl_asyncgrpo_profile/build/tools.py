@@ -192,10 +192,10 @@ def build_tools(rollout, req_done, T0, END, ts):
             "run_max_s": round(max(v["run"]), 3), "wait_total_s": round(sum(v["wait"]), 1), "run_total_s": round(sum(v["run"]), 1)}
         for n, v in per_name.items() if v["run"]
     }  # fmt: skip
-    worst = sorted(tot, key=lambda r: r["tq"] - r["t0"])[:8]
-    summ["worst_waits"] = [{"name": r["name"], "t": rel(r["tq"]), "wait_s": round(r["t0"] - r["tq"], 2), "run_s": round(r["t1"] - r["t0"], 2),
-                            **{k: v for k, v in (r.get("a") or {}).items() if k in ("db", "outcome", "slots")}} for r in worst]  # fmt: skip
-    slow = sorted(tot, key=lambda r: r["t0"] - r["t1"])[:8]
-    summ["slowest_runs"] = [{"name": r["name"], "t": rel(r["t0"]), "run_s": round(r["t1"] - r["t0"], 2), "wait_s": round(r["t0"] - r["tq"], 2),
-                             **{k: v for k, v in (r.get("a") or {}).items() if k in ("db", "outcome", "slots", "fp")}} for r in slow]  # fmt: skip
+    keep = lambda r, keys: {k: v for k, v in (r.get("a") or {}).items() if k in keys}  # noqa: E731
+    split = [(r, *wait_run(r)) for r in tot]
+    summ["worst_waits"] = [{"name": r["name"], "t": rel(r["tq"]), "wait_s": round(w, 2), "run_s": round(x, 2), **keep(r, ("db", "outcome", "slots"))}
+                           for r, w, x in sorted(split, key=lambda s: -s[1])[:8]]  # fmt: skip
+    summ["slowest_runs"] = [{"name": r["name"], "t": rel(r["t0"]), "run_s": round(x, 2), "wait_s": round(w, 2), **keep(r, ("db", "outcome", "slots", "fp"))}
+                            for r, w, x in sorted(split, key=lambda s: -s[2])[:8]]  # fmt: skip
     return (tools if recs else None), rollouts, series, summ

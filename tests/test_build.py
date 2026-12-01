@@ -99,7 +99,7 @@ def test_bundle_text_is_scrubbed_by_value_and_stays_valid_json(tmp_path, monkeyp
     raw = write_capture(tmp_path / "run", extra_rollout=[tool, rollout])
     with open(os.path.join(raw, "vllm_args.txt"), "w") as f:
         f.write("vllm serve some/model --port 8000 --return-tokens-as-token-ids --enable-prefix-caching --max-num-batched-tokens 8192 "
-                "--tokenizer-mode auto --api-key s3cr3t --hf-token=hf_abc --dtype bfloat16")
+                "--tokenizer-mode auto --api-key s3cr3t s3cr3t-two --hf-token=hf_abc --dtype bfloat16")
     with open(os.path.join(raw, "capture.json"), "w") as f:
         json.dump({"model": "some/model", "dataset": None, "hooks": {}, "config_non_default": {
             "learning_rate": 1e-5, "optim": "adamw_torch", "hub_token": "hf_abc", "run_name": "sam-run", "logging_dir": "/fsx/sam/logs",

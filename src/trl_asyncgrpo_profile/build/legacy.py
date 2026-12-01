@@ -859,8 +859,9 @@ def build_run(RAW, NAME, warmup_steps=5):
     vllm_args = open(os.path.join(RAW, "vllm_args.txt")).read().strip() if os.path.exists(os.path.join(RAW, "vllm_args.txt")) else ""
     vllm_args = re.sub(r"--port \d+ ", "", vllm_args)
     # the value of any flag that names a secret never goes into a bundle
-    # (the flag's name must end with the word, so --max-num-batched-tokens and --tokenizer-mode are left alone)
-    vllm_args = re.sub(r"(--[\w-]*(?:key|token|secret|password))[ =](?!--)\S+", r"\1 <redacted>", vllm_args, flags=re.I)
+    # (the flag's name must end with the word, so --max-num-batched-tokens and --tokenizer-mode are left alone,
+    # and everything up to the next flag goes: --api-key takes several values, and a value can hold a space)
+    vllm_args = re.sub(r"(--[\w-]*(?:key|token|secret|password))[ =](?!--)\S+(?: (?!--)\S+)*", r"\1 <redacted>", vllm_args, flags=re.I)
     attention = open(os.path.join(RAW, "vllm_attention")).read().strip() if os.path.exists(os.path.join(RAW, "vllm_attention")) else None
     config = public_config(train_meta.get("config_non_default") or {})
     config["vllm_serve"] = vllm_args

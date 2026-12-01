@@ -147,7 +147,7 @@ def profile(trainer, out, *, vllm_url=None, pyspy=None, kernels=None, cuda_sync=
     if main and worker is not None and getattr(worker, "_process", None) is not None:
         raise RuntimeError("profile() must be entered before trainer.train(): the rollout child has already started")
     asked = os.path.abspath(out)
-    # A directory that already holds a capture (a second run, a requeued job) is never appended to and never an
+    # A directory that already holds the capture of another run (a second run, a requeued job) is never reused and never an
     # error: the run is captured next to it. All ranks of one launch on one node agree on the directory through the
     # run id (the launcher's pid; multi-node capture is not supported).
     multi = trainer.accelerator.num_processes > 1

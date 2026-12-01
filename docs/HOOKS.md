@@ -9,7 +9,7 @@ with profile(trainer, "profiles/qwen-4gpu", pyspy=Steps(20, 40), kernels=Steps(3
 
 `profile(trainer, out, *, vllm_url=None, pyspy=None, kernels=None, cuda_sync=True, sidecar=True, build=True, name=None, notes=None, meta=None, pyspy_bin=None, tool_frames=None, auto=True)`
 
-- `out`: capture directory. The bundle is written next to it as `<out>.agprof`. All ranks must run on one node. A directory that already holds the capture of another run (a second run, a requeued job) is never appended to: the run is captured into `<out>.1`, `<out>.2`, ... with one warning. Refusing instead would cost a requeued job its profile, and raising would cost it its training. The context yields its config; `cfg.out` is the directory used.
+- `out`: capture directory. The bundle is written next to it as `<out>.agprof`. All ranks must run on one node, and one `profile()` block is one `trainer.train()` call. A directory that already holds the capture of another run (a second run, a requeued job) is never reused: the run is captured into `<out>.1`, `<out>.2`, ... with one warning. Refusing instead would cost a requeued job its profile, and raising would cost it its training. The context yields its config; `cfg.out` is the directory used.
 - `auto`: automatic capture in the rollout child, see below.
 - `tool_frames`: see [TOOLS.md](TOOLS.md).
 - `vllm_url`: defaults to the URL the trainer was configured with.

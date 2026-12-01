@@ -122,8 +122,12 @@ class LoopHooks:
             self._ag_heartbeat = asyncio.ensure_future(auto.heartbeat())
 
     async def close(self):
-        if self.__dict__.get("_ag_heartbeat") is not None:
-            self._ag_heartbeat.cancel()
+        hb = self.__dict__.get("_ag_heartbeat")
+        if hb is not None:
+            import asyncio
+
+            hb.cancel()
+            await asyncio.gather(hb, return_exceptions=True)
         await super().close()
 
     async def generate_one(self, *args, **kwargs):

@@ -52,8 +52,8 @@ class SpanLog:
         os.makedirs(out, exist_ok=True)
         self.out = out
         self.lane = lane
-        # append: the directory belongs to this run alone (claim_dir), and a second rollout worker of the same
-        # capture (two train() calls in one profile()) must not erase the first one's records
+        # append: the directory belongs to this capture alone (claim_dir), so there is nothing of another run to
+        # keep out, and a process that opens its log twice must not erase what it wrote
         self._f = open(os.path.join(out, f"{lane}.jsonl"), "a", buffering=1 << 16)
         self._lock = threading.Lock()
         self.cost_s = 0.0  # time spent in this logger: the profiling overhead of the span records

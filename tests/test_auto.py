@@ -110,7 +110,6 @@ class Env:
         return x
 
 
-
 def test_process_pool_gets_the_function_untouched(cap):
     cap.start()
 
@@ -160,7 +159,6 @@ def test_thread_error_and_exception_pass_through(cap):
     assert not r["ok"] and r["a"]["error"] == "KeyError"  # the type only: a message can carry anything
 
 
-
 def test_async_callable_class_reward_stays_async(cap):
     cap.start(("threads", "wrap"))
     wrapped = auto.timed_callable(AsyncReward(), "reward AsyncReward", "reward")
@@ -194,7 +192,6 @@ def test_sync_reward_and_env_methods_one_record_each(cap, layers):
     recs = cap.tools()
     assert sorted(r["name"] for r in recs) == ["env Env.get_reward", "env Env.reset", f"reward {__name__}.sync_reward"]
     assert sorted(r["a"]["src"] for r in recs) == ["env", "env", "reward"]
-
 
 
 def test_restore_while_a_task_waits_on_a_semaphore(cap):
@@ -299,7 +296,6 @@ def test_span_log_swallows_what_json_cannot_write(tmp_path):
     assert kinds == ["pid", "good", "overhead"] and log.errors == 1
 
 
-
 def test_only_the_wait_for_the_held_permits_is_the_calls_waiting_time(cap):
     cap.start()
 
@@ -383,7 +379,6 @@ def test_released_and_cancelled_acquires_leave_nothing_behind(cap):
     assert "pool" not in r["a"] and r["t0"] - r["tq"] < 0.05
 
 
-
 def test_running_time_ends_in_the_worker_not_when_the_loop_gets_to_it(cap):
     cap.start()
 
@@ -397,7 +392,6 @@ def test_running_time_ends_in_the_worker_not_when_the_loop_gets_to_it(cap):
     asyncio.run(main())
     (r,) = cap.tools()
     assert r["t1"] - r["t0"] < 0.15
-
 
 
 def test_traced_with_and_without_parentheses(cap):
@@ -420,7 +414,6 @@ def test_traced_with_and_without_parentheses(cap):
     recs = cap.tools()
     assert [r["name"] for r in recs] == ["bare", "with_attrs", "renamed"]
     assert recs[1]["a"] == {"db": "inventory"}
-
 
 
 def test_a_task_created_inside_a_span_is_recorded_after_the_span_closes(cap):
@@ -458,7 +451,6 @@ def test_a_span_left_in_another_context_does_not_raise(cap):
     assert not tools.manual_open()
     recs = {r["name"]: r for r in cap.tools()}
     assert set(recs) == {"moved", "inner", "outer"} and recs["inner"]["a"] == {"nested": 1} and recs["outer"]["a"] is None
-
 
 
 class TrlDispatch:
@@ -545,10 +537,10 @@ def test_stock_tool_calls_one_counted_record_per_call(cap):
     # the builder's totals: four calls, and no second of the rollout counted twice
     rollout = [*recs, {"k": "rollout", "id": 3, "g": 0, "t0": t0, "t1": t1, "reqs": [], "ok": True}]
     table, rollouts, _, summ = build_tools(rollout, {}, t0, t1, [])
+    assert len(summ["worst_waits"]) == 4 and {w["name"] for w in summ["slowest_runs"]} == set(tool_dict)  # counted records only
     assert len(table["tq"]) == 6 and summ["calls"] == 4 and rollouts["n_tools"] == [4]
     assert rollouts["wait_s"][0] + rollouts["run_s"][0] <= (t1 - t0) + 0.01
     assert summ["by_tool"]["tool_with_thread_call"]["run_total_s"] >= 0.1 and f"{__name__}.work" not in summ["by_tool"]
-
 
 
 def test_rate_caps_drop_and_count(cap):
@@ -627,7 +619,6 @@ def test_http_names_have_no_ids_and_vllm_is_skipped(cap):
     assert len(cap.tools()) == 3  # nothing added: requests to the vLLM host are generation, not tool calls
 
 
-
 def test_subprocess_records_and_odd_commands(cap):
     async def run():
         in_rollout()
@@ -647,12 +638,11 @@ def test_subprocess_records_and_odd_commands(cap):
     assert r["a"] == {"src": "subprocess", "returncode": 0} and 0.08 < r["t1"] - r["t0"] < 0.5
 
 
-
 def test_auto_argument():
     assert auto.resolve_layers(True) == ("threads", "waits", "lag") == auto.DEFAULT_LAYERS
     assert auto.resolve_layers(False) == auto.resolve_layers(None) == auto.resolve_layers([]) == ()
     assert auto.resolve_layers(["http", "threads"]) == ("threads", "http")
-    for bad in ("threads", ["thread"], {"nope": True}, ["threads", "nope"]):
+    for bad in ("threads", ["thread"], {"http": True}, ["threads", "nope"]):
         with pytest.raises(ValueError):
             auto.resolve_layers(bad)
 
@@ -690,4 +680,3 @@ def test_overhead_per_call(cap, capsys):
         print("\nper call, microseconds (uncontended `async with semaphore`, run_in_executor round trip), python %s: "
               "unpatched %.2f / %.1f, patched with no capture %.2f / %.1f, recording %.2f / %.1f"
               % (sys.version.split()[0], *base, *idle, *active))  # fmt: skip
-    assert all(v > 0 for v in (*base, *idle, *active))

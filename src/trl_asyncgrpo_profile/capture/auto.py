@@ -61,8 +61,8 @@ def resolve_layers(auto):
         return DEFAULT_LAYERS
     if auto is False or auto is None:
         return ()
-    if isinstance(auto, str):
-        raise ValueError(f"auto={auto!r}: pass a list of layer names, for example auto=[{auto!r}]. Layers: {', '.join(LAYERS)}")
+    if isinstance(auto, (str, dict)):
+        raise ValueError(f"auto={auto!r}: pass True, False or a list of layer names. Layers: {', '.join(LAYERS)}")
     names = list(auto)
     unknown = [k for k in names if k not in LAYERS]
     if unknown:
