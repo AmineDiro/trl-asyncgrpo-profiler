@@ -13,7 +13,10 @@ function prepTools() {
   const T = R.tools;
   if (!T || !T.tq?.length) { R.tl = null; return; }
   const n = T.tq.length, A = (i) => (T.attr[i] ? T.attrs[T.attr[i] - 1] || {} : {});
-  R.tl = { n, T, A, limit: Math.max(0, ...Object.values(T.limits || {})) || null, byRo: new Map() };
+  // several declared pools (for example one for tool calls and one for grading): calls name theirs in the `pool`
+  // attribute; the limit shown on the lane is the total
+  const lim = Object.entries(T.limits || {});
+  R.tl = { n, T, A, limit: lim.reduce((a, [, v]) => a + v, 0) || null, pools: lim.length > 1 ? lim.map(([name, size]) => ({ name, size })) : null, byRo: new Map() };
   for (let i = 0; i < n; i++) { const r = T.ro[i]; if (r >= 0) { if (!R.tl.byRo.has(r)) R.tl.byRo.set(r, []); R.tl.byRo.get(r).push(i); } }
   const S = R.series.tools || {};
   R.tl.maxWait = Math.max(1, ...(S.waiting || []).map((v) => v || 0));
@@ -332,22 +335,30 @@ function httpErrLaneTip(card, t) {
 // when it starts. A call that takes every slot is drawn as one band over all rows.
 function slotLayout() {
   const tl = R.tl; if (tl.sl) return tl.sl;
-  const { T, A, n } = tl, cap0 = tl.limit || 0, MAXROWS = cap0 || 48;
+  const { T, A, n } = tl;
+  // one group of rows per pool; without declared pools, one group as large as the most calls seen at once (max 48)
+  const groups = tl.pools ? tl.pools.map((p) => ({ ...p, free: [], rows: [] })) : [{ name: null, size: tl.limit || 0, free: [], rows: [] }];
+  const groupOf = (i) => (tl.pools ? groups.find((g) => g.name === A(i).pool) || groups[0] : groups[0]);
   const order = [];
   for (let i = 0; i < n; i++) if (T.t1[i] > T.t0[i] && (A(i).slots ?? 1) !== 0) order.push(i);
   order.sort((a, b) => T.t0[a] - T.t0[b]);
-  const free = [], rows = [], excl = [];
+  const excl = [];
   for (const i of order) {
-    if (cap0 && (A(i).slots ?? 1) >= cap0) { excl.push(i); continue; }
+    const g = groupOf(i), max = g.size || 48;
+    if (g.size && (A(i).slots ?? 1) >= g.size && g.size > 1) { excl.push(i); continue; }
     let r = -1;
-    for (let k = 0; k < free.length; k++) if (free[k] <= T.t0[i] + 1e-6) { r = k; break; }
+    for (let k = 0; k < g.free.length; k++) if (g.free[k] <= T.t0[i] + 1e-6) { r = k; break; }
     if (r < 0) {
-      if (free.length < MAXROWS) { r = free.length; free.push(0); rows.push([]); }
-      else { r = 0; for (let k = 1; k < free.length; k++) if (free[k] < free[r]) r = k; }   // clocks overlap by a hair: reuse the row that frees first
+      if (g.free.length < max) { r = g.free.length; g.free.push(0); g.rows.push([]); }
+      else { r = 0; for (let k = 1; k < g.free.length; k++) if (g.free[k] < g.free[r]) r = k; }   // clocks overlap by a hair: reuse the row that frees first
     }
-    free[r] = T.t1[i]; rows[r].push(i);
+    g.free[r] = T.t1[i]; g.rows[r].push(i);
   }
-  while (rows.length < Math.min(MAXROWS, cap0 || 1)) rows.push([]);
+  const rows = [], labels = [];
+  for (const g of groups) {
+    while (g.rows.length < Math.max(g.size, 1)) g.rows.push([]);
+    g.rows.forEach((row, k) => { rows.push(row); labels.push(g.name && tl.pools ? `${g.name} ${k + 1}` : `slot ${k + 1}`); });
+  }
   // sorted times for counting calls waiting (per tool) and running at any instant
   const byName = T.names.map(() => ({ q: [], s: [] })), runS = [], runE = [];
   for (let i = 0; i < n; i++) {
@@ -357,7 +368,7 @@ function slotLayout() {
   const num = (a, b) => a - b;
   for (const b of byName) { b.q.sort(num); b.s.sort(num); }
   runS.sort(num); runE.sort(num);
-  return (tl.sl = { rows, excl, byName, runS, runE, cap: cap0 || rows.length });
+  return (tl.sl = { rows, labels, excl, byName, runS, runE, cap: tl.limit || rows.length });
 }
 const ub = (arr, x) => { let lo = 0, hi = arr.length; while (lo < hi) { const m = (lo + hi) >> 1; if (arr[m] <= x) lo = m + 1; else hi = m; } return lo; };
 function waitingAt(t) { const sl = slotLayout(); return sl.byName.map((b) => ub(b.q, t) - ub(b.s, t)); }
@@ -424,12 +435,12 @@ function slotView(host, pane) {
     ctx.fillStyle = cssv("--ink"); ctx.fillText("calls waiting for a slot, by tool (area) · calls running (line)", L + 6, 9);
     // ---- slots
     const top = AH + GAP;
-    ctx.fillStyle = cssv("--ink"); ctx.fillText(`${tl.limit ? "the pool's " + tl.limit + " slots" : "calls running at once"}: what runs in each`, L + 6, top - 9);
+    ctx.fillStyle = cssv("--ink"); ctx.fillText(`${tl.pools ? tl.pools.map((q) => `${q.size} ${q.name} slots`).join(" + ") : tl.limit ? "the pool's " + tl.limit + " slots" : "calls running at once"}: what runs in each`, L + 6, top - 9);
     hits = [];
     for (let r = 0; r < nrows; r++) {
       const y = top + r * RH;
       ctx.fillStyle = cssv("--soft"); ctx.fillRect(L, y + 1, W - L - 6, RH - 2);
-      ctx.fillStyle = cssv("--muted"); ctx.fillText(`slot ${r + 1}`, 4, y + RH / 2);
+      ctx.fillStyle = cssv("--muted"); ctx.fillText(sl.labels[r], 4, y + RH / 2);
       const row = sl.rows[r];
       let lo = 0, hi = row.length; while (lo < hi) { const m = (lo + hi) >> 1; if (T.t1[row[m]] < a) lo = m + 1; else hi = m; }
       for (let j = Math.max(0, lo - 2); j < row.length; j++) {
@@ -492,7 +503,7 @@ function slotView(host, pane) {
     }
     if (h.call != null) return showTip(ev, callTip(h.call) + (h.excl ? `<br><b>It takes every slot.</b> Hatched: ${fmtS(T.t0[h.call] - T.tq[h.call])} collecting them, during which no other call can start. Solid: ${fmtS(T.t1[h.call] - T.t0[h.call])} running with all of them.` : ""));
     if (h.area) { const w = waitingAt(h.t), tot = w.reduce((x, y) => x + y, 0); return showTip(ev, `<span class="mono">${fmtS(h.t)}</span><br><b>${fmtI(tot)} calls waiting</b>, ${fmtI(runningAt(h.t))} running${tl.limit ? ` (pool of ${tl.limit})` : ""}` + w.map((v, j) => (v ? `<br>${SW(toolColor(j))}${esc(T.names[j])}: <b>${fmtI(v)}</b> waiting` : "")).join("")); }
-    if (h.row != null) return showTip(ev, `<span class="mono">slot ${h.row + 1} · ${fmtS(h.t)}</span><br>free at this moment`);
+    if (h.row != null) return showTip(ev, `<span class="mono">${esc(sl.labels[h.row])} · ${fmtS(h.t)}</span><br>free at this moment`);
     hideTip();
   };
   c.onmouseleave = () => { hideTip(); };

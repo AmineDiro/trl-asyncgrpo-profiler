@@ -2,7 +2,7 @@
 
     python tools/figures_tools.py <out_dir> <bundle>
 
-Same rules as figures.py: fixed viewport, light theme, fails on any console error or warning.
+Same rules as figures.py: fixed viewport, dark theme, fails on any console error or warning.
 """
 import socket, subprocess, sys, time
 from pathlib import Path
@@ -18,7 +18,9 @@ errors = []
 try:
     with sync_playwright() as p:
         b = p.chromium.launch(executable_path=str(next(Path.home().glob(".cache/ms-playwright/chromium_headless_shell-1187/*/headless_shell"))))
-        page = b.new_context(viewport={"width": 1280, "height": 900}, device_scale_factor=1.5, color_scheme="light").new_page()
+        ctx = b.new_context(viewport={"width": 1280, "height": 900}, device_scale_factor=1.5, color_scheme="dark")
+        ctx.add_init_script("try { localStorage.setItem('theme', 'dark'); document.documentElement && document.documentElement.setAttribute('data-theme', 'dark'); } catch (e) {}")
+        page = ctx.new_page()
         page.on("console", lambda m: errors.append(f"[{m.type}] {m.text}") if m.type in ("error", "warning") else None)
         page.on("pageerror", lambda e: errors.append(f"[pageerror] {e}"))
         page.goto(f"http://127.0.0.1:{PORT}/"); page.wait_for_function("(window.AGPROF_SHOWN || 0) >= 1", timeout=90000); page.wait_for_timeout(800)
