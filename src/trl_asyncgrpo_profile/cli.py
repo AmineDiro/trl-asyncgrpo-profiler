@@ -26,6 +26,8 @@ Look at runs
 Share and annotate
   agprof push BUNDLE... --repo USER/NAME upload to a (private) Hub dataset repo
                                            agprof push runs/*.agprof --repo me/profiles
+  agprof push BUNDLE... --space USER/NAME publish as a (private) Space with the viewer
+                                           agprof push runs/*.agprof --space me/asyncgrpo-runs
   agprof pull --repo USER/NAME [DEST]    download a repo's bundles
                                            agprof pull --repo me/profiles runs/
   agprof annotate BUNDLE [FINDINGS.json] attach written findings, a label, a tag
@@ -266,7 +268,19 @@ def cmd_view(args):
 def cmd_push(args):
     from . import hub
 
-    bundles = find_bundles(args.bundles)
+    if bool(args.repo) == bool(args.space):
+        _fail("give one destination: --repo USER/NAME (dataset repo) or --space USER/NAME (a Space with the viewer)")
+    if args.remove and not args.space:
+        _fail("--remove works with --space")
+    if not args.bundles and not (args.space and args.remove):
+        _fail("give at least one bundle (or --space USER/NAME --remove RUN)")
+    bundles = find_bundles(args.bundles) if args.bundles else []
+    if args.space:
+        rows, removed = hub.push_space(bundles, args.space, private=not args.public, title=args.title, remove=args.remove, viewer_dir=VIEWER)
+        did = ([f"published {len(bundles)} run{'s' if len(bundles) != 1 else ''}"] if bundles else []) + ([f"removed {', '.join(removed)}"] if removed else [])
+        print(f"{' and '.join(did)}: {len(rows)} run{'s' if len(rows) != 1 else ''} in the Space")
+        print(f"https://huggingface.co/spaces/{args.space}")
+        return 0
     rows = hub.push(bundles, args.repo, private=not args.public, path_in_repo=args.path_in_repo)
     print(f"pushed {len(bundles)} bundle{'s' if len(bundles) != 1 else ''} to https://huggingface.co/datasets/{args.repo} ({len(rows)} in its index)")
     print(f"look at them from anywhere with: agprof view --repo {args.repo}")
@@ -346,11 +360,17 @@ def parser():
             "hooks that did not attach, missing CPU stacks, and signals with many missing samples.")  # fmt: skip
     p.add_argument("paths", nargs="+", metavar="PATH", help="bundles or directories")
 
-    p = add("push", cmd_push, "upload bundles to a Hub dataset repo and update its index.json",
-            "example:\n  agprof push runs/*.agprof --repo me/asyncgrpo-profiles\n\nThe repo is created private if it does not exist. "
+    p = add("push", cmd_push, "upload bundles to a Hub dataset repo, or publish them as a Space with the viewer",
+            "examples:\n  agprof push runs/*.agprof --repo me/asyncgrpo-profiles     keep bundles in a dataset repo\n"
+            "  agprof push runs/*.agprof --space me/asyncgrpo-runs        a page anyone with access can open\n"
+            "  agprof push --space me/asyncgrpo-runs --remove my-run      drop a run from the Space\n\n"
+            "Running it again adds or replaces runs and refreshes the viewer files.\nThe repo or Space is created private if it does not exist. "
             "Needs the [hub] extra and a Hub login\n(`hf auth login` or HF_TOKEN).")  # fmt: skip
-    p.add_argument("bundles", nargs="+", metavar="BUNDLE", help="bundles or directories")
-    p.add_argument("--repo", required=True, metavar="USER/NAME", help="dataset repo to push to")
+    p.add_argument("bundles", nargs="*", metavar="BUNDLE", help="bundles or directories")
+    p.add_argument("--repo", metavar="USER/NAME", help="dataset repo to push to (bundles and an index, for `agprof view --repo`)")
+    p.add_argument("--space", metavar="USER/NAME", help="Space to publish to: the viewer, the bundles and an index, as a static Space")
+    p.add_argument("--title", help="title of the Space (default: keep the current one, or 'AsyncGRPO profiles')")
+    p.add_argument("--remove", action="append", default=[], metavar="RUN", help="with --space: drop this run (its name, label or file name); repeatable")
     vis = p.add_mutually_exclusive_group()
     vis.add_argument("--private", action="store_true", help="create the repo private (the default)")
     vis.add_argument("--public", action="store_true", help="create the repo public (an existing repo keeps its visibility)")

@@ -12,6 +12,16 @@ const AG = (() => {
   const bufferSource = (buf) => ({ size: buf.byteLength, read: async (a, b) => buf.slice(a, b) });
   const fileSource = (file) => ({ size: file.size, name: file.name, read: (a, b) => file.slice(a, b).arrayBuffer() });
   async function urlSource(url, headers = {}) {
+    // A bundle published as text (base64 of the .agprof, `agprof push --space`): one plain request to the page's own
+    // origin, read whole. A static Space serves text itself but sends binary files through a redirect to another
+    // origin, where neither Range nor the private Space's access can be relied on.
+    if (/\.b64\.txt(\?|$)/.test(url)) {
+      const r = await fetch(url, { headers });
+      if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
+      const bin = atob((await r.text()).trim()), u8 = new Uint8Array(bin.length);
+      for (let k = 0; k < bin.length; k++) u8[k] = bin.charCodeAt(k);
+      return bufferSource(u8.buffer);
+    }
     // Ask for the tail first: it holds the zip directory, and the reply tells us the total size.
     const r = await fetch(url, { headers: { ...headers, Range: `bytes=-${TAIL}` } });
     if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
