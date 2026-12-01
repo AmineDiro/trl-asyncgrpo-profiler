@@ -4,7 +4,7 @@ Written on 2026-12-01 from two independent code reviews of the library (one of `
 
 ## Where the library stands
 
-The shape is sound: a base install with no dependencies, an import that loads no ML package, trainer-side hooks that are guarded and undone on exit, a bundle format with a stdlib reader, and a static viewer. It has been run on one cluster, by one user, with `logging_steps=1`, into a new output directory each time. Several things only work under those conditions. There are no tests a contributor can run and no CI.
+The shape is sound: a base install with no dependencies, an import that loads no ML package, trainer-side hooks that are guarded and undone on exit, a bundle format with a stdlib reader, and a static viewer. It has been run on one cluster, by one user, with `logging_steps=1`, into a new output directory each time. Several things only worked under those conditions; the "Now" table says which are fixed. There is a CPU test suite (`tests/unit.sbatch`) and no CI.
 
 ## Where things are
 
@@ -31,20 +31,20 @@ The shape is sound: a base install with no dependencies, an import that loads no
 
 ## Now: before telling people to use it
 
-| # | Item | Why | Size |
-|---|---|---|---|
-| 1 | Refuse or rotate an existing capture directory on enter; open logs for writing, not appending | A second run or a Slurm requeue into the same directory mixes two runs into one bundle with wrong numbers | S |
-| 2 | Write step spans and stop torch.profiler from `on_step_end`, not from the `log` wrap | With `logging_steps` above 1 the bundle has a fraction of the steps, and the kernel profiler keeps recording | S |
-| 3 | Replace the text-level `scrub()` with a walk over string values; redact secret-like vLLM flags; build `meta.config` from an allow-list | A short user name or a quoted path can corrupt a bundle's JSON; an API key on the vLLM command line would be published | M |
-| 4 | Make `SpanLog.rec` never raise; guard the remaining unguarded hook bodies; attach hooks inside the `try` of `profile()` | A full disk must not be able to stop training | S |
-| 5 | Pass rollout, group and turn explicitly to `record_tool` from the tool wrapper | Stock sync tools run in a pool thread that does not inherit the context, so their calls are not attributed to rollouts | S |
-| 6 | Isolate builder sections; a clear error when there are no rank-0 spans | One truncated trace or one missing field loses the whole bundle, including for interrupted runs | S |
-| 7 | Fix tooltip double-decoding in the viewer; restrict `?run=` to the same origin or ask | A crafted bundle link can run script in a Space's origin | S |
-| 8 | Probe the user's loop class before mixing in hooks; attach only what resolved; pass-through signatures | A TRL rename is reported as "ok" with no data; a signature change crashes the rollout worker | M |
-| 9 | Automatic capture: fix the blockers found in review (process-pool executors, async callable rewards, failure isolation, double counting); default to the layers that have run under TRL | With automatic capture on by default these break training that works without the profiler | M |
-| 10 | Capture fixtures and a pytest suite on CPU, run on every push | Nothing can be checked by a contributor today | M |
-| 11 | LICENSE, license field and classifiers, one place for the version, writer version in the manifest | Cannot be adopted without a license; a bundle should say what wrote it | S |
-| 12 | Cut the docs to what exists; remove cluster paths and personal ids from tracked files | Plans read as features; the repo is public | S |
+| # | Item | Why | Size | Status on 2026-12-01 |
+|---|---|---|---|---|
+| 1 | Refuse or rotate an existing capture directory on enter; open logs for writing, not appending | A second run or a Slurm requeue into the same directory mixes two runs into one bundle with wrong numbers | S | Done: a directory that holds another run is never reused, the run goes to `<out>.1`; logs are written from empty. Tested on CPU. |
+| 2 | Write step spans and stop torch.profiler from `on_step_end`, not from the `log` wrap | With `logging_steps` above 1 the bundle has a fraction of the steps, and the kernel profiler keeps recording | S | Done in code, not yet run on a GPU: needs one run with `logging_steps` above 1. |
+| 3 | Replace the text-level `scrub()` with a walk over string values; redact secret-like vLLM flags; build `meta.config` from an allow-list | A short user name or a quoted path can corrupt a bundle's JSON; an API key on the vLLM command line would be published | M | Done. Tested on CPU. |
+| 4 | Make `SpanLog.rec` never raise; guard the remaining unguarded hook bodies; attach hooks inside the `try` of `profile()` | A full disk must not be able to stop training | S | Done. Tested on CPU for the record writer and the automatic hooks; the trainer-side changes need a GPU run. |
+| 5 | Pass rollout, group and turn explicitly to `record_tool` from the tool wrapper | Stock sync tools run in a pool thread that does not inherit the context, so their calls are not attributed to rollouts | S | Done: the tool wrapper runs sync tools inside a copy of the rollout's context. Tested on CPU with a copy of TRL's dispatch. |
+| 6 | Isolate builder sections; a clear error when there are no rank-0 spans | One truncated trace or one missing field loses the whole bundle, including for interrupted runs | S | Done for the kernel trace, the CPU stacks, the tool tables, missing vLLM counters and telemetry ticks without `host`. Tested on CPU. |
+| 7 | Fix tooltip double-decoding in the viewer; restrict `?run=` to the same origin or ask | A crafted bundle link can run script in a Space's origin | S | Tooltip text is escaped again and `?run=` from another origin asks first. Not covered by a browser test. The same two changes are still to be made in the prototype. |
+| 8 | Probe the user's loop class before mixing in hooks; attach only what resolved; pass-through signatures | A TRL rename is reported as "ok" with no data; a signature change crashes the rollout worker | M | Done. The probe is tested on CPU; the pass-through signatures need a GPU run. |
+| 9 | Automatic capture: fix the blockers found in review (process-pool executors, async callable rewards, failure isolation, double counting); default to the layers that have run under TRL | With automatic capture on by default these break training that works without the profiler | M | Done. `auto=True` is threads, waits and lag; http, subprocess and wrap are opt-in. Tested on CPU. |
+| 10 | Capture fixtures and a pytest suite on CPU, run on every push | Nothing can be checked by a contributor today | M | Started: `tests/test_auto.py` and `tests/test_build.py` (36 tests, `tests/unit.sbatch`). No fixtures of real captures, no CI. |
+| 11 | LICENSE, license field and classifiers, one place for the version, writer version in the manifest | Cannot be adopted without a license; a bundle should say what wrote it | S | Open. No license has been chosen. |
+| 12 | Cut the docs to what exists; remove cluster paths and personal ids from tracked files | Plans read as features; the repo is public | S | Cluster paths and personal ids are out of the tracked files; the docs of the automatic capture and of the examples say what has run. The rest of the docs is not cut yet. |
 
 Done already: every weight sync is recorded, not only the first (the per-step sync is a callback holding the original method), and the builder rebuilds missing sync spans from their parts.
 

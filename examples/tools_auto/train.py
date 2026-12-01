@@ -27,6 +27,7 @@ from trl_asyncgrpo_profile import profile
 MODEL = os.environ.get("MODEL", "Qwen/Qwen3.5-9B")
 ITEMS = {f"item-{i:02d}": (round(3 + 1.7 * i, 2), 5 + (7 * i) % 40) for i in range(40)}  # name -> (price, stock)
 WAREHOUSE = asyncio.Semaphore(4)  # the warehouse answers four scans at a time
+# (created at import, before the profiler patches asyncio: its waits are recorded, its size is not, see docs/HOOKS.md)
 
 
 def get_price(item: str) -> float:

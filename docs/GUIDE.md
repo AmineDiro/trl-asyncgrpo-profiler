@@ -273,7 +273,7 @@ Every lane's wall time in the window side by side, as one flame. Click a block t
 
 ## Tool calls
 
-These parts appear only when the run recorded tool calls: TRL's stock tool calling records them by itself, and code that runs its own episode records them with `tool_span()` (see [TOOLS.md](TOOLS.md)). A tool call has two phases. **Waiting**: from the moment the rollout asks for the call until it starts running, for example while it queues for a slot in a pool. **Running**: the call itself.
+These parts appear only when the run recorded tool calls. TRL's stock tool calls and thread-pool calls made inside a rollout are recorded automatically; code that wants to say more about a call wraps it in `tool_span()` (see [TOOLS.md](TOOLS.md)). A tool call has two phases. **Waiting**: from the moment the rollout asks for the call until it starts running, for example while it queues for a slot in a pool. **Running**: the call itself.
 
 The screenshots in this section are from a text-to-SQL run on BIRD databases: Qwen3.5-9B, 4 GPUs (2 vLLM engines, 2 trainer ranks, LoRA), 256 rollouts at once, 30 steps. Each rollout is up to 6 generation turns with a SQLite tool between them, then a graded answer. Tool calls, gold queries and grading share a pool of 16 slots. They are regenerated with `tools/figures_tools.py`.
 
@@ -283,7 +283,7 @@ The screenshots in this section are from a text-to-SQL run on BIRD databases: Qw
 
 On the timeline, under "rollouts running". Two bands share the time axis:
 
-- **Green, bottom band**: calls running. Its scale ends at the pool size (dashed line, labelled "16 slots" here) when the code declared one with `set_tool_limit()`, so a band that touches the line is a full pool. Without a declared size it is scaled to its own maximum.
+- **Green, bottom band**: calls running. Its scale ends at the pool size (dashed line, labelled "16 slots" here) when one is known (a semaphore the calls hold, or a size the code declared), so a band that touches the line is a full pool. Without a declared size it is scaled to its own maximum.
 - **Red, above it**: calls waiting for a slot, on its own scale. The label at the top of the lane gives the largest number seen ("up to 255 calls"). The two bands do not share a scale because waiting can be many times the pool size, and on one scale the running band would be a few pixels high.
 - **Strip along the top**: a call that takes every slot (it passed `slots` equal to the pool size). Hatched while it collects the slots, solid while it runs with all of them. No other call can start during either part.
 
@@ -342,7 +342,7 @@ The chart opens on the drilldown window. Drag to zoom, use the wheel or the − 
 
 ## About this run
 
-At the bottom: the written intro and notes if any, the run's non-default configuration and the `vllm serve` command line. Paths, host names and the user name are removed when the bundle is built.
+At the bottom: the written intro and notes if any, the run's non-default configuration and the `vllm serve` command line. When the bundle is built, absolute paths, the host name and the user name inside paths are taken out of every string, the configuration is cut down to numbers, booleans and a short list of text settings, and secret-looking `vllm serve` flags are redacted. It is a filter for the common cases: read a bundle before publishing it.
 
 ## Glossary
 
