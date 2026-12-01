@@ -98,8 +98,9 @@ try:
                     for key in page.locator('#tool-pane button[data-key]').all():
                         key.click(); page.wait_for_timeout(500)
                         page.locator("#drill").screenshot(path=str(out / f"tools-cpu-{key.inner_text().strip().replace(' ', '_')}.png"))
-                    page.click('#tool-pane button[data-all="1"]'); page.wait_for_timeout(500)
-                    page.locator("#drill").screenshot(path=str(out / "tools-cpu-whole.png"))
+                    if page.locator('#tool-pane button[data-all="1"]').count():   # absent when py-spy did not run
+                        page.click('#tool-pane button[data-all="1"]'); page.wait_for_timeout(500)
+                        page.locator("#drill").screenshot(path=str(out / "tools-cpu-whole.png"))
                 if k == "calls":
                     print("rows:", page.locator("#tool-pane tbody tr").count(), "| first:", page.locator("#tool-pane tbody tr").first.inner_text()[:200].replace("\n", " ").replace("\t", " | "))
                     print("paging:", page.locator("#tc-range").inner_text(), "| sort ms:", page.evaluate("window.__toolSortMs"))
