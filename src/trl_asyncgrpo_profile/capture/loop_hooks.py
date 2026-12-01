@@ -127,6 +127,23 @@ class LoopHooks:
             self._ag.rec("hook_err", hook="post", err=repr(e))
         return out
 
+    async def _retry(self, coro_factory, *args, **kwargs):
+        # TRL retries transport errors inside this helper, so a dropped connection never reaches the request hooks:
+        # record every failed attempt here, with its time, so the profile can show them
+        label = args[0] if args else kwargs.get("label")
+
+        async def attempt():
+            try:
+                return await coro_factory()
+            except Exception as e:
+                try:
+                    self._ag.rec("http_err", t=time.time(), label=label, err=type(e).__name__, ro=_rollout_of.get(), g=_group_of.get())
+                except Exception:
+                    self._ag.errors += 1
+                raise
+
+        return await super()._retry(attempt, *args, **kwargs)
+
     async def _execute_tool_calls(self, tool_calls, tool_dict):
         # Stock tool calling: time every tool by wrapping the callables. Calls of one turn run one after the other,
         # so a call counts as waiting from the end of the previous one (or from now) until its function starts.

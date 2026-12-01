@@ -181,12 +181,15 @@ def patch(path, pairs):
 patch("timeline.js", [
     ('''  rows.push({ id: "rollout", label: "rollouts running", h: 72, kind: "rollout" });''',
      '''  rows.push({ id: "rollout", label: "rollouts running", h: 72, kind: "rollout" });
-  if (R.tl && R.series.tools) rows.push({ id: "tools", label: "tool calls", h: 70, kind: "tools" });'''),
+  if (R.tl && R.series.tools) rows.push({ id: "tools", label: "tool calls", h: 70, kind: "tools" });
+  if (R.http_errors?.rows?.length) rows.push({ id: "httperr", label: "failed requests", h: 16, kind: "httperr" });'''),
     ('''    } else if (r.kind === "series") drawArea(ctx, X, r.arr, r, v0, v1, cssv(r.c));''',
      '''    } else if (r.kind === "tools") drawToolsLane(ctx, X, r, v0, v1, clipL, w);
+    else if (r.kind === "httperr") drawHttpErrLane(ctx, X, r, v0, v1);
     else if (r.kind === "series") drawArea(ctx, X, r.arr, r, v0, v1, cssv(r.c));'''),
     ('''  if (r.kind === "rollout") {
     const st = stateAt(t), out''', '''  if (r.kind === "tools") return toolsLaneTip(card, t, k);
+  if (r.kind === "httperr") return httpErrLaneTip(card, t);
   if (r.kind === "rollout") {
     const st = stateAt(t), out'''),
     ('''<span><i class="hat"></i>new rollouts on hold (could run, not started)</span>`''',

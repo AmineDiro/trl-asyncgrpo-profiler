@@ -9,6 +9,18 @@ def _q(v, q):
     return round(v[min(len(v) - 1, int(q * len(v)))], 3) if v else None
 
 
+def build_http_errors(rollout, T0, END):
+    """Failed HTTP attempts the rollout loop retried: [t, error index, label index] rows, or None when none recorded."""
+    recs = sorted((r for r in rollout if r["k"] == "http_err" and T0 <= r["t"] <= END), key=lambda r: r["t"])
+    if not recs:
+        return None, None
+    errs = sorted({r["err"] for r in recs})
+    labels = sorted({str(r.get("label")) for r in recs})
+    rows = [[round(r["t"] - T0, 3), errs.index(r["err"]), labels.index(str(r.get("label")))] for r in recs]
+    by = collections.Counter(f'{r["err"]} ({r.get("label")})' for r in recs)
+    return {"errors": errs, "labels": labels, "rows": rows}, {"count": len(recs), "by_kind": dict(by)}
+
+
 def build_tools(rollout, req_done, T0, END, ts):
     """
     rollout: records of rollout.jsonl. req_done: request id -> its `req` record. ts: absolute sample times of the series.

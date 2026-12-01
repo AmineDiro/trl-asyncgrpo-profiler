@@ -462,7 +462,9 @@ def build_run(RAW, NAME, warmup_steps=5):
         queue["token_allowance_left"].append(q["allowance"] - q["produced_tokens"])
     series["queue"] = queue
 
-    from .tools import build_tools
+    from .tools import build_http_errors, build_tools
+
+    http_errors, http_summ = build_http_errors(rollout, T0, END)
 
     tools, rollouts, tool_series, tool_summ = build_tools(rollout, done, T0, END, ts)
     if tool_series:
@@ -838,7 +840,7 @@ def build_run(RAW, NAME, warmup_steps=5):
     meta["host"] = {k: job.get(k) for k in ("cpus", "mem_mb", "ngpu", "api_servers")}
 
     meta["tool_frames"] = tool_frames
-    run = {"tools": tools, "rollouts": rollouts, "meta": meta, "health_probes": health_probes, "health_probes_keepalive": health_probes_keepalive, "spans": spans, "requests": requests, "steps": steps, "series": series, "flames": flames, "kernels": kernels}
+    run = {"http_errors": http_errors, "tools": tools, "rollouts": rollouts, "meta": meta, "health_probes": health_probes, "health_probes_keepalive": health_probes_keepalive, "spans": spans, "requests": requests, "steps": steps, "series": series, "flames": flames, "kernels": kernels}
 
     # ---------------------------------------------------------------------------------------------------------------------
     # Summary
@@ -907,6 +909,8 @@ def build_run(RAW, NAME, warmup_steps=5):
 
 
     summ["series_null_frac"] = {k: v for k, v in _null_frac({k: v for k, v in series.items() if k != "t"}).items()}
+    if http_summ:
+        summ["http_errors"] = http_summ
     if tool_summ:
         summ["tools"] = tool_summ
     meta["summary"] = summ

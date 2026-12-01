@@ -283,3 +283,19 @@ function toolFinding(S) {
   const h = sh.wait >= sh.run ? `Rollouts spend ${pct(sh.wait)} of their time waiting for a tool slot` : `Rollouts spend ${pct(sh.run)} of their time running tools`;
   return [v, { h, p: `Of each rollout's wall time in this window, ${pct(sh.gen)} is generation, ${pct(sh.wait, 1)} is waiting for a tool slot and ${pct(sh.run, 1)} is tools running.${lim} A rollout that waits on a tool holds its place among the running rollouts without generating.`, go: { node: "rollout", tab: "tools" }, btn: "Show the tool calls" }];
 }
+
+// ---------------------------------------------------------------- failed HTTP attempts the rollout loop retried
+// R.http_errors.rows: [t, error index, label index]. Drawn as red ticks on their own thin lane.
+function drawHttpErrLane(ctx, X, r, v0, v1) {
+  const H = R.http_errors; if (!H) return;
+  ctx.fillStyle = cssv("--heat3");
+  for (const [t] of H.rows) if (t >= v0 && t <= v1) ctx.fillRect(X(t) - 0.75, r.y + 2, 1.5, r.h - 4);
+}
+function httpErrLaneTip(card, t) {
+  const H = R.http_errors; if (!H) return "";
+  const dt = Math.max(1, (VIEW[1] - VIEW[0]) / 200), by = {};
+  for (const [x, e, l] of H.rows) if (Math.abs(x - t) <= dt) { const k = `${H.errors[e]} on ${H.labels[l]}`; by[k] = (by[k] || 0) + 1; }
+  const ks = Object.keys(by);
+  if (!ks.length) return card(cssv("--soft"), "no failed request here", `Each red tick is one HTTP attempt to vLLM that failed and was retried by the rollout worker. ${fmtN(H.rows.length)} in this run.`);
+  return card(cssv("--heat3"), `${ks.reduce((a, k) => a + by[k], 0)} failed attempts within ${fmtS(dt)}`, ks.map((k) => `${by[k]} × ${esc(k)}`).join("<br>") + "<br>The worker retried them. A burst of disconnects right after rollouts sat idle (a tool call, or new rollouts on hold) is the server closing idle keep-alive connections.");
+}
