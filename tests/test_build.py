@@ -1,0 +1,178 @@
+"""
+The builder, the capture directory and the loop-class probe on small capture directories written by the tests: no GPU,
+no TRL, no server. Needs numpy (the bundle writer).
+
+    uv run --no-project --with pytest --with numpy pytest -q tests/test_build.py      (or: sbatch tests/unit.sbatch)
+"""
+
+import gzip
+import json
+import os
+import zipfile
+
+import pytest
+
+from trl_asyncgrpo_profile.build import bundle
+from trl_asyncgrpo_profile.build.legacy import BuildError, build_run, public_config
+from trl_asyncgrpo_profile.bundlefile import check_bundle
+from trl_asyncgrpo_profile.capture.compat import LOOP_METHODS
+from trl_asyncgrpo_profile.capture.loop_hooks import profiled_class
+from trl_asyncgrpo_profile.capture.spanlog import SpanLog, claim_dir
+
+
+T = 1_800_000_000.0
+
+
+def write_capture(path, steps=3, extra_rollout=()):
+    """A capture directory with what trainer rank 0 writes for `steps` steps: one whole `sync` span at the start of
+    training and, for every step, the spans of the step and the parts of its weight sync."""
+    os.makedirs(path, exist_ok=True)
+    recs = [{"k": "pid", "pid": 1, "ppid": 0}, {"k": "span", "lane": "trainer_r0", "name": "sync", "t0": T, "t1": T + 0.5, "step": 0, "attrs": None}]
+    for s in range(1, steps + 1):
+        a = T + s * 10
+        for name, t0, t1 in (("fetch", a, a + 1), ("forward", a + 1, a + 3), ("backward", a + 3, a + 6), ("optimizer", a + 6, a + 6.5),
+                             ("sync_pause", a + 6.5, a + 7), ("sync_transfer", a + 7, a + 8), ("sync_resume", a + 8, a + 8.2),
+                             ("step", a, a + 9)):  # fmt: skip
+            recs.append({"k": "span", "lane": "trainer_r0", "name": name, "t0": t0, "t1": t1, "step": s, "attrs": None})
+    recs.append({"k": "overhead", "cost_s": 0.01, "records": len(recs), "hook_errors": 0})
+    with open(os.path.join(path, "trainer_r0.jsonl"), "w") as f:
+        f.write("\n".join(json.dumps(r) for r in recs) + "\n")
+    if extra_rollout:
+        with open(os.path.join(path, "rollout.jsonl"), "w") as f:
+            f.write("\n".join(json.dumps(r) for r in extra_rollout) + "\n")
+    return str(path)
+
+
+def entries(path):
+    """Every JSON entry of a bundle, parsed: fails if one is not valid JSON."""
+    with zipfile.ZipFile(path) as z:
+        return {n: json.loads(z.read(n)) for n in z.namelist() if n.endswith(".json")}
+
+
+def test_every_weight_sync_gets_a_whole_span(tmp_path):
+    run, _ = build_run(write_capture(tmp_path / "run"), "run")
+    syncs = [s for s in run["spans"] if s["name"] == "sync"]
+    assert [s["step"] for s in syncs] == [0, 1, 2, 3]
+    assert [round(s["t1"] - s["t0"], 1) for s in syncs] == [0.5, 1.7, 1.7, 1.7]  # pause start to resume end
+    assert [bool((s.get("attrs") or {}).get("derived")) for s in syncs] == [False, True, True, True]
+    assert run["build_problems"] == {}
+
+
+def test_a_capture_with_no_rank_0_span_is_a_clear_error(tmp_path):
+    os.makedirs(tmp_path / "empty")
+    (tmp_path / "empty" / "trainer_r0.jsonl").write_text(json.dumps({"k": "pid", "pid": 1, "ppid": 0}) + "\n")
+    with pytest.raises(BuildError, match="no span from trainer rank 0"):
+        build_run(str(tmp_path / "empty"), "empty")
+
+
+def test_a_broken_section_does_not_lose_the_bundle(tmp_path):
+    raw = write_capture(tmp_path / "run", extra_rollout=[{"k": "tool", "name": "t", "tq": T + 11}])  # a tool record cut short
+    with gzip.open(os.path.join(raw, "torch_trace_r0.json.gz"), "wt") as f:
+        f.write('{"traceEvents": [{"ph": "X", "name": "aten::add", "ts": 1')  # truncated trace
+    with open(os.path.join(raw, "flame_trainer_r0.txt"), "w") as f:
+        f.write("main;step not-a-number\n")
+    path, manifest, _ = bundle.build_bundle(raw, str(tmp_path / "run.agprof"))
+    problems = manifest["capture"]["build_problems"]
+    assert set(problems) == {"kernels", "flames", "tools"}, problems
+    assert manifest["summary"]["steps"] == 3
+    reported = check_bundle(path)[0]  # `agprof check` names the missing parts, and nothing else is wrong
+    assert len(reported) == 3 and all("failed to build" in r for r in reported), reported
+    assert len(entries(path)) >= 3
+
+
+def test_bundle_text_is_scrubbed_by_value_and_stays_valid_json(tmp_path, monkeypatch):
+    monkeypatch.setenv("USER", "sam")
+    assert bundle.scrub("samples_min") == "samples_min" and bundle.scrub("the same sample") == "the same sample"
+    assert bundle.scrub("/home/sam/db/x.sqlite") == "<path>" and bundle.scrub("hub://datasets/sam/x") == "hub://datasets/user/x"
+    assert bundle.scrub("POST /v1/completions on ip-10-1-2-3") == "POST /v1/completions on node"
+    nasty = 'SELECT "/scratch/sam/a\\" FROM t; -- /fsx/sam/db'
+    cleaned = bundle.clean({"samples_min": 3.5, "q": nasty, "nan": float("nan"), "rows": [nasty]})
+    assert cleaned == {"samples_min": 3.5, "q": 'SELECT "<path>" FROM t; -- <path>', "nan": None, "rows": ['SELECT "<path>" FROM t; -- <path>']}
+    assert json.loads(bundle.dumps({"q": nasty})) == {"q": 'SELECT "<path>" FROM t; -- <path>'}
+
+    tool = {"k": "tool", "name": "execute_sql", "tq": T + 11, "t0": T + 11.5, "t1": T + 12, "ok": True, "ro": 0, "g": 0, "turn": 1,
+            "a": {"q": nasty, "samples_min": 1}}  # fmt: skip
+    rollout = {"k": "rollout", "id": 0, "g": 0, "t0": T + 10, "t1": T + 13, "reqs": [], "ok": True}
+    raw = write_capture(tmp_path / "run", extra_rollout=[tool, rollout])
+    with open(os.path.join(raw, "vllm_args.txt"), "w") as f:
+        f.write("vllm serve some/model --port 8000 --api-key s3cr3t --hf-token=hf_abc --dtype bfloat16")
+    with open(os.path.join(raw, "capture.json"), "w") as f:
+        json.dump({"model": "some/model", "dataset": None, "hooks": {}, "config_non_default": {
+            "learning_rate": 1e-5, "optim": "adamw_torch", "hub_token": "hf_abc", "run_name": "sam-run", "logging_dir": "/fsx/sam/logs",
+            "trackio_space_id": "sam/space", "vllm_server_base_url": "http://ip-10-1-2-3:8000", "bf16": True,
+            "model_init_kwargs": {"dtype": "bfloat16", "cache_dir": "/fsx/sam/hub"}}}, f)  # fmt: skip
+    path, manifest, _ = bundle.build_bundle(raw, str(tmp_path / "run.agprof"))
+    files = entries(path)  # every entry parses
+    text = json.dumps(files)
+    for secret in ("s3cr3t", "hf_abc", "sam-run", "sam/space", "/fsx/", "/scratch/", "ip-10-1-2-3"):
+        assert secret not in text, secret
+    config = manifest["meta"]["config"]
+    assert config["learning_rate"] == 1e-5 and config["optim"] == "adamw_torch" and config["bf16"] is True
+    assert config["model_init_kwargs"] == {"dtype": "bfloat16"}
+    assert config["vllm_serve"] == "vllm serve some/model --api-key <redacted> --hf-token <redacted> --dtype bfloat16"
+    assert files["extra/tools.json"]["attrs"] == [{"q": 'SELECT "<path>" FROM t; -- <path>', "samples_min": 1}]
+    assert manifest["meta"]["model"] == "some/model" and manifest["meta"]["dataset"] is None  # no made-up defaults
+
+
+def test_public_config_keeps_numbers_and_listed_text_only():
+    assert public_config({"a": 1, "b": "x", "optim": "adamw", "report_to": ["trackio"], "tags": ["me"], "d": {"dtype": "bf16", "p": "/x"}, "n": None}) == {
+        "a": 1, "optim": "adamw", "report_to": ["trackio"], "d": {"dtype": "bf16"}, "n": None}  # fmt: skip
+
+
+# -------------------------------------------------------------------------------------------- capture directory
+def test_a_directory_that_holds_another_run_is_never_reused(tmp_path):
+    out = str(tmp_path / "prof")
+    assert claim_dir(out, "run-a") == out
+    assert claim_dir(out, "run-a") == out  # the other ranks and a second look of the same run
+    log = SpanLog(out, "trainer_r0")
+    log.rec("span", name="step")
+    log.close()
+    assert claim_dir(out, "run-b") == out + ".1"  # a second run, or the same job after a requeue
+    assert claim_dir(out, "run-b") == out + ".1"
+    assert claim_dir(out, "run-c") == out + ".2"
+    assert claim_dir(out, "run-a") == out
+    assert sum(1 for _ in open(os.path.join(out, "trainer_r0.jsonl"))) == 3  # pid, span, overhead: nothing appended
+
+
+def test_a_capture_made_before_run_ids_is_not_reused_and_other_files_do_not_count(tmp_path):
+    old = write_capture(tmp_path / "old")
+    assert claim_dir(old, "run-a") == old + ".1"
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    (staged / "vllm.log").write_text("the launcher put its server log here before training started")
+    assert claim_dir(str(staged), "run-a") == str(staged)
+
+
+def test_span_log_starts_a_new_file(tmp_path):
+    for _ in range(2):
+        log = SpanLog(str(tmp_path), "rollout")
+        log.close()
+    assert [json.loads(line)["k"] for line in open(tmp_path / "rollout.jsonl")] == ["pid", "overhead"]
+
+
+# ------------------------------------------------------------------------------------------------ loop probe
+class RenamedLoop:
+    """A loop class from a TRL where `_retry` and `generate_one_turn` no longer exist under those names."""
+
+    async def generate_one(self, prompt, tools, group_id=0, new_argument=None):
+        return prompt, tools, group_id, new_argument
+
+    async def _post(self, path, payload):
+        return {}
+
+    async def _execute_tool_calls(self, tool_calls, tool_dict):
+        return []
+
+    async def _score_group(self, group):
+        return []
+
+    def _push_metrics(self, values):
+        return None
+
+
+def test_loop_methods_are_probed_on_the_users_class(tmp_path):
+    cls = profiled_class(RenamedLoop, None)
+    assert cls.__mro__[2] is RenamedLoop and set(cls._agprof_methods) == set(LOOP_METHODS)
+    assert cls._agprof_methods["retries"] == "missing: _retry"
+    assert cls._agprof_methods["requests"] == "missing: generate_one_turn"
+    assert all(cls._agprof_methods[k] == "ok" for k in ("requests_post", "tools", "score", "backpressure"))
