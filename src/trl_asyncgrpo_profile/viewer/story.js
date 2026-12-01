@@ -201,6 +201,13 @@ async function boot() {
   }
   ALLRUNS = [...local, ...ALLRUNS];
   let file = params.get("run") || ALLRUNS[0]?.file;
+  // ?run= can name any URL, and a bundle is drawn as part of this page: one from another origin is opened only if the
+  // reader agrees
+  if (file && !file.startsWith("local:") && !ALLRUNS.some((r) => r.file === file)) {
+    let origin = null;
+    try { origin = new URL(file, location.href).origin; } catch (e) {}
+    if (origin !== location.origin && !confirm("This link opens a profile from another site:\n" + file + "\n\nOpen it?")) file = ALLRUNS[0]?.file;
+  }
   if (file?.startsWith("local:") && !BUNDLES.has(file)) file = ALLRUNS[0]?.file;   // a local run this browser no longer has
   if (!file) return showEmpty();
   await showRun(file);

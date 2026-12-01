@@ -235,4 +235,7 @@ patch("index.html", [
 .trow span { white-space: nowrap; } .trow { display: grid; grid-template-columns: 300px 1fr; gap: 10px; align-items: center; padding: 3px 0; cursor: pointer; } .trow:hover { background: var(--soft); }
 /* run index */"""),
 ])
+# fixes made in this repository that the prototype does not have yet
+patch("story.js", [('  let file = params.get("run") || ALLRUNS[0]?.file;\n', '  let file = params.get("run") || ALLRUNS[0]?.file;\n  // ?run= can name any URL, and a bundle is drawn as part of this page: one from another origin is opened only if the\n  // reader agrees\n  if (file && !file.startsWith("local:") && !ALLRUNS.some((r) => r.file === file)) {\n    let origin = null;\n    try { origin = new URL(file, location.href).origin; } catch (e) {}\n    if (origin !== location.origin && !confirm("This link opens a profile from another site:\\n" + file + "\\n\\nOpen it?")) file = ALLRUNS[0]?.file;\n  }\n')])
+patch("drill.js", [('desc = "FSDP2 rank. Each step:', 'desc = "Each step:')])
 print("viewer synced from", APP)

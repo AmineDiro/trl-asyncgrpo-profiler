@@ -139,7 +139,7 @@ function renderDrill() {
     T("sync", "Per step", paneSync);
     T("res", "NVLink", (p) => paneResources(p, "sync"));
   } else if (id.startsWith("trainer_r")) {
-    title = `Trainer rank ${id.slice(9)}`; desc = "FSDP2 rank. Each step: wait for a token-budget batch from the rollout queue, pack it into rows, forward + backward, optimizer step, then weight sync.";
+    title = `Trainer rank ${id.slice(9)}`; desc = "Each step: wait for a token-budget batch from the rollout queue, pack it into rows, forward + backward, optimizer step, then weight sync.";
     T("wall", "Wall-time flame", (p) => paneWall(p, id));
     T("steps", "Per step", paneSteps);
     if (R.kernels && (id === "trainer_r0")) T("gpu", "GPU kernels", paneKernels);

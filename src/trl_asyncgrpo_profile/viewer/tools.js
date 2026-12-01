@@ -169,7 +169,9 @@ function slowestRollouts(p) {
   tipify($("#tool-slow", p));
   $$("#tool-slow .trow", p).forEach((d) => (d.onclick = () => { TOOLS.ro = +d.dataset.ro; TOOLS.sub = "rollout"; paneTools(p.parentElement); }));
 }
-function tipify(root) { $$("[data-tip]", root).forEach((e) => { e.onmousemove = (ev) => showTip(ev, e.dataset.tip); e.onmouseleave = hideTip; }); }
+// data-tip holds plain text (tool names come from the bundle). The browser decodes the attribute, and showTip assigns
+// HTML, so the text is escaped again here.
+function tipify(root) { $$("[data-tip]", root).forEach((e) => { e.onmousemove = (ev) => showTip(ev, esc(e.dataset.tip)); e.onmouseleave = hideTip; }); }
 function callTip(i) {
   const { T, A } = R.tl, a = A(i), wait = T.t0[i] - T.tq[i], run = T.t1[i] - T.t0[i];
   return `${SW(toolColor(T.name[i]))}<b>${esc(T.names[T.name[i]])}</b>${a.db ? ` on <b>${esc(String(a.db))}</b>` : ""}${a.nested && a.tool ? ` <span class="muted">inside ${esc(String(a.tool))}, counted there</span>` : a.outer ? ` <span class="muted">described by a tool_span inside it, counted there</span>` : ""}<br>waited <b>${fmtS(wait)}</b> for a slot, ran <b>${fmtS(run)}</b>, ${esc(R.tl.outcome(i))}${a.slots > 1 ? ` · held ${a.slots} slots` : ""}<br><span class="mono">asked at ${fmtS(T.tq[i])}${T.ro[i] >= 0 ? ` · rollout ${T.ro[i]}` : ""}${T.turn[i] >= 0 ? ` · after turn ${T.turn[i]}` : ""}${a.rows != null ? ` · ${fmtI(a.rows)} rows` : ""}</span>${a.fp ? `<br><span class="muted mono">${esc(String(a.fp).slice(0, 140))}</span>` : ""}`;
