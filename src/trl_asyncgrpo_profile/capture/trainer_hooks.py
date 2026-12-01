@@ -231,6 +231,13 @@ def attach(trainer, log, cfg, status):
             return out
 
         replace(trainer, "_sync_weight", _sync_weight)
+        # TRL registers the per-step sync as a callback holding the bound method it read at construction, so
+        # replacing the attribute alone only catches the sync at the start of training. Point those callbacks at the
+        # wrapper too.
+        for cb in list(getattr(getattr(trainer, "callback_handler", None), "callbacks", [])):
+            fn = vars(cb).get("fn") if hasattr(cb, "__dict__") else None
+            if fn is not None and getattr(fn, "__self__", None) is trainer and getattr(fn, "__func__", None) is getattr(orig_sync, "__func__", object()):
+                replace(cb, "fn", _sync_weight)
 
     if status["sync_stream"] == "ok":
         orig_iter = trainer._streaming_iter
