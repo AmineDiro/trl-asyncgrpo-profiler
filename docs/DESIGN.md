@@ -84,7 +84,7 @@ src/trl_asyncgrpo_profile/
   bundlefile.py        read, check and annotate bundles with the standard library only
   hub.py               push / pull against a Hub dataset repo
   viewer/              static page (no build step, no framework); reader.js reads bundles
-  cli.py               agprof view | ls | check | annotate | push | pull | exec | build
+  cli.py               agprof view | ls | check | annotate | push (--repo, --space) | pull | exec | build
 examples/              a real training script and its Slurm job
 tests/                 build + viewer check on a capture, run on Slurm
 ```

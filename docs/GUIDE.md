@@ -2,7 +2,7 @@
 
 This guide goes through the viewer from top to bottom. For each part: what it shows, where the numbers come from, how to read it, and what a problem looks like there. Terms are defined in the [glossary](#glossary) at the end. Where the data is captured is in [HOOKS.md](HOOKS.md); how it is stored is in [FORMAT.md](FORMAT.md).
 
-The screenshots are from a real run: DeepSeek-R1-Distill-Qwen-1.5B, 4 GPUs (2 trainer ranks, 2 vLLM engines behind 8 API servers), 60 steps. They are regenerated with `sbatch tools/figures.sbatch`.
+The screenshots are from a real run: DeepSeek-R1-Distill-Qwen-1.5B, 4 GPUs (2 trainer ranks, 2 vLLM engines behind 8 API servers), 60 steps. They are taken in the dark theme and regenerated with `sbatch tools/figures.sbatch`.
 
 Two things hold everywhere on the page:
 
@@ -15,7 +15,7 @@ Two things hold everywhere on the page:
 
 The line under the title reads the window in one sentence: the share of time trainer rank 0 computed (forward + backward + optimizer), the share it waited for rollouts if above 3%, the share stuck in `/pause` if above 3%, and the share of generated tokens never trained on if above 5%. The chips give model, dataset, steps, wall time, number of generation requests, and versions.
 
-The **Runs** table has one row per bundle the page knows about: those next to the page (`agprof view`), and files you added (tagged *local*). Click a row to open that run. The page does not reload.
+The **Runs** table has one row per bundle the page knows about: those next to the page (`agprof view`, or a Space published with `agprof push --space`), and files you added (tagged *local*). Click a row to open that run. The page does not reload.
 
 ![Run index](../figures/runs.png)
 

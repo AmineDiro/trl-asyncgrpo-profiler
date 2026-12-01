@@ -2,7 +2,7 @@
 
     python tools/figures.py <out_dir> <bundle> [<bundle> ...]      (the first bundle by date is the one shown)
 
-Fixed viewport, light theme, each image cropped to one element. Text is rendered at device scale 2; an image that
+Fixed viewport, dark theme, each image cropped to one element. Text is rendered at device scale 2; an image that
 would be over the size limit is taken at 1.5 or 1 instead. Fails if the page logs a console error or warning, so
 figures cannot be regenerated from a broken viewer.
 """
@@ -38,6 +38,10 @@ def take(page, tmp):
     page.screenshot(path=str(tmp / "overview.png"), full_page=True, clip=dict(x=0, y=0, width=VIEWPORT["width"], height=stage["y"] + stage["height"] + 12))
     el("runs.png", "#runscard"); el("budget.png", "#budcard"); el("findings.png", "#stage")
     el("timeline.png", "#tlcard")
+    # the README's main image: the timeline zoomed to a few steps, so stages and lanes are readable
+    page.evaluate("(() => { const a = R.steps.find((s) => s.step === 20), b = R.steps.find((s) => s.step === 26); zoomTo(a.t0, b.t1); })()"); page.wait_for_timeout(700); page.mouse.move(0, 0)
+    el("timeline-hero.png", "#tlcard")
+    page.evaluate("setView(...steadyWindow(), true)"); page.wait_for_timeout(500)
     drill("trainer_r0", "Wall-time flame"); el("drill-wall.png", "#drill")
     drill("trainer_r0", "Per step"); el("drill-steps.png", "#drill")
     page.locator('#d-pick button[data-n="__gpu"]').click(); page.wait_for_timeout(500); page.mouse.move(0, 0)
@@ -57,6 +61,7 @@ def take(page, tmp):
     drill("sync", "Per step"); el("drill-sync.png", "#drill")
     drill("system"); el("drill-system.png", "#drill")
     drill("trainer_r0")
+    page.set_viewport_size({"width": 1560, "height": 900}); page.wait_for_timeout(400)   # the map needs the width, or its right column is cut
     page.click("#maptoggle"); page.wait_for_timeout(500)
     for layer, name in [("time", "map.png"), ("blocking", "map-blocking.png"), ("waste", "map-waste.png"), ("gpu", "map-gpu.png")]:
         page.click(f'#layers button[data-l="{layer}"]'); page.wait_for_timeout(400); page.mouse.move(0, 0)
@@ -72,12 +77,15 @@ try:
     with sync_playwright() as p:
         b = p.chromium.launch(executable_path=str(next(Path.home().glob(".cache/ms-playwright/chromium_headless_shell-1187/*/headless_shell"))))
         for scale in (2, 1.5, 1):
-            ctx = b.new_context(viewport=VIEWPORT, device_scale_factor=scale, color_scheme="light")
+            ctx = b.new_context(viewport=VIEWPORT, device_scale_factor=scale, color_scheme="dark")
+            # the viewer takes its theme from localStorage at boot; set it before any script runs so canvases draw dark too
+            ctx.add_init_script("try { localStorage.setItem('theme', 'dark'); document.documentElement && document.documentElement.setAttribute('data-theme', 'dark'); } catch (e) {}")
             page = ctx.new_page()
             page.on("console", lambda m: errors.append(f"[{m.type}] {m.text}") if m.type in ("error", "warning") else None)
             page.on("pageerror", lambda e: errors.append(f"[pageerror] {e}"))
             page.goto(f"http://127.0.0.1:{PORT}/"); page.wait_for_function("(window.AGPROF_SHOWN || 0) >= 1", timeout=60000)
             page.evaluate("document.fonts.ready"); page.wait_for_timeout(800)
+            if page.evaluate("document.documentElement.getAttribute('data-theme')") != "dark": errors.append("the page is not in the dark theme")
             tmp = work / str(scale); tmp.mkdir()
             take(page, tmp)
             ctx.close()
