@@ -1,0 +1,23 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "trl-asyncgrpo-profile"
+version = "0.1.0"
+description = "Profile a TRL AsyncGRPOTrainer run and see where the time goes"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["numpy", "psutil", "nvidia-ml-py"]
+
+[project.optional-dependencies]
+flames = ["py-spy"]
+
+[project.scripts]
+agprof = "trl_asyncgrpo_profile.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/trl_asyncgrpo_profile"]
+
+[tool.ruff]
+line-length = 119

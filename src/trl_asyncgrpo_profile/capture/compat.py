@@ -1,0 +1,37 @@
+"""The only place that names TRL internals. hook -> attribute paths on the object it attaches to."""
+
+TRAINER_NAMES = {
+    "fetch": ["get_batch_samples"],
+    "forward": ["compute_loss"],
+    "backward": ["accelerator.backward"],
+    "clip": ["_clip_grad_norm"],
+    "sync": ["_sync_weight"],
+    "sync_stream": ["_streaming_iter"],
+    "log": ["log"],
+    "queue": ["rollout_queue", "model_version"],
+}
+WEIGHT_TRANSFER_NAMES = {"sync_pause": "pause", "sync_transfer": "send_weights", "sync_resume": "resume"}
+LOOP_NAMES = {
+    "requests": ["generate_one", "generate_one_turn"],
+    "score": ["_score_group"],
+    "backpressure": ["_push_metrics"],
+    "gauges": ["rollout_buffer", "_concurrency", "_groups_to_score", "_kv_cap", "_rollouts_unqueued",
+               "_produced_tokens", "_token_allowance", "_tokens_per_rollout", "model_version"],  # fmt: skip
+    "stop": ["_stop_event"],
+}
+
+
+def resolves(obj, path: str) -> bool:
+    for part in path.split("."):
+        if not hasattr(obj, part):
+            return False
+        obj = getattr(obj, part)
+    return True
+
+
+def probe(obj, table) -> dict[str, str]:
+    out = {}
+    for hook, paths in table.items():
+        missing = [p for p in paths if not resolves(obj, p)]
+        out[hook] = "ok" if not missing else "missing: " + ", ".join(missing)
+    return out

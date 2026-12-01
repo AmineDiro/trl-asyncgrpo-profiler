@@ -1,0 +1,415 @@
+// ---------------------------------------------------------------- flame graph (icicle)
+function stacksToTree(stacks, rootName) {
+  const root = { name: rootName, v: 0, ch: new Map() };
+  for (const [st, n] of Object.entries(stacks)) {
+    root.v += n;
+    let cur = root;
+    for (const f of st.split(";")) {
+      if (!cur.ch.has(f)) cur.ch.set(f, { name: f, v: 0, ch: new Map() });
+      cur = cur.ch.get(f); cur.v += n;
+    }
+  }
+  const fin = (n) => { n.ch = [...n.ch.values()].sort((a, b) => b.v - a.v); n.ch.forEach(fin); return n; };
+  return fin(root);
+}
+const BLOCK_RE = /\b(wait|_wait|wait_for|acquire|sleep|select|poll|epoll_wait|recv|recv_into|readinto|recvfrom|join|_wait_for_tstate_lock|futex|pthread_cond_wait|cudaStreamSynchronize|cudaDeviceSynchronize|cudaEventSynchronize|synchronize|item)\b/;
+function frameKind(name) {
+  const fn = name.split(" (")[0];
+  if (BLOCK_RE.test(fn) || /queue\.py.*\bget\b|^get \(.*queues?\.py/.test(name)) return "block";
+  if (/torch|cuda|nccl|triton/i.test(name)) return "torch";
+  if (/vllm/.test(name)) return "vllm";
+  if (/trl\//.test(name) || /trl\b/.test(name)) return "trl";
+  if (/asyncio|aiohttp|httpx|uvicorn|zmq|selectors|socket/.test(name)) return "io";
+  if (/\.py/.test(name)) return "py";
+  return "native";
+}
+const KIND_COL = { block: "--c-wait", torch: "--c-fwd", vllm: "--c-gen", trl: "--c-opt", io: "--c-score", py: "--c-collate", native: "--c-other" };
+
+const SW = (c) => `<i style="display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;vertical-align:-1px;background:${c}"></i>`;
+const KIND_LABEL = { block: "blocking call (wait, lock, sleep, socket read, CUDA sync)", torch: "torch / CUDA", vllm: "vLLM", trl: "TRL", io: "asyncio / HTTP / IPC", py: "other Python", native: "native code" };
+class Flame {
+  constructor(canvas, root, opts = {}) {
+    this.c = canvas; this.root = root; this.zoom = root; this.opts = opts; this.rects = [];
+    canvas.onmousemove = (e) => this.hover(e);
+    canvas.onmouseleave = hideTip;
+    canvas.onclick = (e) => this.click(e);
+    this.draw();
+  }
+  path(n) { const p = []; const walk = (x, acc) => { if (x === n) { p.push(...acc, x); return true; } return x.ch.some((c) => walk(c, [...acc, x])); }; walk(this.root, []); return p; }
+  draw() {
+    const RH = 19;
+    const depth = (n) => 1 + Math.max(0, ...n.ch.filter((c) => c.v / this.zoom.v > 0.002).map(depth));
+    const anc = this.path(this.zoom);
+    const rows = Math.min(60, anc.length - 1 + depth(this.zoom));
+    const [ctx, w] = setupCanvas(this.c, rows * RH + 2);
+    ctx.fillStyle = cssv("--panel"); ctx.fillRect(0, 0, w, rows * RH + 2);
+    ctx.font = `11.5px ${cssv("--font-mono")}`; ctx.textBaseline = "middle";
+    this.rects = [];
+    const box = (n, x, y, ww, faded) => {
+      const col = this.opts.color ? this.opts.color(n) : cssv("--c-fwd");
+      ctx.fillStyle = col; ctx.globalAlpha = faded ? 0.35 : 0.85;
+      ctx.fillRect(x + 0.5, y + 0.5, Math.max(0.5, ww - 1), RH - 1); ctx.globalAlpha = 1;
+      if (this.opts.hatch && this.opts.hatch(n) && ww > 4) { ctx.save(); ctx.beginPath(); ctx.rect(x, y, ww, RH); ctx.clip(); ctx.strokeStyle = cssv("--panel"); ctx.globalAlpha = 0.5; for (let k = -RH; k < ww; k += 6) { ctx.beginPath(); ctx.moveTo(x + k, y + RH); ctx.lineTo(x + k + RH, y); ctx.stroke(); } ctx.restore(); }
+      if (ww > 30) { ctx.fillStyle = cssv("--ink"); const lbl = this.opts.label ? this.opts.label(n) : n.name; const maxc = Math.floor((ww - 6) / 7); ctx.fillText(lbl.length > maxc ? lbl.slice(0, Math.max(0, maxc - 1)) + "…" : lbl, x + 4, y + RH / 2 + 1); }
+      this.rects.push({ n, x, y, w: ww, h: RH });
+    };
+    anc.slice(0, -1).forEach((a, i) => box(a, 0, i * RH, w, true));
+    const lay = (n, x, y, ww, d) => {
+      if (d >= rows) return;
+      box(n, x, y, ww, false);
+      let cx = x;
+      for (const c of n.ch) { const cw = (ww * c.v) / n.v; if (cw >= 1) lay(c, cx, y + RH, cw, d + 1); cx += cw; }
+    };
+    lay(this.zoom, 0, (anc.length - 1) * RH, w, anc.length - 1);
+    this.opts.onZoom && this.opts.onZoom(anc, this);
+  }
+  hit(e) { const b = this.c.getBoundingClientRect(); const x = e.clientX - b.left, y = e.clientY - b.top; for (let i = this.rects.length - 1; i >= 0; i--) { const r = this.rects[i]; if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) return r.n; } return null; }
+  hover(e) {
+    const n = this.hit(e); if (!n) return hideTip();
+    const par = this.path(n).slice(-2)[0];
+    const fv = this.opts.fmt || ((v) => fmtN(v));
+    const col = this.opts.color ? this.opts.color(n) : cssv("--c-fwd"), kind = this.opts.kind ? this.opts.kind(n) : "";
+    showTip(e, `${SW(col)}<b>${esc(this.opts.label ? this.opts.label(n) : n.name)}</b>${kind ? `<br><span class="muted">${esc(kind)}</span>` : ""}${this.opts.desc ? "<br>" + this.opts.desc(n) : ""}<br><span class="mono">${fv(n.v)} · ${pct(n.v / this.root.v, 1)} of total${par && par !== n ? " · " + pct(n.v / par.v, 1) + " of parent" : ""}</span>`);
+  }
+  click(e) { const n = this.hit(e); if (!n) return; this.zoom = n === this.zoom ? (this.path(n).slice(-2)[0] || this.root) : n; this.draw(); }
+}
+function crumbs(elc, anc, fl) {
+  elc.innerHTML = anc.map((a, i) => (i < anc.length - 1 ? `<a data-i="${i}">${esc(trimFrame(a.name))}</a> ›` : `<span>${esc(trimFrame(a.name))}</span>`)).join(" ");
+  $$("a", elc).forEach((a) => (a.onclick = () => { fl.zoom = anc[+a.dataset.i]; fl.draw(); }));
+}
+function trimFrame(n) { return n.length > 60 ? n.slice(0, 57) + "…" : n; }
+
+// wall-time tree for a node over the window
+function wallTree(node, S) {
+  const mk = (name, v, ch = []) => ({ name, v, ch: ch.filter((c) => c.v > 0) });
+  if (node.startsWith("trainer_r")) {
+    const b = S.nodes[node].b;
+    const sync = mk("weight sync", 0, ["sync_pause", "sync_transfer", "sync_resume", "sync"].map((k) => mk(k, b[k] || 0)));
+    sync.v = sync.ch.reduce((a, c) => a + c.v, 0);
+    const comp = mk("compute", 0, ["forward", "backward", "optimizer"].map((k) => mk(k, b[k] || 0)));
+    comp.v = comp.ch.reduce((a, c) => a + c.v, 0);
+    const kids = [mk("wait_data", b.wait_data || 0), mk("collate", b.collate || 0), comp, sync, mk("log", b.log || 0), mk("other", b.other || 0)];
+    return mk(`trainer rank ${node.slice(9)}`, S.dur, kids);
+  }
+  if (node.startsWith("vllm_")) { const b = S.nodes[node].b; return mk(`vLLM ${node.slice(5)}`, S.dur, ["generating", "paused", "idle"].map((k) => mk(k, b[k]))); }
+  if (node === "rollout") { const b = S.nodes.rollout.b; return mk("rollout worker", S.dur, [mk("generating", Math.max(0, S.dur - b.backpressure - b.score_block)), mk("backpressure", b.backpressure), mk("score_block", b.score_block)]); }
+  if (node === "system") {
+    const r = mk("all lanes (lane-seconds)", 0, R.trainers.concat(R.vllms, ["rollout"]).map((n) => wallTree(n, S)));
+    r.v = r.ch.reduce((a, c) => a + c.v, 0);
+    return r;
+  }
+  return mk(node, S.dur);
+}
+function wallColor(n) {
+  const k = { "weight sync": "sync", compute: "forward" }[n.name] || n.name;
+  if (STAGES[k]) return stageColor(k);
+  return cssv("--c-collate");
+}
+
+// ---------------------------------------------------------------- drilldown
+const DRILL = { tab: null };
+function select(id) {
+  selNode = id;
+  for (const k in MAP.nodes) MAP.nodes[k].g.classList.toggle("sel", k === id);
+  DRILL.tab = null;
+  renderDrill();
+}
+function setLayer(l) {
+  layer = l;
+  $$("#layers button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.l === l)));
+  updateMap(STATS); drawLanes();
+  if (playT != null) drawReplay(playT);
+}
+function flameKeys(node) {
+  const F = R.flames || {};
+  if (node === "rollout") return Object.keys(F).filter((k) => k.startsWith("rollout"));
+  if (node.startsWith("trainer_r")) return Object.keys(F).filter((k) => k === node);
+  if (node.startsWith("vllm_")) return Object.keys(F).filter((k) => k.startsWith("vllm") && k.endsWith("_" + node.slice(5)));
+  return [];
+}
+function renderDrill() {
+  if (!selNode || !STATS) return;
+  const S = STATS, id = selNode;
+  $("#drill").hidden = false;
+  const tabs = [];
+  const T = (k, label, fn) => tabs.push({ k, label, fn });
+  let title, desc;
+  if (id === "sync") {
+    title = "Weight sync"; desc = "After each optimizer step the trainer pauses every vLLM server, streams the new weights over NCCL, then resumes generation.";
+    T("sync", "Per step", paneSync);
+    T("res", "NVLink", (p) => paneResources(p, "sync"));
+  } else if (id.startsWith("trainer_r")) {
+    title = `Trainer rank ${id.slice(9)}`; desc = "FSDP2 rank. Each step: wait for a token-budget batch from the rollout queue, pack it into rows, forward + backward, optimizer step, then weight sync.";
+    T("wall", "Wall-time flame", (p) => paneWall(p, id));
+    T("steps", "Per step", paneSteps);
+    if (R.kernels && (id === "trainer_r0")) T("gpu", "GPU kernels", paneKernels);
+    for (const k of flameKeys(id)) T("cpu:" + k, "CPU stacks", (p) => paneCpu(p, k));
+    T("res", "Resources", (p) => paneResources(p, id));
+  } else if (id.startsWith("vllm_")) {
+    title = `vLLM server ${id.slice(5)}`; desc = "OpenAI-compatible vLLM server. Takes completion requests from the rollout worker, pauses during weight sync.";
+    T("wall", "Wall-time flame", (p) => paneWall(p, id));
+    T("load", "Load", (p) => paneVllmLoad(p, id));
+    T("req", "Requests", (p) => paneRequests(p, +id.slice(5)));
+    for (const k of flameKeys(id)) T("cpu:" + k, `CPU: ${k.replace(/_\d+$/, "").replace("vllm_", "")}`, (p) => paneCpu(p, k));
+    T("res", "Resources", (p) => paneResources(p, id));
+  } else if (id === "rollout") {
+    title = "Rollout worker"; desc = "Spawned child process running an asyncio loop: sends prompts to vLLM, gathers groups, computes rewards and advantages, drops stale samples, pushes to the queue.";
+    T("req", "Requests", (p) => paneRequests(p, null));
+    T("wall", "Wall-time flame", (p) => paneWall(p, id));
+    for (const k of flameKeys(id)) T("cpu:" + k, "CPU stacks", (p) => paneCpu(p, k));
+    T("res", "Resources", (p) => paneResources(p, id));
+  } else if (id === "queue") {
+    title = "Rollout queue"; desc = "Multiprocessing queue between the rollout child and trainer rank 0. Depth near zero while the trainer waits means generation is the limit.";
+    T("q", "Depth and staleness", paneQueue);
+  } else if (id === "system") {
+    title = "Whole system"; desc = "Every lane's wall time in the window, side by side. Click a block to zoom in.";
+    T("wall", "Wall-time flame", (p) => paneWall(p, "system"));
+  }
+  $("#d-eyebrow").textContent = `drilldown · window ${fmtS(S.w0)} → ${fmtS(S.w1)}`;
+  $("#d-title").textContent = title; $("#d-desc").textContent = desc;
+  if (!DRILL.tab || !tabs.find((t) => t.k === DRILL.tab)) DRILL.tab = tabs[0].k;
+  $("#d-tabs").innerHTML = tabs.map((t) => `<button role="tab" data-k="${t.k}" aria-selected="${t.k === DRILL.tab}">${t.label}</button>`).join("") + `<button role="tab" data-k="__sys" style="margin-left:auto">Whole system ›</button>`;
+  $$("#d-tabs button").forEach((b) => (b.onclick = () => { if (b.dataset.k === "__sys") return select("system"); DRILL.tab = b.dataset.k; renderDrill(); }));
+  const pane = $("#d-pane"); pane.innerHTML = "";
+  tabs.find((t) => t.k === DRILL.tab).fn(pane);
+}
+function paneWall(p, id) {
+  p.innerHTML = `<div class="crumbs"></div><canvas class="flame"></canvas><p class="small">Width = wall time in the window. Red blocks are time spent blocked on another component. Click to zoom, click the top bar to zoom out.</p>`;
+  new Flame($("canvas", p), wallTree(id, STATS), { color: wallColor, fmt: fmtS, onZoom: (a, f) => crumbs($(".crumbs", p), a, f), label: (n) => (STAGES[n.name] ? stageLabel(n.name) : n.name), hatch: (n) => STAGES[n.name]?.blocked, kind: (n) => (STAGES[n.name]?.blocked ? "blocked on another component" : (typeof WHAT !== "undefined" && WHAT[n.name]) || "") });
+}
+function paneCpu(p, key) {
+  const F = R.flames[key];
+  const tot = Object.values(F.stacks).reduce((a, b) => a + b, 0);
+  p.innerHTML = `<div class="small">py-spy, ${fmtN(tot)} samples at ${F.rate_hz} Hz over ${fmtS(F.window[1] - F.window[0])} (t = ${fmtS(F.window[0])} → ${fmtS(F.window[1])}) of <b>${esc(key)}</b>. Hatched red frames are blocking calls (waits, locks, sleeps, socket reads, CUDA syncs).</div>
+  <div class="crumbs"></div><canvas class="flame"></canvas>
+  <div class="legend" style="border:0;padding:0">${Object.entries(KIND_COL).map(([k, c]) => `<span><i style="background:var(${c})"></i>${{ block: "blocking", torch: "torch / CUDA", vllm: "vLLM", trl: "TRL", io: "asyncio / HTTP / IPC", py: "other Python", native: "native" }[k]}</span>`).join("")}</div>
+  <h4 style="margin:8px 0 0;font-size:14px">Top self time</h4><div class="selftop"></div>`;
+  const root = stacksToTree(F.stacks, key);
+  new Flame($("canvas", p), root, { color: (n) => cssv(KIND_COL[frameKind(n.name)]), hatch: (n) => frameKind(n.name) === "block", kind: (n) => KIND_LABEL[frameKind(n.name)], fmt: (v) => `${fmtN(v)} samples (${fmtS(v / F.rate_hz)})`, onZoom: (a, f) => crumbs($(".crumbs", p), a, f) });
+  // self time table
+  const self = new Map();
+  for (const [st, n] of Object.entries(F.stacks)) { const f = st.split(";").pop(); self.set(f, (self.get(f) || 0) + n); }
+  const top = [...self.entries()].sort((a, b) => b[1] - a[1]).slice(0, 12);
+  $(".selftop", p).innerHTML = `<table><tr><th>frame</th><th>kind</th><th class="n">share</th></tr>${top.map(([f, n]) => `<tr><td class="mono" style="font-size:12px;word-break:break-all">${esc(f)}</td><td>${frameKind(f)}</td><td class="n">${pct(n / tot, 1)}</td></tr>`).join("")}</table>`;
+}
+function paneKernels(p) {
+  const K = R.kernels;
+  const cats = Object.entries(K.by_category).sort((a, b) => b[1] - a[1]);
+  const tot = cats.reduce((a, c) => a + c[1], 0);
+  const CC = { gemm: "--c-fwd", attention: "--c-bwd", nccl: "--c-xfer", elementwise: "--c-score", optimizer: "--c-opt", memcpy: "--c-gen", other: "--c-collate", idle: "--c-idle" };
+  p.innerHTML = `<div class="small">torch.profiler on rank 0, steps ${K.steps?.join("–")} (t = ${fmtS(K.window[0])} → ${fmtS(K.window[1])}). Idle = GPU stream had nothing running.</div>
+  <div class="why" style="border:0;padding:0"><div class="w sev0"><div class="bars" style="height:14px">${cats.map(([k, v]) => `<span style="width:${(100 * v) / tot}%;background:var(${CC[k] || "--c-other"})" title="${k} ${pct(v / tot)}"></span>`).join("")}</div><div class="bl">${cats.map(([k, v]) => `<span><i style="display:inline-block;width:8px;height:8px;border-radius:2px;background:var(${CC[k] || "--c-other"});margin-right:4px"></i>${k} ${pct(v / tot)} (${fmtS(v / 1000)})</span>`).join("")}</div></div></div>
+  <canvas class="ktl" style="width:100%;height:34px;display:block"></canvas>
+  ${K.stacks && Object.keys(K.stacks).length ? `<h4 style="margin:6px 0 0;font-size:14px">GPU time by module</h4><div class="crumbs"></div><canvas class="flame"></canvas>` : ""}
+  <h4 style="margin:6px 0 0;font-size:14px">Top kernels</h4><div class="ktop"></div>`;
+  if (K.timeline?.length) {
+    const c = $(".ktl", p); const [ctx, w, h] = setupCanvas(c, 34);
+    const a = K.window[0], b = K.window[1];
+    ctx.fillStyle = cssv("--c-idle"); ctx.fillRect(0, 4, w, 20);
+    for (const [t0, t1, cat] of K.timeline) { ctx.fillStyle = cssv(CC[cat] || "--c-other"); ctx.fillRect(((t0 - a) / (b - a)) * w, 4, Math.max(0.5, ((t1 - t0) / (b - a)) * w), 20); }
+    ctx.fillStyle = cssv("--muted"); ctx.font = `10.5px ${cssv("--font-mono")}`; ctx.fillText("GPU stream activity, rank 0 (gaps = idle)", 2, 33);
+    c.onmousemove = (e) => { const bb = c.getBoundingClientRect(); const t = a + ((e.clientX - bb.left) / bb.width) * (b - a); const hit = K.timeline.find((x) => x[0] <= t && x[1] >= t); showTip(e, `<span class="mono">${fmtS(t)}</span><br>${SW(cssv(hit ? CC[hit[2]] || "--c-other" : "--c-idle"))}<b>${hit ? esc(hit[2]) : "idle"}</b>${hit ? ` <span class="mono">${fmtS(hit[1] - hit[0])}</span>` : "<br>no kernel running on the GPU"}`); };
+    c.onmouseleave = hideTip;
+  }
+  if (K.stacks && Object.keys(K.stacks).length) {
+    new Flame($(".flame", p), stacksToTree(K.stacks, "GPU time"), { color: (n) => cssv(CC[kcat(n.name)] || "--c-fwd"), kind: (n) => "GPU kernel category: " + kcat(n.name), fmt: (v) => fmtS(v / 1000), onZoom: (a, f) => crumbs($(".crumbs", p), a, f) });
+  }
+  const mx = Math.max(...K.top.map((k) => k.cuda_ms));
+  $(".ktop", p).innerHTML = `<table><tr><th>kernel</th><th>category</th><th class="n">calls</th><th class="n">GPU time</th><th style="width:22%"></th></tr>${K.top.slice(0, 20).map((k) => `<tr><td class="mono" style="font-size:12px;word-break:break-all">${esc(k.name.slice(0, 110))}</td><td>${k.category}</td><td class="n">${fmtN(k.calls)}</td><td class="n">${fmtS(k.cuda_ms / 1000)}</td><td><div class="kbar" style="width:${(100 * k.cuda_ms) / mx}%;background:var(${CC[k.category] || "--c-other"})"></div></td></tr>`).join("")}</table>`;
+}
+function kcat(name) { const n = name.toLowerCase(); return /nccl/.test(n) ? "nccl" : /attn|attention|flash/.test(n) ? "attention" : /gemm|matmul|linear|cutlass|mm\b/.test(n) ? "gemm" : /adam|optim/.test(n) ? "optimizer" : /memcpy|copy/.test(n) ? "memcpy" : "other"; }
+
+function lineChart(c, series, w0, w1, opts = {}) {
+  const [ctx, w, h] = setupCanvas(c, opts.h || 90);
+  ctx.fillStyle = cssv("--bg"); ctx.fillRect(0, 0, w, h);
+  const [i0, i1] = idxRange(w0, w1);
+  let mx = opts.max || 0;
+  if (!opts.max) for (const s of series) for (let k = i0; k < Math.min(i1, s.arr.length); k++) mx = Math.max(mx, s.arr[k] || 0);
+  mx = mx || 1;
+  const X = (t) => ((t - w0) / (w1 - w0)) * w, Y = (v) => h - 12 - (v / mx) * (h - 18);
+  if (opts.shade) for (const [a, b, col] of opts.shade) { ctx.fillStyle = col; ctx.globalAlpha = 0.25; ctx.fillRect(X(a), 0, Math.max(1, X(b) - X(a)), h - 12); ctx.globalAlpha = 1; }
+  for (const s of series) {
+    ctx.strokeStyle = s.c; ctx.lineWidth = 1.3; ctx.beginPath();
+    const step = Math.max(1, Math.floor((i1 - i0) / w));
+    for (let k = i0; k < Math.min(i1, s.arr.length); k += step) { const x = X(R.st[k]), y = Y(s.arr[k] || 0); k === i0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y); }
+    ctx.stroke();
+  }
+  ctx.fillStyle = cssv("--muted"); ctx.font = `10px ${cssv("--font-mono")}`;
+  ctx.fillText(fmtN(mx) + (opts.unit || ""), 2, 10); ctx.fillText(fmtS(w0), 2, h - 2); const e = fmtS(w1); ctx.fillText(e, w - ctx.measureText(e).width - 2, h - 2);
+  c.onmousemove = (ev) => {
+    const bb = c.getBoundingClientRect(), t = w0 + ((ev.clientX - bb.left) / bb.width) * (w1 - w0), k = idxAt(t);
+    const sh = (opts.shade || []).find((s) => s[0] <= t && s[1] >= t);
+    showTip(ev, `<span class="mono">${fmtS(t)}</span>` + series.map((s, i) => `<br>${SW(s.c)}${esc(s.name || opts.title || "series " + (i + 1))}: <b>${s.arr[k] == null ? "no sample" : fmtN(s.arr[k]) + (opts.unit || "")}</b>`).join("") + (sh ? `<br>${SW(sh[2])}<span class="muted">${esc(opts.shadeLabel || "vLLM paused for weight sync")}</span>` : ""));
+  };
+  c.onmouseleave = hideTip;
+}
+function pausedShade(lanes, w0, w1) {
+  const out = [];
+  for (const l of lanes) for (const s of R.lanes[l] || []) if ((s.name === "paused" || s.name === "sync") && s.t1 >= w0 && s.t0 <= w1) out.push([s.t0, s.t1, stageColor("paused")]);
+  return out;
+}
+function miniGrid(p, items) {
+  p.insertAdjacentHTML("beforeend", `<div class="grid2">${items.map((it, i) => `<div class="mini"><h5>${it.title}<span>${it.sub || ""}</span></h5><canvas data-i="${i}"></canvas></div>`).join("")}</div>`);
+  items.forEach((it, i) => lineChart($(`canvas[data-i="${i}"]`, p), it.series, W[0], W[1], { title: it.title.replace(/<[^>]+>/g, ""), ...it.opts }));
+}
+function paneResources(p, id) {
+  const [w0, w1] = W;
+  const items = [];
+  const shade = pausedShade(R.vllms, w0, w1);
+  if (id === "sync") {
+    for (const g of Object.keys(R.series.gpu || {})) items.push({ title: `GPU ${g} NVLink`, sub: `tx/rx GB/s · ${R.gpuMeta[g]?.role}`, series: [{ name: "NVLink sent", arr: R.series.gpu[g].nvlink_tx_gbs || [], c: cssv("--c-xfer") }, { name: "NVLink received", arr: R.series.gpu[g].nvlink_rx_gbs || [], c: cssv("--c-fwd") }], opts: { unit: " GB/s", shade } });
+  } else {
+    for (const g of R.gpuOf[id] || []) {
+      const G = R.series.gpu[g]; if (!G) continue;
+      items.push({ title: `GPU ${g} utilization`, sub: `mean ${fmtN(agg(G.util, w0, w1))}%`, series: [{ arr: G.util, c: cssv("--c-fwd") }], opts: { max: 100, unit: "%", shade } });
+      items.push({ title: `GPU ${g} memory`, sub: `peak ${fmtN(agg(G.mem_gb, w0, w1, "max"))} / ${fmtN(R.gpuMeta[g]?.mem_total_gb)} GB`, series: [{ arr: G.mem_gb, c: cssv("--c-bwd") }], opts: { max: R.gpuMeta[g]?.mem_total_gb, unit: " GB" } });
+      items.push({ title: `GPU ${g} power`, sub: `mean ${fmtN(agg(G.power_w, w0, w1))} W`, series: [{ arr: G.power_w, c: cssv("--c-gen") }], opts: { unit: " W", shade } });
+      items.push({ title: `GPU ${g} NVLink / PCIe`, sub: "tx, rx GB/s", series: [{ name: "NVLink sent", arr: G.nvlink_tx_gbs || [], c: cssv("--c-xfer") }, { name: "NVLink received", arr: G.nvlink_rx_gbs || [], c: cssv("--c-fwd") }, { name: "PCIe sent", arr: G.pcie_tx_gbs || [], c: cssv("--c-collate") }], opts: { unit: " GB/s", shade } });
+    }
+    for (const pr of procsFor(id)) {
+      const P = R.series.proc[pr];
+      items.push({ title: `${pr} CPU`, sub: `mean ${fmtN(agg(P.cpu_pct, w0, w1))}% · peak ${fmtN(agg(P.cpu_pct, w0, w1, "max"))}%`, series: [{ arr: P.cpu_pct, c: cssv("--c-opt") }], opts: { unit: "%", shade } });
+      items.push({ title: `${pr} RSS`, sub: `peak ${fmtN(agg(P.rss_gb, w0, w1, "max"))} GB`, series: [{ arr: P.rss_gb, c: cssv("--c-bwd") }], opts: { unit: " GB" } });
+    }
+    if (id === "rollout" && R.series.host?.net_lo_rx_mbs) items.push({ title: "Loopback traffic", sub: "host-wide MB/s", series: [{ arr: R.series.host.net_lo_rx_mbs, c: cssv("--c-gen") }], opts: { unit: " MB/s", shade } });
+  }
+  p.innerHTML = `<p class="small">Gold shading: vLLM paused for weight sync.</p>`;
+  miniGrid(p, items);
+}
+function paneVllmLoad(p, id) {
+  const v = R.series.vllm?.[id.slice(5)] || {};
+  const shade = pausedShade([id], W[0], W[1]);
+  p.innerHTML = `<p class="small">From the server's Prometheus <code>/metrics</code>. Gold shading: paused for weight sync.</p>`;
+  miniGrid(p, [
+    { title: "Running / waiting requests", sub: `mean ${fmtN(agg(v.running, ...W))} / ${fmtN(agg(v.waiting, ...W))}`, series: [{ name: "running requests", arr: v.running || [], c: cssv("--c-gen") }, { name: "waiting requests", arr: v.waiting || [], c: cssv("--c-wait") }], opts: { shade } },
+    { title: "Generation throughput", sub: `mean ${fmtN(agg(v.gen_tps, ...W))} tok/s`, series: [{ arr: v.gen_tps || [], c: cssv("--c-gen") }], opts: { unit: " tok/s", shade } },
+    { title: "Prompt throughput", sub: `mean ${fmtN(agg(v.prompt_tps, ...W))} tok/s`, series: [{ arr: v.prompt_tps || [], c: cssv("--c-collate") }], opts: { unit: " tok/s", shade } },
+    { title: "KV cache usage", sub: `peak ${pct(agg(v.kv_usage, ...W, "max"))}`, series: [{ arr: v.kv_usage || [], c: cssv("--c-bwd") }], opts: { max: 1, shade } },
+    { title: "Preemptions (cumulative)", sub: "", series: [{ arr: v.preemptions || [], c: cssv("--c-wait") }], opts: {} },
+  ]);
+}
+function paneRequests(p, server) {
+  const rs = reqStats(W[0], W[1], server);
+  p.innerHTML = `<p class="small">${fmtN(rs.n)} requests finished in the window${server != null ? " on this server" : ""}. Latency = dispatch → last token. p50 ${fmtS(rs.p50)}, p90 ${fmtS(rs.p90)}, p99 ${fmtS(rs.p99)}.</p>
+  <div class="legend" style="border:0;padding:0">${FATES.map((f, i) => `<span><i style="background:var(${f.c})"></i>${f.k} ${fmtN(rs.fate[i] || 0)}</span>`).join("")}</div>
+  <div class="grid2"><div class="mini"><h5>Latency vs completion length<span>each dot is one request</span></h5><canvas class="sc" style="height:260px"></canvas></div>
+  <div class="mini"><h5>Requests over time<span>dispatch → done, sorted by dispatch</span></h5><canvas class="gantt" style="height:260px"></canvas></div></div>`;
+  const reqs = R.reqs.filter((r) => (r[2] ?? R.T) >= W[0] && (r[2] ?? R.T) <= W[1] && (server == null || r[3] === server) && r[2] != null);
+  { // scatter
+    const c = $(".sc", p); const [ctx, w, h] = setupCanvas(c, 260);
+    ctx.fillStyle = cssv("--bg"); ctx.fillRect(0, 0, w, h);
+    let mx = 1, my = 1; for (const r of reqs) { mx = Math.max(mx, r[5]); my = Math.max(my, r[2] - r[0]); }
+    const X = (v) => 34 + (v / mx) * (w - 40), Y = (v) => h - 16 - (v / my) * (h - 24);
+    const cols = FATES.map((f) => cssv(f.c));
+    const sample = reqs.length > 20000 ? reqs.filter((_, i) => i % Math.ceil(reqs.length / 20000) === 0) : reqs;
+    ctx.globalAlpha = 0.45;
+    for (const r of sample) { ctx.fillStyle = cols[r[7]] || cols[3]; ctx.fillRect(X(r[5]) - 1.2, Y(r[2] - r[0]) - 1.2, 2.4, 2.4); }
+    ctx.globalAlpha = 1; ctx.fillStyle = cssv("--muted"); ctx.font = `10px ${cssv("--font-mono")}`;
+    ctx.fillText(fmtS(my), 2, 12); ctx.fillText("0", 2, h - 16); ctx.fillText(fmtN(mx) + " tokens", w - 70, h - 3);
+    c.onmousemove = (e) => {
+      const bb = c.getBoundingClientRect(), px = e.clientX - bb.left, py = e.clientY - bb.top;
+      let best = null, bd = 64;
+      for (const r of sample) { const dx = X(r[5]) - px, dy = Y(r[2] - r[0]) - py, q = dx * dx + dy * dy; if (q < bd) { bd = q; best = r; } }
+      if (!best) return hideTip();
+      showTip(e, reqTip(best, cols));
+    };
+    c.onmouseleave = hideTip;
+  }
+  { // gantt
+    const c = $(".gantt", p); const [ctx, w, h] = setupCanvas(c, 260);
+    ctx.fillStyle = cssv("--bg"); ctx.fillRect(0, 0, w, h);
+    const rr = reqs.slice().sort((a, b) => a[0] - b[0]);
+    const a = Math.min(W[0], ...rr.slice(0, 1).map((r) => r[0])), b = W[1];
+    const X = (t) => ((t - a) / (b - a)) * w;
+    const cols = FATES.map((f) => cssv(f.c));
+    const n = rr.length, rh = (h - 4) / Math.max(1, n);
+    for (const [x0, x1] of pausedShade(R.vllms, a, b)) { ctx.fillStyle = stageColor("paused"); ctx.globalAlpha = 0.2; ctx.fillRect(X(x0), 0, X(x1) - X(x0), h); }
+    ctx.globalAlpha = 0.7;
+    rr.forEach((r, i) => { ctx.fillStyle = cols[r[7]] || cols[3]; ctx.fillRect(X(r[0]), 2 + i * rh, Math.max(0.5, X(r[2]) - X(r[0])), Math.max(0.5, rh)); });
+    ctx.globalAlpha = 1;
+    c.onmousemove = (e) => { const bb = c.getBoundingClientRect(); const r = rr[Math.floor((e.clientY - bb.top - 2) / rh)]; if (!r) return hideTip(); showTip(e, reqTip(r, cols)); };
+    c.onmouseleave = hideTip;
+  }
+}
+function reqTip(r, cols) {
+  const f = FATES[r[7]] || FATES[3];
+  return `${SW(cols[r[7]] || cols[3])}<b>${esc(f.k)}</b><br>${fmtN(r[5])} completion tokens in ${fmtS(r[2] - r[0])}<br><span class="mono">started ${fmtS(r[0])} · done ${fmtS(r[2])}${r[4] != null ? ` · prompt ${fmtN(r[4])} tokens` : ""}</span>`;
+}
+function paneSteps(p) {
+  const steps = STATS.steps;
+  const keys = ["wait_data_s", "collate_s", "forward_s", "backward_s", "optimizer_s", "sync_s"];
+  const names = ["wait_data", "collate", "forward", "backward", "optimizer", "sync"];
+  p.innerHTML = `<p class="small">Each bar is one optimizer step on rank 0, split by stage. Hover for numbers, click a bar to select that step as the window.</p><canvas class="stp" style="width:100%;height:240px;display:block;cursor:pointer"></canvas>
+  <div class="grid2"><div class="mini"><h5>Reward<span>mean per step</span></h5><canvas class="rw"></canvas></div><div class="mini"><h5>Staleness<span>mean / max per step</span></h5><canvas class="sl"></canvas></div></div>`;
+  const c = $(".stp", p); const [ctx, w, h] = setupCanvas(c, 240);
+  ctx.fillStyle = cssv("--bg"); ctx.fillRect(0, 0, w, h);
+  const tot = (s) => s.t1 - s.t0;
+  const mx = Math.max(1e-6, ...steps.map(tot));
+  const bw = (w - 40) / Math.max(1, steps.length);
+  const bars = [];
+  steps.forEach((s, i) => {
+    let y = h - 16; const x = 36 + i * bw;
+    keys.forEach((k, j) => { const v = s[k] || 0; const hh = (v / mx) * (h - 24); ctx.fillStyle = stageColor(names[j]); ctx.fillRect(x, y - hh, Math.max(1, bw - 1), hh); y -= hh; });
+    const rest = Math.max(0, tot(s) - keys.reduce((a, k) => a + (s[k] || 0), 0));
+    const hh = (rest / mx) * (h - 24); ctx.fillStyle = stageColor("other"); ctx.fillRect(x, y - hh, Math.max(1, bw - 1), hh);
+    bars.push({ x, w: bw, s });
+  });
+  ctx.fillStyle = cssv("--muted"); ctx.font = `10px ${cssv("--font-mono")}`; ctx.fillText(fmtS(mx), 2, 10); ctx.fillText("0", 2, h - 16);
+  if (steps.length) { ctx.fillText("step " + steps[0].step, 36, h - 3); const e = "step " + steps[steps.length - 1].step; ctx.fillText(e, w - ctx.measureText(e).width - 2, h - 3); }
+  const hitb = (e) => { const b = c.getBoundingClientRect(); const x = e.clientX - b.left; return bars.find((r) => x >= r.x && x < r.x + r.w); };
+  c.onmousemove = (e) => { const r = hitb(e); if (!r) return hideTip(); const s = r.s; showTip(e, `<b>step ${s.step}</b> · ${fmtS(tot(s))}<br>${keys.map((k, j) => `${SW(stageColor(names[j]))}${stageLabel(names[j])}: <b>${fmtS(s[k])}</b>`).join("<br>")}<br><span class="mono">${fmtN(s.tokens)} tokens · staleness ${fmtN(s.staleness_mean)} · reward ${s.reward_mean?.toFixed(3)}</span>`); };
+  c.onmouseleave = hideTip;
+  c.onclick = (e) => { const r = hitb(e); if (r) setWindow(r.s.t0, r.s.t1); };
+  const series1 = (c2, ks, cols) => {
+    const [cx, ww, hh] = setupCanvas(c2, 90); cx.fillStyle = cssv("--bg"); cx.fillRect(0, 0, ww, hh);
+    let lo = Infinity, hi = -Infinity; for (const s of steps) for (const k of ks) if (s[k] != null) { lo = Math.min(lo, s[k]); hi = Math.max(hi, s[k]); }
+    if (!isFinite(lo)) return; if (hi === lo) hi = lo + 1;
+    ks.forEach((k, j) => { cx.strokeStyle = cols[j]; cx.beginPath(); steps.forEach((s, i) => { const x = (i / Math.max(1, steps.length - 1)) * (ww - 4) + 2, y = hh - 12 - ((s[k] - lo) / (hi - lo)) * (hh - 20); i ? cx.lineTo(x, y) : cx.moveTo(x, y); }); cx.stroke(); });
+    cx.fillStyle = cssv("--muted"); cx.font = `10px ${cssv("--font-mono")}`; cx.fillText(hi.toFixed(2), 2, 10); cx.fillText(lo.toFixed(2), 2, hh - 2);
+  };
+  series1($(".rw", p), ["reward_mean"], [cssv("--c-score")]);
+  series1($(".sl", p), ["staleness_mean", "staleness_max"], [cssv("--c-wait"), cssv("--c-collate")]);
+}
+function paneSync(p) {
+  const ln = R.trainers[0];
+  const syncs = (R.lanes[ln] || []).filter((s) => s.name === "sync" && s.t1 >= W[0] && s.t0 <= W[1]);
+  const subs = (R.lanes[ln] || []).filter((s) => s.name.startsWith("sync_"));
+  p.innerHTML = `<p class="small">${syncs.length} syncs in the window, mean ${fmtS(syncs.reduce((a, s) => a + s.t1 - s.t0, 0) / Math.max(1, syncs.length))}. Bars split each sync into pause, NCCL transfer and resume.</p><canvas class="sy" style="width:100%;height:200px;display:block"></canvas>`;
+  const c = $(".sy", p); const [ctx, w, h] = setupCanvas(c, 200);
+  ctx.fillStyle = cssv("--bg"); ctx.fillRect(0, 0, w, h);
+  const mx = Math.max(1e-6, ...syncs.map((s) => s.t1 - s.t0));
+  const bw = (w - 40) / Math.max(1, syncs.length);
+  const bars = [];
+  syncs.forEach((s, i) => {
+    const x = 36 + i * bw; let y = h - 14;
+    const parts = subs.filter((u) => u.t0 >= s.t0 - 1e-3 && u.t1 <= s.t1 + 1e-3);
+    const list = parts.length ? parts : [{ name: "sync", t0: s.t0, t1: s.t1 }];
+    for (const u of list) { const hh = ((u.t1 - u.t0) / mx) * (h - 22); ctx.fillStyle = stageColor(u.name); ctx.fillRect(x, y - hh, Math.max(1, bw - 1), hh); y -= hh; }
+    bars.push({ x, w: bw, s, list });
+  });
+  ctx.fillStyle = cssv("--muted"); ctx.font = `10px ${cssv("--font-mono")}`; ctx.fillText(fmtS(mx), 2, 10);
+  c.onmousemove = (e) => { const b = c.getBoundingClientRect(); const x = e.clientX - b.left; const r = bars.find((r) => x >= r.x && x < r.x + r.w); if (!r) return hideTip(); showTip(e, `<b>sync after step ${r.s.step ?? "?"}</b> · ${fmtS(r.s.t1 - r.s.t0)}<br>${r.list.map((u) => `${SW(stageColor(u.name))}${stageLabel(u.name)}: <b>${fmtS(u.t1 - u.t0)}</b>`).join("<br>")}${r.s.attrs ? "<br><span class='mono'>" + esc(JSON.stringify(r.s.attrs)) + "</span>" : ""}`); };
+  c.onmouseleave = hideTip;
+  paneResourcesInto(p);
+}
+function paneResourcesInto(p) { const d = document.createElement("div"); p.appendChild(d); paneResources(d, "sync"); }
+function paneQueue(p) {
+  p.innerHTML = "";
+  miniGrid(p, [
+    { title: "Queue depth", sub: `mean ${fmtN(agg(R.series.queue?.depth, ...W))}, empty ${pct(STATS.nodes.queue.empty)}`, series: [{ arr: R.series.queue?.depth || [], c: cssv("--c-score") }], opts: { shadeLabel: "trainer rank 0 waiting for data", shade: R.trainers.length ? (R.lanes[R.trainers[0]] || []).filter((s) => s.name === "wait_data" && s.t1 >= W[0] && s.t0 <= W[1]).map((s) => [s.t0, s.t1, stageColor("wait_data")]) : [] } },
+    { title: "Requests in flight", sub: "rollout worker → vLLM", series: [{ arr: R.series.queue?.in_flight || [], c: cssv("--c-gen") }], opts: {} },
+  ]);
+  p.insertAdjacentHTML("afterbegin", `<p class="small">Red shading on the depth chart: trainer rank 0 waiting for data.</p>`);
+}
+
+// ---------------------------------------------------------------- tooltip
+function showTip(e, html) {
+  tip.innerHTML = html; tip.hidden = false;
+  const r = tip.getBoundingClientRect();
+  let x = e.clientX + 14, y = e.clientY + 14;
+  if (x + r.width > innerWidth - 8) x = e.clientX - r.width - 14;
+  if (y + r.height > innerHeight - 8) y = e.clientY - r.height - 14;
+  tip.style.left = Math.max(4, x) + "px"; tip.style.top = Math.max(4, y) + "px";
+}
+function hideTip() { tip.hidden = true; }
+

@@ -1,0 +1,213 @@
+// ---------------------------------------------------------------- header, time budget, ranked bottlenecks
+function renderHeader() {
+  const m = R.meta;
+  $("#eyebrow").textContent = `AsyncGRPO · profiled run · ${m.hardware || ""}`;
+  const chips = [
+    ["model", m.model], ["dataset", m.dataset], ["steps", R.steps.length], ["wall", fmtS(R.T)],
+    ["requests", fmtN(R.reqs.length)], ["trl", (m.versions?.trl || "").slice(0, 9)], ["vLLM", m.versions?.vllm], ["torch", m.versions?.torch],
+  ].filter((x) => x[1] != null && x[1] !== "");
+  $("#chips").innerHTML = chips.map(([k, v]) => `<span class="chip">${k} <b>${esc(String(v))}</b></span>`).join("");
+  $("#notes").innerHTML = (m.findings?.intro ? [m.findings.intro] : []).concat(m.notes || []).map((n) => `<li>${esc(n)}</li>`).join("");
+  $("#cfg").textContent = JSON.stringify(m.config || {}, null, 2);
+}
+
+const LIGHT = new Set(["sync_transfer", "sync_resume", "collate", "log", "other", "cause:tail"]);
+// The trainer's wall time in the window as a three-level flame: blocked or working, then stage, then cause.
+const BUD = { zoom: null };
+function renderBudget(S) {
+  const t = R.trainers[0];
+  if (!t) return;
+  const b = S.nodes[t].b, dur = S.dur;
+  const stage = (k) => ({ k, label: stageLabel(k).replace(/ \(.*/, ""), v: b[k] || 0, c: stageColor(k) });
+  const causeTot = Object.values(S.causes).reduce((a, x) => a + x, 0) || 1;
+  const wait = stage("wait_data");
+  wait.kids = Object.entries(S.causes).filter((e) => e[1] > 0).sort((x, y) => y[1] - x[1]).map(([k, v]) => ({ k: "cause:" + k, label: CAUSES[k].label, v: (v / causeTot) * wait.v, c: cssv(CAUSES[k].c) }));
+  const pause = { ...stage("sync_pause"), label: "stuck in /pause" };
+  pause.kids = [{ k: "api", label: "request queued in the vLLM API servers; vLLM keeps generating", v: pause.v, c: cssv("--heat2") }];
+  const groups = [
+    { label: "Blocked", cls: "blk", kids: [wait, pause] },
+    { label: "Working", cls: "wrk", kids: ["backward", "forward", "optimizer", "collate", "log"].map(stage) },
+    { label: "Weight transfer", cls: "syn", kids: ["sync_transfer", "sync_resume", "sync"].map(stage) },
+    { label: "Untracked", cls: "oth", kids: [stage("other")] },
+  ];
+  const min = dur * 0.0015;
+  const fx = (v) => ((1000 * v) / dur).toFixed(2); // flex-grow values below 1 would not fill the row
+  const tipOf = (label, v) => `<b>${esc(label)}</b><br><span class="mono">${fmtS(v)} · ${pct(v / dur, 1)} of the window</span>`;
+  const cell = (n, lvl) => `<div class="b${lvl}${LIGHT.has(n.k) ? " lt" : ""}" data-k="${n.k}" data-tip="${esc(tipOf(n.label, n.v))}" style="background:${n.c}"><b>${esc(n.label)}</b> ${pct(n.v / dur, n.v / dur < 0.02 ? 1 : 0)} · ${fmtS(n.v)}</div>`;
+  let h = "";
+  for (const g of groups) g.v = g.kids.reduce((a, k) => a + k.v, 0);
+  if (BUD.zoom && !groups.some((g) => g.cls === BUD.zoom && g.v >= min)) BUD.zoom = null;
+  for (const g of groups) {
+    if (g.v < min || (BUD.zoom && g.cls !== BUD.zoom)) continue;
+    h += `<div class="bg ${g.cls}" style="flex:${fx(g.v)}"><div class="b1" data-g="${g.cls}" data-tip="${esc(tipOf(g.label, g.v) + `<br>${BUD.zoom ? "click to zoom back out" : "click to zoom into this group"}`)}">${BUD.zoom ? "← all &nbsp;" : ""}<b>${g.label}</b> ${pct(g.v / dur, g.v / dur < 0.02 ? 1 : 0)}${BUD.zoom ? ` · ${fmtS(g.v)}` : ""}</div><div class="brow">`;
+    for (const k of g.kids) {
+      if (k.v < min) continue;
+      h += `<div class="bs" style="flex:${fx(k.v)}">${cell(k, 2)}<div class="brow">${(k.kids || []).filter((c) => c.v >= min).map((c) => `<div class="bs" style="flex:${fx(c.v)}">${cell(c, 3)}</div>`).join("")}</div></div>`;
+    }
+    h += `</div></div>`;
+  }
+  $("#budget").innerHTML = h;
+  $("#bud-title").textContent = `Trainer rank ${t.slice(9)}, ${fmtS(S.w0)} → ${fmtS(S.w1)} (${fmtS(dur)})`;
+  $$("#budget [data-k]").forEach((e) => (e.onclick = () => budgetGo(e.dataset.k)));
+  $$("#budget [data-g]").forEach((e) => (e.onclick = () => { BUD.zoom = BUD.zoom ? null : e.dataset.g; renderBudget(STATS); }));
+  $$("#budget [data-tip]").forEach((e) => {
+    e.onmousemove = (ev) => showTip(ev, e.dataset.tip); e.onmouseleave = hideTip;
+    if (e.clientWidth < e.scrollWidth - 1 && e.clientWidth < 54) e.classList.add("tiny"); // no room for a label: colour only
+  });
+  renderVerdict(S);
+}
+// click a slice: put the map on the right layer and pin the slice's worst instance on the timeline
+function budgetGo(k) {
+  const t = R.trainers[0];
+  const name = k.startsWith("cause:") ? "wait_data" : k === "api" ? "sync_pause" : k;
+  setLayer(name === "wait_data" || name === "sync_pause" ? "blocking" : ["forward", "backward", "optimizer"].includes(name) ? "gpu" : "time");
+  let worst = null;
+  for (const s of R.leaf[t]) if (s.name === name && s.t1 >= W[0] && s.t0 <= W[1] && (!worst || s.t1 - s.t0 > worst.t1 - worst.t0)) worst = s;
+  if (worst) { TL.pin = { ...worst, lane: t }; drawLanes(); readout(); }
+  select(t);
+  for (const id in MAP.nodes) MAP.nodes[id].g.classList.toggle("sel", id === t);
+}
+
+function renderVerdict(S) {
+  const t = R.trainers[0], N = S.nodes[t], pw = (N.b.sync_pause || 0) / S.dur, tok = S.req.tok || 1, lost = 1 - (S.req.fateTok[0] || 0) / tok;
+  let h = `In this window the trainer computed for <b>${pct(N.busy)}</b> of the time.`;
+  const parts = [];
+  if (N.wait > 0.03) parts.push(`<b class="r">${pct(N.wait)}</b> waiting for rollouts`);
+  if (pw > 0.03) parts.push(`<b class="r">${pct(pw)}</b> stuck in a <code>/pause</code> request queued in vLLM's API servers`);
+  if (parts.length) h += ` It spent ${parts.join(" and ")}.`;
+  if (S.req.n && lost > 0.05) h += ` <b class="r">${pct(lost)}</b> of the tokens vLLM generated were never trained on.`;
+  $("#lede").innerHTML = h;
+}
+
+function renderStory(S) {
+  const F = R.meta.findings;
+  let items = F?.items;
+  if (!items?.length) {
+    // no hand-written findings for this run: rank what the numbers show
+    const t = R.trainers[0], N = S.nodes[t], pw = (N.b.sync_pause || 0) / S.dur;
+    items = [
+      [N.wait, { h: `The trainer is starved for rollouts ${pct(N.wait)} of the time`, p: `The rollout worker holds new rollouts back ${pct(S.gated)} of the time and vLLM is paused ${pct(S.paused, 1)}.`, go: { layer: "blocking", node: "queue" }, btn: "Show the blocking layer" }],
+      [pw, { h: `/pause requests take ${pct(pw)} of the trainer's time`, p: "The request waits in the vLLM API servers while the engine keeps generating on old weights.", go: { layer: "blocking", node: "sync" }, btn: "Show weight sync" }],
+      [S.staleTok, { h: `${pct(S.staleTok)} of generated tokens are dropped as stale`, p: "They were generated by a policy more than max_staleness versions behind the trainer.", go: { layer: "waste", node: "queue" }, btn: "Show the waste layer" }],
+    ].filter((x) => x[0] > 0.05).sort((a, b) => b[0] - a[0]).map((x) => x[1]);
+  }
+  $("#rank").innerHTML = items.map((f, i) => `<li><span class="n">${i + 1}</span><div><h3>${esc(f.h)}</h3><p>${esc(f.p)}</p>${f.go ? `<button data-i="${i}">${esc(f.btn || "Show")} →</button>` : ""}</div></li>`).join("") || `<li><div><p>No bottleneck above 5% in this window.</p></div></li>`;
+  $$("#rank button").forEach((b) => (b.onclick = () => goTo(items[+b.dataset.i].go)));
+}
+// jump the map, timeline and drilldown to what a finding talks about
+function goTo(g) {
+  if (g.layer) setLayer(g.layer);
+  if (g.steps) {
+    const ss = R.steps.filter((s) => s.step >= g.steps[0] && s.step <= g.steps[1]);
+    if (ss.length) zoomTo(ss[0].t0, ss[ss.length - 1].t1);
+  } else setView(...steadyWindow(), true);
+  if (g.node) {
+    select(g.node);
+    if (g.tab) { DRILL.tab = g.tab; renderDrill(); }
+    const id = g.tab?.startsWith("cpu:vllm_api") ? "api" : g.node;
+    for (const k in MAP.nodes) MAP.nodes[k].g.classList.toggle("sel", k === id);
+  }
+  $("#stage").scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+// ---------------------------------------------------------------- run index
+const RUNS = { page: 0, per: 6 };
+function renderRuns(runs, cur) {
+  if (!runs?.length || runs[0].step_mean == null) return;
+  $("#runscard").hidden = false;
+  const cols = [
+    ["step_mean", "Mean step", (v) => fmtS(v), true], ["busy", "Trainer computing", (v) => pct(v), false], ["wait", "Starved for rollouts", (v) => pct(v), true],
+    ["pause_wait", "Stuck in /pause", (v) => pct(v, v < 0.1 ? 1 : 0), true], ["pause_max", "Worst /pause", (v) => fmtS(v), true], ["stale_tok", "Tokens dropped stale", (v) => pct(v), true],
+    ["tok_s", "Generated tok/s", (v) => fmtN(v), false], ["samples_min", "Trained samples/min", (v) => fmtN(v), false],
+  ];
+  const max = Object.fromEntries(cols.map(([k]) => [k, Math.max(1e-9, ...runs.map((r) => r[k] || 0))]));
+  const pages = Math.ceil(runs.length / RUNS.per);
+  RUNS.page = clamp(RUNS.page, 0, pages - 1);
+  const rows = runs.slice(RUNS.page * RUNS.per, (RUNS.page + 1) * RUNS.per);
+  $("#runs-count").textContent = `${runs.length} profiled run${runs.length > 1 ? "s" : ""}${pages > 1 ? ` · page ${RUNS.page + 1} of ${pages}` : ""}`;
+  $("#runs-pager").hidden = pages < 2;
+  $("#runs-prev").onclick = () => { RUNS.page--; renderRuns(runs, cur); };
+  $("#runs-next").onclick = () => { RUNS.page++; renderRuns(runs, cur); };
+  $("#runs").innerHTML = `<thead><tr><th>Run</th>${cols.map((c) => `<th>${c[1]}</th>`).join("")}</tr></thead><tbody>` + rows.map((r) =>
+    `<tr data-f="${esc(r.file)}" class="${r.file === cur ? "cur" : ""}"><td class="rn"><b>${esc(r.label)}${r.local ? `<span class="tag">local</span><button class="forget" data-n="${esc(r.file.slice(6))}" title="Take this file out of the browser's storage">forget</button>` : ""}${r.tag ? `<span class="tag ${r.tag === "fix" ? "fix" : ""}">${esc(r.tag)}</span>` : ""}</b><span>${esc(r.date)} UTC · trl ${esc(r.trl)} · ${r.steps} steps in ${fmtS(r.wall_s)}</span></td>` +
+    cols.map(([k, , f, bad]) => `<td><div class="mv${bad ? " bad" : ""}"><span>${r[k] == null ? "–" : f(r[k])}</span><i style="width:${r[k] == null ? 0 : Math.max(2, (100 * r[k]) / max[k])}%"></i></div></td>`).join("") + `</tr>`).join("") + `</tbody>`;
+  $$("#runs .forget").forEach((b) => (b.onclick = async (e) => { e.stopPropagation(); await AG.forgetLocal(b.dataset.n); location.search = ""; }));
+  $$("#runs tbody tr").forEach((tr) => (tr.onclick = () => { if (tr.dataset.f !== cur) location.search = "?run=" + encodeURIComponent(tr.dataset.f); }));
+}
+
+// ---------------------------------------------------------------- boot
+// Runs come from three places: index.json next to the page (agprof view, or a deployed folder), .agprof files dropped
+// on the page (kept in the browser's private storage so they survive a reload), and ?run=<url of a .agprof>.
+const LOCAL = {};   // "local:<name>" -> opened bundle
+async function addFiles(files) {
+  const good = [...files].filter((f) => f.name.endsWith(".agprof"));
+  if (!good.length) return alert("Drop .agprof files (the bundle written by profile() or agprof build).");
+  let kept = 0;
+  for (const f of good) { try { await AG.saveLocal(f); kept++; } catch (e) { console.warn("could not keep", f.name, e); } }
+  if (!kept) return alert("This browser refused to store the file, so it cannot be kept across the reload. Use `agprof view <file>` instead.");
+  location.search = "?run=" + encodeURIComponent("local:" + good[0].name);
+}
+function wireDrop() {
+  const z = $("#dropzone");
+  let depth = 0;
+  addEventListener("dragenter", (e) => { if (e.dataTransfer?.types?.includes("Files")) { depth++; z.hidden = false; } });
+  addEventListener("dragleave", () => { if (--depth <= 0) { depth = 0; z.hidden = true; } });
+  addEventListener("dragover", (e) => e.preventDefault());
+  addEventListener("drop", (e) => { e.preventDefault(); depth = 0; z.hidden = true; if (e.dataTransfer?.files?.length) addFiles(e.dataTransfer.files); });
+  $("#addfile").onchange = (e) => addFiles(e.target.files);
+}
+async function boot() {
+  try { const t = localStorage.getItem("theme"); if (t) document.documentElement.setAttribute("data-theme", t); } catch (e) {}
+  const params = new URLSearchParams(location.search);
+  wireDrop();
+  let runs = [];
+  try { const r = await fetch("index.json"); if (r.ok) runs = await r.json(); } catch (e) {}
+  const localRows = [];
+  for (const f of await AG.listLocal()) {
+    try {
+      const b = await AG.open(AG.fileSource(f));
+      LOCAL["local:" + f.name] = b;
+      localRows.push({ ...b.manifest.summary, file: "local:" + f.name, local: true });
+    } catch (e) { console.warn("unreadable stored bundle", f.name, e); await AG.forgetLocal(f.name); }
+  }
+  runs = [...localRows, ...runs];
+  const file = params.get("run") || runs[0]?.file;
+  if (!file) { $("#loading").innerHTML = "No run yet. Drop a <code>.agprof</code> file anywhere on this page, or use <b>Add .agprof</b> above."; return; }
+  RUNS.page = Math.floor(Math.max(0, runs.findIndex((r) => r.file === file)) / RUNS.per);
+  renderRuns(runs, file);
+  const t0 = performance.now();
+  const bundle = LOCAL[file] || await AG.open(await AG.urlSource(file));
+  const run = await AG.materialize(bundle);
+  prep(run);
+  R.causeSeg = buildCauseSeg();
+  R.hot = {};
+  for (const k of Object.keys(R.flames || {})) R.hot[k] = hotFrame(k);
+  $("#loading").hidden = true;
+  for (const id of ["budcard", "stage", "tlcard", "aboutcard"]) $("#" + id).hidden = false;
+  renderHeader();
+  buildMap();
+  readout();
+  wire();
+  const [a, b] = steadyWindow();
+  W = [a, b]; VIEW = [a, b];
+  $("#winlabel").textContent = `map shows ${fmtS(a)} → ${fmtS(b)} (${fmtS(b - a)})`;
+  refresh();
+  select(R.trainers[0]);
+  renderCapture(run.meta.capture_status, run.meta.load_problems);
+  AG.timing.marks.push(["first paint", Math.round(performance.now() - t0)]);
+  window.AGPROF_READY = true;
+}
+// what was not captured, and why: an interrupted run, a hook that did not attach, a section that failed to load
+function renderCapture(c, problems) {
+  const out = [];
+  if (c?.complete === false) out.push("This run was interrupted: the capture ends where the data ends.");
+  for (const [k, v] of Object.entries(c?.hooks || {})) if (!String(v).startsWith("off")) out.push(`Hook <code>${esc(k)}</code> did not attach (${esc(v)}), so what depends on it is missing.`);
+  if (c?.hook_errors) out.push(`${c.hook_errors} record(s) were lost to errors inside the hooks.`);
+  for (const [k, v] of Object.entries(c?.collectors?.flames || {})) if (v && v.ok === false) out.push(`CPU stacks for <code>${esc(k)}</code> not captured: ${esc(String(v.log || "no output from py-spy")).slice(-200)}`);
+  for (const [k, v] of Object.entries(c?.build_problems || {})) out.push(`Section <code>${esc(k)}</code> failed to build: ${esc(v)}`);
+  for (const p of problems || []) out.push(`Could not load ${esc(p)}`);
+  const el = $("#capnote");
+  el.hidden = !out.length;
+  el.innerHTML = out.map((x) => `<div>${x}</div>`).join("");
+}
+boot().catch((e) => { $("#loading").textContent = "Failed to load run: " + e.message; console.error(e); });

@@ -1,0 +1,199 @@
+"""`profile()`: the context that hooks one `AsyncGRPOTrainer` and captures the run into a directory."""
+
+import contextlib
+import dataclasses
+import functools
+import glob
+import json
+import logging
+import os
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+
+from . import loop_hooks, trainer_hooks
+from .compat import TRAINER_NAMES, WEIGHT_TRANSFER_NAMES, probe
+from .ptrace import allow_ptrace
+from .spanlog import SpanLog
+
+
+logger = logging.getLogger("trl_asyncgrpo_profile")
+
+
+@dataclass(frozen=True)
+class Steps:
+    """Optimizer steps `first` to `last - 1`."""
+
+    first: int
+    last: int
+
+
+@dataclass(frozen=True)
+class CaptureConfig:  # picklable: it travels to the spawned rollout child
+    out: str
+    cuda_sync: bool = True
+    pyspy: Steps | None = None
+    kernels: Steps | None = None
+
+
+def _json_default(v):
+    return str(v)
+
+
+def _capture_meta(trainer, cfg, name, vllm_url, status, notes, meta):
+    import torch
+    import transformers
+
+    import trl
+
+    args = trainer.args
+    defaults = {
+        f.name: f.default if f.default is not dataclasses.MISSING else f.default_factory()
+        for f in dataclasses.fields(type(args))
+        if f.default is not dataclasses.MISSING or f.default_factory is not dataclasses.MISSING
+    }
+    non_default = {k: v for k, v in args.to_dict().items() if k in defaults and defaults[k] != v and k != "output_dir"}
+    versions = {"trl": os.environ.get("AGPROF_TRL_VERSION") or trl.__version__, "torch": torch.__version__,
+                "cuda": torch.version.cuda, "transformers": transformers.__version__}  # fmt: skip
+    sha_file = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(trl.__file__))), "TRL_SHA")
+    if "AGPROF_TRL_VERSION" not in os.environ and os.path.exists(sha_file):
+        versions["trl"] = open(sha_file).read().strip()
+    try:
+        from importlib.metadata import version
+
+        versions["vllm"] = version("vllm")
+    except Exception:
+        versions["vllm"] = None
+    out = {
+        "format": 1,
+        "name": name,
+        "t_enter_unix": time.time(),
+        "model": getattr(trainer.model.config, "_name_or_path", None),
+        "dataset": None,
+        "vllm_url": vllm_url,
+        "notes": list(notes or []),
+        "hooks": status,
+        "collectors": {
+            "cuda_sync": cfg.cuda_sync,
+            "pyspy": dataclasses.asdict(cfg.pyspy) if cfg.pyspy else None,
+            "kernels": dataclasses.asdict(cfg.kernels) if cfg.kernels else None,
+        },
+        "job": {"cpus": len(os.sched_getaffinity(0)), "job_id": os.environ.get("SLURM_JOB_ID")},
+        # the fields below keep the names the builder has always read from train_meta.json
+        "config_non_default": non_default,
+        "token_budget": getattr(args, "token_budget", None),
+        "max_concurrent_rollouts": getattr(args, "max_concurrent_rollouts", None),
+        "score_centering": getattr(args, "score_centering", None),
+        "num_sampler_logprobs": getattr(args, "num_sampler_logprobs", None),
+        "weight_sync_steps": getattr(args, "weight_sync_steps", None),
+        "versions": versions,
+        "world_size": trainer.accelerator.num_processes,
+        "fsdp": str(trainer.accelerator.distributed_type),
+        "mixed_precision": trainer.accelerator.mixed_precision,
+    }
+    if torch.cuda.is_available():
+        out["gpu"] = torch.cuda.get_device_name(0)
+        out["gpu_mem_total_gb"] = torch.cuda.get_device_properties(0).total_memory / 2**30
+    out.update(meta or {})
+    return out
+
+
+def _wait_for(paths, timeout):
+    end = time.time() + timeout
+    while time.time() < end and not all(os.path.exists(p) for p in paths):
+        time.sleep(0.2)
+
+
+@contextlib.contextmanager
+def profile(trainer, out, *, vllm_url=None, pyspy=None, kernels=None, cuda_sync=True, sidecar=True, build=True,
+            name=None, notes=None, meta=None, pyspy_bin=None):  # fmt: skip
+    """
+    Capture everything `trainer.train()` does inside the block into the directory `out`, then build `<out>.agprof`.
+
+    Enter it after the trainer is built and before `train()`. Under `accelerate launch` every rank enters it; rank 0
+    also owns the telemetry sidecar and the build.
+    """
+    out = os.path.abspath(out)
+    cfg = CaptureConfig(out=out, cuda_sync=cuda_sync, pyspy=pyspy, kernels=kernels)
+    rank = trainer.accelerator.process_index
+    main = trainer.accelerator.is_main_process
+    os.makedirs(out, exist_ok=True)
+    worker = getattr(trainer, "rollout_worker", None)
+    if main and worker is not None and getattr(worker, "_process", None) is not None:
+        raise RuntimeError("profile() must be entered before trainer.train(): the rollout child has already started")
+
+    status = probe(trainer, TRAINER_NAMES)
+    wt = getattr(trainer, "weight_transfer", None)
+    for hook, method in WEIGHT_TRANSFER_NAMES.items():
+        status[hook] = "off: no weight transfer on this rank" if wt is None else "ok" if hasattr(wt, method) else f"missing: weight_transfer.{method}"
+    for hook, state in status.items():
+        if state.startswith("missing"):
+            logger.warning(f"trl-asyncgrpo-profile: hook '{hook}' is off ({state})")
+
+    allow_ptrace()
+    log = SpanLog(out, f"trainer_r{rank}")
+    log.rec("hooks", status=status)
+    undo = trainer_hooks.attach(trainer, log, cfg, status)
+
+    side = None
+    if main:
+        if worker is not None and hasattr(worker, "_loop_cls"):
+            # The child is spawned in on_train_begin and calls loop_cls(**kwargs): any picklable callable works. The
+            # user's own loop class stays the base of the profiled one.
+            user_loop_cls = worker._loop_cls
+            worker._loop_cls = functools.partial(loop_hooks.build_profiled_loop, user_loop_cls, cfg)
+            undo.append(lambda: setattr(worker, "_loop_cls", user_loop_cls))
+            status["rollout_loop"] = "ok"
+        else:
+            status["rollout_loop"] = "missing: rollout_worker._loop_cls"
+            logger.warning("trl-asyncgrpo-profile: the rollout loop is not profiled (rollout_worker._loop_cls not found)")
+        vllm_url = vllm_url or getattr(trainer.args, "vllm_server_base_url", None)
+        with open(os.path.join(out, "capture.json"), "w") as f:
+            json.dump(_capture_meta(trainer, cfg, name or os.path.basename(out), vllm_url, status, notes, meta), f,
+                      indent=1, default=_json_default)  # fmt: skip
+        for stale in ("stop", "end.json", "pyspy_go", "pyspy_stop"):
+            if os.path.exists(os.path.join(out, stale)):
+                os.remove(os.path.join(out, stale))
+        if sidecar:
+            cmd = [sys.executable, "-m", "trl_asyncgrpo_profile.capture.sidecar", "--out", out, "--parent", str(os.getpid())]
+            if vllm_url:
+                cmd += ["--vllm-url", vllm_url]
+            if pyspy_bin or os.environ.get("AGPROF_PYSPY"):
+                cmd += ["--pyspy-bin", pyspy_bin or os.environ["AGPROF_PYSPY"]]
+            env = {k: v for k, v in os.environ.items() if k not in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT")}
+            env["CUDA_VISIBLE_DEVICES"] = ""  # NVML still sees the GPUs; the sidecar must never create a CUDA context
+            side = subprocess.Popen(cmd, env=env, start_new_session=True,
+                                    stdout=open(os.path.join(out, "sidecar.log"), "w"), stderr=subprocess.STDOUT)  # fmt: skip
+    try:
+        yield cfg
+    finally:
+        for fn in reversed(undo):
+            try:
+                fn()
+            except Exception:
+                log.errors += 1
+        log.close()
+        open(os.path.join(out, f"trainer_r{rank}.done"), "w").close()
+        if main:
+            if side is not None:
+                open(os.path.join(out, "stop"), "w").close()  # the sidecar stops py-spy, flushes and exits
+                try:
+                    side.wait(timeout=90)
+                except subprocess.TimeoutExpired:
+                    side.kill()
+            # the other ranks and the rollout child close their own logs; give them a moment before building
+            done = [os.path.join(out, f"trainer_r{r}.done") for r in range(trainer.accelerator.num_processes)]
+            if glob.glob(os.path.join(out, "rollout.jsonl")):
+                done.append(os.path.join(out, "rollout.done"))
+            _wait_for(done, timeout=15)
+            with open(os.path.join(out, "end.json"), "w") as f:
+                json.dump({"t_unix": time.time()}, f)
+            if build:
+                # a separate process: parsing the torch.profiler trace takes memory this process should not keep
+                r = subprocess.run([sys.executable, "-m", "trl_asyncgrpo_profile.cli", "build", out],
+                                   stdout=open(os.path.join(out, "build.log"), "w"), stderr=subprocess.STDOUT)  # fmt: skip
+                if r.returncode != 0:
+                    logger.warning(f"trl-asyncgrpo-profile: bundle build failed, see {out}/build.log; rerun `agprof build {out}`")
+                else:
+                    logger.warning(f"trl-asyncgrpo-profile: wrote {out}.agprof")
