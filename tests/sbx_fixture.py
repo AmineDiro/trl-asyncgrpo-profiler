@@ -9,6 +9,8 @@ Harbor trials of mini-swe-agent, model calls through the capture proxy, tool cal
 - trial 4: an Apptainer box the env server never stopped (the capture ends before), and its TRL rollout's result was
   lost (`ext.trial` null): joined by time
 - trial 5: an HF sandbox whose clock jumped between pulls (durations only), with no TRL rollout
+- stacks (py-spy chunk files under ext/stacks/): trial 0 sampled from the host through `nsenter -U`, trial 3 sampled
+  inside the HF sandbox (chunks on its clock), trial 1 asked for but off (ptrace denied)
 
     python tests/sbx_fixture.py OUT [--ext-only]      (--ext-only: just the env server's file, no trainer, no TRL)
 """
@@ -30,9 +32,10 @@ class Box:
     """One trial in one sandbox, written as the env server's records."""
 
     def __init__(self, out, sb, trial, cap, t, backend, image, *, start_wait=0.0, start_s=1.0, off=0.0, calls=4,
-                 tools=(), stop=True, jump=False, rtt=0.004):  # fmt: skip
+                 tools=(), stop=True, jump=False, rtt=0.004, stacks=None):  # fmt: skip
         self.out, self.sb, self.trial, self.off, self.rtt, self.jump = out, sb, trial, off, rtt, jump
         self.pid = 300
+        self.py_tools, self.files = [], {}
         R = out.append
         R({"k": "trial", "trial": trial, "task": _h(sb, "task"), "agent": AGENT, "installed": True, "keys": [cap], "ro": None, "t": t})
         R({"k": "tev", "ev": "start", "t": t, "ro": trial})
@@ -66,6 +69,14 @@ class Box:
                 self.tool_call(agent, name, x, wall, rc)
                 x += wall + 0.12
         x += 0.3
+        if stacks:
+            how, _, why = stacks.partition(":")
+            R({"k": "sbstk", "sb": sb, "t": t_up + 0.1, "on": not why, "how": None if why else how, "why": why or None, "rate": 20, "chunk_s": 5})
+            if not why:
+                a_pid, bash_pid = self.procs[agent]["pid"], self.cmds[bash]["pid"]
+                self.chunks(a_pid, [bash_pid], x0=a0 + 1.1, x1=x, kind="agent", host=how != "inside")
+                for pid, anc, c0, c1 in self.py_tools:
+                    self.chunks(pid, anc + [a_pid, bash_pid], c0, c1, kind="tool", host=how != "inside")
         self.cmds[bash]["t1"] = x + off
         self.cmds[bash].update(rc=0, u=0.01, s=0.01, cu=1.3, cs=0.2)
         self.procs[agent].update(t1=x - 0.02 + off, t1_hi=x + 0.4 + off, u=1.1, s=0.15)
@@ -99,6 +110,26 @@ class Box:
         out += self.flush()
 
     cmds, procs = None, None
+
+    def chunks(self, pid, anc, x0, x1, kind, host):
+        """py-spy chunks of 5 s at 20 Hz of one process, back to back from x0 to x1 (host times)."""
+        k, t = 0, x0
+        while t < x1 - 0.05:
+            t1 = min(x1, t + 5.0)
+            n = max(1, int((t1 - t) * 20))
+            stacks = AGENT_STACKS if kind == "agent" else TOOL_STACKS
+            name = f"envsrv-100-sb{self.sb}-p{pid}-{k}.txt"
+            text, left = "", n
+            for j, (st, share) in enumerate(stacks):
+                c = left if j == len(stacks) - 1 else int(round(n * share))
+                c, left = min(c, left), left - min(c, left)
+                if c:
+                    text += f"{st} {c}\n"
+            self.files[name] = text
+            sh = 0.0 if host else self.off
+            self.out.append({"k": "istk", "sb": self.sb, "pid": pid, "anc": anc, "t0": t + sh, "t1": t1 + sh,
+                             "clk": "host" if host else "sb", "n": n, "file": f"stacks/{name}"})  # fmt: skip
+            k, t = k + 1, t1 + 0.03
 
     def tool(self, name, phase, tq, t0, t1, rc=None):
         a = {"src": "sandbox", "phase": phase, "sb": self.sb}
@@ -153,8 +184,9 @@ class Box:
         me = self.cmds[i]["pid"]
         if name == "python3":
             me_p = self.proc("sh", t0 + 0.002, t0 + wall - 0.002, ap, cpu=0.01, pid=me)
-            self.proc("python3", t0 + 0.01, t0 + wall - 0.01, ("p", me_p), cpu=wall - 0.15, rss=30 << 20)
+            py = self.proc("python3", t0 + 0.01, t0 + wall - 0.01, ("p", me_p), cpu=wall - 0.15, rss=30 << 20)
             self.cmds[i].update(u=round(wall - 0.2, 3), s=0.04)
+            self.py_tools.append((self.procs[py]["pid"], [me], t0 + 1.0, t0 + wall - 0.01))
         elif name == "bash":  # bash -c 'sleep 3' or bash -c '...; exit 3': the nested bash logs itself
             j = self.cmd("sleep" if rc == 0 else "exit", t0 + 0.004, t0 + wall - 0.003, ("c", i), "sh", rc=rc)
             if wall > 0.5:
@@ -169,6 +201,18 @@ class Box:
         return out
 
 
+_AGENT = "<module> (mini-swe-agent:8);main (minisweagent/run/mini.py:85);run (minisweagent/agents/default.py:77);step (minisweagent/agents/default.py:90)"
+AGENT_STACKS = [
+    (_AGENT + ";query (minisweagent/agents/default.py:95);query (minisweagent/models/litellm_model.py:60);completion (litellm/main.py:1200)"
+     ";post (httpx/_client.py:1144);send (httpx/_client.py:914);handle_request (httpcore/_sync/connection_pool.py:216);read (ssl.py:1103)", 0.55),
+    (_AGENT + ";execute_actions (minisweagent/agents/default.py:120);execute (minisweagent/environments/local.py:30);run (subprocess.py:550)"
+     ";communicate (subprocess.py:1209);_communicate (subprocess.py:2115);select (selectors.py:415)", 0.3),
+    (_AGENT + ";query (minisweagent/agents/default.py:95);parse_action (minisweagent/agents/default.py:140);findall (re/__init__.py:217)", 0.1),
+    ("<module> (mini-swe-agent:8);main (minisweagent/run/mini.py:85);_bootstrap (threading.py:1032);run (threading.py:1012);wait (threading.py:355)", 0.05),
+]  # fmt: skip
+TOOL_STACKS = [("<module> (solve.py:14);fib (solve.py:6);fib (solve.py:6);fib (solve.py:6)", 0.7), ("<module> (solve.py:14);fib (solve.py:6)", 0.3)]
+
+
 def write(path, ext_only=False):
     """Write the capture into `path` (a new directory); return the expected facts the tests check."""
     os.makedirs(os.path.join(path, "ext"), exist_ok=True)
@@ -177,18 +221,23 @@ def write(path, ext_only=False):
     caps = [_h(i, "c") for i in range(6)]
     fail_tools = [("ls", 0.02, 0), ("bash", 0.03, 3), ("python3", 2.1, 0), ("bash", 3.05, 0), ("grep", 0.05, 0)]
     specs = [
-        dict(t=T + 2, backend="singularity", image="11111111", start_s=8.0, calls=6, tools=fail_tools),
-        dict(t=T + 4, backend="singularity", image="11111111", start_s=1.2, calls=5, tools=[("cd", 1.4, 0), ("cat", 0.01, 0), ("python3", 2.1, 0)]),
+        dict(t=T + 2, backend="singularity", image="11111111", start_s=8.0, calls=6, tools=fail_tools, stacks="host-nsenter"),
+        dict(t=T + 4, backend="singularity", image="11111111", start_s=1.2, calls=5, tools=[("cd", 1.4, 0), ("cat", 0.01, 0), ("python3", 2.1, 0)],
+             stacks="host:ptrace denied"),
         dict(t=T + 5, backend="singularity", image="22222222", start_wait=3.0, start_s=1.5, calls=4),
-        dict(t=T + 12, backend="hf-sandbox", image="33333333", start_s=6.0, off=37.25, calls=5, rtt=0.012),
+        dict(t=T + 12, backend="hf-sandbox", image="33333333", start_s=6.0, off=37.25, calls=5, rtt=0.012, stacks="inside"),
         dict(t=T + 20, backend="singularity", image="11111111", start_s=1.1, calls=5, stop=False),
         dict(t=T + 40, backend="hf-sandbox", image="33333333", start_s=4.0, off=5.0, calls=4, jump=True, rtt=0.015),
     ]  # fmt: skip
     pre = []
+    os.makedirs(os.path.join(path, "ext", "stacks"), exist_ok=True)
     for sb, (th, cap, spec) in enumerate(zip(trials, caps, specs)):
         recs = []
-        Box(recs, sb, th, cap, **spec)
+        box = Box(recs, sb, th, cap, **spec)
         pre += recs
+        for name, text in box.files.items():
+            with open(os.path.join(path, "ext", "stacks", name), "w") as f:
+                f.write(text)
     srv += sorted(pre, key=lambda r: r.get("t", r.get("t0", r.get("tq", r.get("t_down1", 0)))) or 0)
     with open(os.path.join(path, "ext", "envsrv-100.jsonl"), "w") as f:
         f.write("\n".join(json.dumps(r) for r in srv) + "\n")
