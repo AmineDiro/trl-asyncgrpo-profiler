@@ -358,7 +358,7 @@ async def kit_install(env, box):
     except Exception as e:  # noqa: BLE001
         why = f"install failed: {type(e).__name__}"
     box.in_state = ("full" if info["cg_own"] else "no-cgroup") if info else f"not-installed:{why}"
-    facts = {k: info[k] for k in ("pidns", "in_pid1", "btime", "cg_own", "in_clk")} if info else {}
+    facts = {k: info[k] for k in ("pidns", "in_pid1", "btime", "cg_own", "in_clk", "rec")} if info else {}
     _rec("sbkit", sb=box.sb, trial=box.trial, t0=t0, t1=time.time(), ok=info is not None, in_state=box.in_state, **facts)
     if info is None:
         return
