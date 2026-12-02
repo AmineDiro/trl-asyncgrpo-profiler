@@ -9,6 +9,7 @@ What this cannot cover is in the last test's docstring.
 
 import asyncio
 import concurrent.futures
+import contextlib
 import contextvars
 import functools
 import inspect
@@ -81,6 +82,7 @@ def in_rollout(ro=0):
     tools.group_of.set(0)
     tools.turn_reqs.set([])
     tools.subs.set({})
+    tools.sub_names.set({})
 
 
 def work(d=0.01):
@@ -745,6 +747,96 @@ def test_task_waits_are_a_share_of_task_time():
     tools, ro, _, tsumm = build_tools(rollout, done, 0, 100, [])
     assert tools["names"] == ["sql"] and tsumm["calls"] == 1 and tsumm["by_tool"]["sql"]["wait_total_s"] == 2.0
     assert ro["wait_s"] == [0.0]  # of the rollout's wall time: the other agent had a request in flight meanwhile
+
+
+def test_tasks_are_named_by_their_asyncio_task_name(cap):
+    cap.start()
+
+    async def agent(rename=None):
+        with tool_span("turn"):
+            pass
+        if rename:
+            asyncio.current_task().set_name(rename)  # after the task's first record
+        with tool_span("turn"):
+            pass
+
+    async def main():
+        in_rollout(4)
+        async with asyncio.TaskGroup() if hasattr(asyncio, "TaskGroup") else contextlib.nullcontext() as tg:
+            make = tg.create_task if tg is not None else asyncio.create_task
+            tasks = [make(agent(), name="agent 1"), make(agent(), name="x" * 200), make(agent("agent 3")), make(agent())]
+        if tg is None:
+            await asyncio.gather(*tasks)
+
+    asyncio.run(main())
+    names = [(r["sub"], r["name"]) for r in cap.records("tname")]
+    # once per task; the default name (Task-N) is no name; a long one is cut; a rename is picked up at the next record
+    assert names == [(0, "agent 1"), (1, "x" * tools.TASK_NAME_MAX), (2, "agent 3")]
+    assert all(r["ro"] == 4 for r in cap.records("tname")) and len(cap.tools()) == 8
+    # the builder hands them to the rollout, by task index; a rollout with no named task has none
+    recs = cap.records() + [{"k": "rollout", "id": 4, "g": 0, "t0": 0, "t1": time.time(), "reqs": [], "ok": True},
+                            {"k": "rollout", "id": 5, "g": 0, "t0": 0, "t1": time.time(), "reqs": [], "ok": True}]  # fmt: skip
+    _, ro, _, _ = build_tools(recs, {}, 0, time.time(), [])
+    assert ro["names"] == [{"0": "agent 1", "1": "x" * tools.TASK_NAME_MAX, "2": "agent 3"}, None]
+
+
+def test_the_sampler_names_tasks_that_never_make_a_record(cap):
+    cap.start(layers=(*auto.DEFAULT_LAYERS, "tasks"))
+    if not hasattr(asyncio.Task, "get_context"):
+        return
+
+    async def parked(fut, rename=None, record=False):
+        if record:
+            with tool_span("turn"):
+                pass
+        if rename:
+            asyncio.current_task().set_name(rename)
+        await fut
+
+    async def main():
+        fut = asyncio.get_running_loop().create_future()
+        in_rollout(9)
+        tasks = [asyncio.create_task(parked(fut), name="watcher"), asyncio.create_task(parked(fut, "agent 1", record=True)),
+                 asyncio.create_task(parked(fut))]  # fmt: skip
+        sampler = asyncio.ensure_future(auto.task_sampler(period=0.02))
+        await asyncio.sleep(0.1)
+        fut.set_result(None)
+        await asyncio.gather(*tasks)
+        await asyncio.sleep(0.05)
+        sampler.cancel()
+
+    asyncio.run(main())
+    waits = [w for w in cap.records("twait") if "parked" in w["site"]]
+    assert len(waits) == 3
+    # no request, no span: no index, so the name rides on the wait; an unnamed one carries nothing
+    assert [w.get("tn") for w in waits if w["sub"] is None].count("watcher") == 1 and {w.get("tn") for w in waits if w["sub"] is None} == {None, "watcher"}
+    # the task that made a record and was renamed afterwards gets its name when its wait is written
+    assert [(r["sub"], r["name"]) for r in cap.records("tname")] == [(0, "agent 1")]
+
+
+def test_task_time_per_task_name():
+    from trl_asyncgrpo_profile.build.tools import build_task_waits
+
+    def team(rid, t0):  # two agents: "agent 1" generates 60 of 100 s and is parked 40; "agent 2" generates all of it
+        return [
+            {"k": "rollout", "id": rid, "g": 0, "t0": t0, "t1": t0 + 100, "reqs": [rid * 10, rid * 10 + 1], "ok": True},
+            {"k": "tname", "ro": rid, "sub": 0, "name": "agent 1"}, {"k": "tname", "ro": rid, "sub": 1, "name": "agent 2"},
+            {"k": "twait", "site": "idle", "t0": t0 + 60, "t1": t0 + 100, "ok": True, "ro": rid, "g": 0, "sub": 0, "src": "span", "a": None},
+            {"k": "twait", "site": "run_team", "t0": t0, "t1": t0 + 100, "ok": True, "ro": rid, "g": 0, "sub": None, "src": "sampled", "n": 100, "tn": "team"},
+        ]  # fmt: skip
+
+    done = {10: {"t0": 0, "t1": 60, "sub": 0}, 11: {"t0": 0, "t1": 100, "sub": 1}, 20: {"t0": 200, "t1": 260, "sub": 0}, 21: {"t0": 200, "t1": 300, "sub": 1}}
+    unnamed = [{"k": "rollout", "id": 3, "g": 0, "t0": 400, "t1": 500, "reqs": [30], "ok": True}]
+    done[30] = {"t0": 400, "t1": 500}  # a record from before task indexes existed
+    table, _, _ = build_task_waits(team(1, 0) + team(2, 200) + unnamed, done, 0, 500, [])
+    assert table["tasks"] == 5 and table["time"]["generate"] == 0.84 and table["time"]["parked"] == 0.16
+    by = {r["name"]: r for r in table["by_name"]}
+    assert by["agent 1"] == {"name": "agent 1", "tasks": 2, "generate": 0.6, "parked": 0.4, "call_wait": 0.0, "call_run": 0.0, "done": 0.0, "other": 0.0}
+    assert by["agent 2"]["generate"] == 1.0 and by["agent 2"]["tasks"] == 2 and len(by) == 2
+    own = next(r for r in table["rows"] if r["own_task"])
+    assert own["task_name"] == "team" and own["share"] is None
+    # no names at all: the table says so by leaving the split out
+    assert build_task_waits(unnamed, done, 0, 500, [])[0]["by_name"] is None
 
 
 def test_rate_caps_drop_and_count(cap):

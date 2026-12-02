@@ -60,9 +60,12 @@ series/extra.json         anything under series that is not a per-sample list of
 flames/<proc>.json        collapsed stacks
 kernels.json              GPU kernel view
 extra/<key>.json          other parts of the run, e.g. extra/health_probes.json, extra/tools.json, extra/rollouts.json,
-                          extra/waits.json (waits grouped by what was waited on), extra/http_errors.json
+                          extra/waits.json (waits grouped by what was waited on), extra/http_errors.json,
+                          extra/task_waits.json, extra/task_samples.json (columns of each: docs/TOOLS.md, "In the bundle")
 findings.json             optional, hand-written findings (a findings.json in the capture dir is picked up by the build)
 ```
+
+Capture records behind the tool and task tables, in `rollout.jsonl`: `tool` (a call: `tq`, `t0`, `t1`, `ro`, `g`, `turn`, `sub`, `a`), `twait` (a task wait: `site`, `t0`, `t1`, `ro`, `g`, `sub`, `src` span or sampled, `tn` the task's name when it has no index), `tname` (`ro`, `sub`, `name`: the asyncio task name the user gave a rollout task, written once per task), `tool_limit` (`pool`, `n`, `auto`), `tasks` (the sampler's counts per place). `extra/rollouts.json` carries the names as `names`, one `{task index: name}` object or null per rollout; a reader must accept bundles without the field.
 
 No zip64, no encryption, no entry over 64 MB. `agprof check` verifies the entry sizes, that every entry named in the manifest exists and passes its CRC, that rows are sorted by time, and lists series with many missing samples.
 

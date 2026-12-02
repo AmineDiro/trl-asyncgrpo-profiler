@@ -794,7 +794,7 @@ def task_site(task):
 
 
 def _task_states():
-    """[(task, rollout, group, where, subs)] for the tasks that belong to a rollout right now."""
+    """[(task, rollout, group, where, subs, names)] for the tasks that belong to a rollout right now."""
     out = []
     me = asyncio.current_task()
     for task in asyncio.all_tasks():
@@ -804,7 +804,7 @@ def _task_states():
         ro = ctx.get(T.rollout_of)
         if ro is None:
             continue
-        out.append((task, ro, ctx.get(T.group_of), "generating" if ctx.get(T.in_turn) else task_site(task), ctx.get(T.subs)))
+        out.append((task, ro, ctx.get(T.group_of), "generating" if ctx.get(T.in_turn) else task_site(task), ctx.get(T.subs), ctx.get(T.sub_names)))
     return out
 
 
@@ -812,7 +812,7 @@ def sample_tasks():
     """{where: tasks} over the tasks that belong to a rollout right now: `generating` for a task inside a generation
     request, else where it waits (see task_site). Runs in the event-loop thread, so no task moves while it looks."""
     by = {}
-    for _, _, _, where, _ in _task_states():
+    for _, _, _, where, _, _ in _task_states():
         by[where] = by.get(where, 0) + 1
     return by
 
@@ -820,9 +820,17 @@ def sample_tasks():
 def _end_wait(log, e, period):
     """One sampled wait: a task seen at the same place in `n` samples in a row. The times are widened by half a
     period on each side, so the length is about n periods: right on average, never exact."""
-    task, ro, g, site, subs, t_first, t_last, n = e
+    task, ro, g, site, subs, t_first, t_last, n, names = e
     sub = subs.get(task) if subs is not None else None
-    log.rec("twait", site=site, t0=t_first - period / 2, t1=t_last + period / 2, ok=True, ro=ro, g=g, sub=sub, src="sampled", n=n)
+    extra = {}
+    if sub is not None:
+        T.note_task_name(task, sub, names, ro)  # a name set after the task's last request or span is still picked up
+    else:
+        # a task that made no request and no span has no index: its name, if it has one, goes on the wait itself
+        name = T.user_task_name(task)
+        if name is not None:
+            extra["tn"] = name
+    log.rec("twait", site=site, t0=t_first - period / 2, t1=t_last + period / 2, ok=True, ro=ro, g=g, sub=sub, src="sampled", n=n, **extra)
 
 
 async def task_sampler(period=TASK_SAMPLE_PERIOD_S):
@@ -830,7 +838,7 @@ async def task_sampler(period=TASK_SAMPLE_PERIOD_S):
     and one `twait` record per stretch a task stayed parked at one place outside a generation request. This is what
     shows a wait no patch can see: a future, an event, a sleep, a result another task computes."""
     st = _STATE
-    open_waits = {}  # task -> [task, rollout, group, site, subs, first sample, last sample, samples]
+    open_waits = {}  # task -> [task, rollout, group, site, subs, first sample, last sample, samples, names]
     try:
         while _STATE is st and st is not None:
             await asyncio.sleep(period)
@@ -840,7 +848,7 @@ async def task_sampler(period=TASK_SAMPLE_PERIOD_S):
                 if log is not None:
                     now = time.time()
                     by, seen = {}, set()
-                    for task, ro, g, where, subs in _task_states():
+                    for task, ro, g, where, subs, names in _task_states():
                         by[where] = by.get(where, 0) + 1
                         if where == "generating":
                             continue
@@ -851,7 +859,7 @@ async def task_sampler(period=TASK_SAMPLE_PERIOD_S):
                         else:
                             if e is not None:
                                 _end_wait(log, e, period)
-                            open_waits[task] = [task, ro, g, where, subs, now, now, 1]
+                            open_waits[task] = [task, ro, g, where, subs, now, now, 1, names]
                     for task in [t for t in open_waits if t not in seen]:
                         _end_wait(log, open_waits.pop(task), period)
                     if by:

@@ -142,6 +142,7 @@ class LoopHooks:
         token_g = _group_of.set(group_id)
         token_o = _rollout_of.set(ro)
         token_s = tools.subs.set({})
+        token_n = tools.sub_names.set({})
         t0 = time.time()
         ok = False
         try:
@@ -152,6 +153,7 @@ class LoopHooks:
             _group_of.reset(token_g)
             _rollout_of.reset(token_o)
             tools.subs.reset(token_s)
+            tools.sub_names.reset(token_n)
             self._ag.rec("rollout", id=ro, g=group_id, t0=t0, t1=time.time(), reqs=reqs, ok=ok)
         self._ag_by_completion[id(rollout.completion_ids)] = reqs
         return rollout

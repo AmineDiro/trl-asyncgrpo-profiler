@@ -69,6 +69,28 @@ Totals are shares of **task time**: the sum, over the tasks of every rollout, of
 
 Why `kind=` on `tool_span` and not a new function: the public API stays `profile`, `Steps`, `tool_span`, and a wait is the same act for the user (time this block, name it, attach attributes), with one word saying it is not a call.
 
+## Tasks inside a rollout, and their names
+
+A rollout shows several lanes ("sub-tasks") only when its `generate_one` runs several asyncio tasks, for example one per agent of a team. A rollout that does everything in the task TRL started for it has one lane and no label.
+
+Each task that makes a record (a generation request, a `tool_span`) gets an index inside its rollout, in order of its first record. It is shown as "task 1", "task 2", ... unless the task has a name. Naming is asyncio's own API, with no profiler import:
+
+```python
+async with asyncio.TaskGroup() as tg:
+    tasks = [tg.create_task(agent.run(), name=f"agent {i + 1}") for i, agent in enumerate(agents)]
+```
+
+or, from inside the coroutine, `asyncio.current_task().set_name("planner")`. The name is read with `Task.get_name()` each time the task makes a record and when the sampler ends one of its waits, so a name set after the task started is picked up; it is written once per rollout task (again only if it changes) and cut at 60 characters. A default name (`Task-12`) counts as no name.
+
+One rule: only the task name names a lane. An attribute on a span (`agent="..."`) is shown as an attribute and never used as a label, so two sources cannot disagree. With names, the Tools tab also splits task time per name over all rollouts ("agent 1" of every team together), so use role names that repeat across rollouts rather than unique ids.
+
+What is covered: any way of starting concurrent work that creates asyncio tasks inside the rollout, since tasks copy the context of the code that creates them: `asyncio.TaskGroup`, `asyncio.create_task` / `ensure_future`, `asyncio.gather` and `asyncio.wait` on coroutines (they wrap each in a task, unnamed unless you create the task yourself), `asyncio.wait_for` and `asyncio.timeout` (the same task goes on, no new lane). What is not:
+
+- Threads (`asyncio.to_thread`, `run_in_executor`): the call is attributed to the task that made it, the thread is not a lane.
+- Processes: nothing inside them is seen.
+- Tasks created outside the rollout's context: a pool of worker tasks started in `setup()` that rollouts hand work to through a queue has no rollout in its context, so its records carry no rollout and no lane.
+- A task that makes no request and no span has no index. The sampler still sees it parked, and writes its name on that wait when it has one; it gets no lane. The rollout's own task waiting for the tasks it started is the usual case.
+
 ## CPU stacks under tool code
 
 `profile(..., tool_frames=[...])` lists substrings of stack frames that belong to tool code (module or function names); `_execute_tool_calls` is always in the list. py-spy already samples every thread of the rollout worker; the builder keeps stacks through tool code down to 0.02% of samples (0.2% for the rest), and the viewer can cut each stack at its first tool frame.
@@ -79,11 +101,11 @@ Why `kind=` on `tool_span` and not a new function: the public API stays `profile
 
 `extra/tools.json`: column arrays `tq` (asked for), `t0` (started running), `t1` (done), `name` (index into `names`), `ok`, `ro` (rollout id), `g` (group), `turn`, `sub` (which of the rollout's tasks made the call, -1 = unknown), `attr` (index + 1 into `attrs`, 0 = none), plus `names`, `attrs` and `limits`.
 
-`extra/rollouts.json`: per rollout `id`, `g`, `t0`, `t1`, `gen_s`, `req_s`, `n_req`, `n_tools`, `wait_s`, `run_s`, `gen` (its generation turns as flat `[t0, t1, ...]`), `gen_sub` (the task of each turn) and `split` (per tool: call seconds waiting and running).
+`extra/rollouts.json`: per rollout `id`, `g`, `t0`, `t1`, `gen_s`, `req_s`, `n_req`, `n_tools`, `wait_s`, `run_s`, `gen` (its generation turns as flat `[t0, t1, ...]`), `gen_sub` (the task of each turn), `names` (`{task index: name}` for the tasks the user named, null when none is; absent in bundles written before names existed) and `split` (per tool: call seconds waiting and running).
 
 A rollout may run several requests at once (a team of agents, each in its own asyncio task). Every second of a rollout is counted once: `gen_s` is the time with at least one request in flight, `run_s` the rest of the time with a call running, `wait_s` the rest of the time with a call waiting. `req_s` is the sum of the request durations, so `req_s / gen_s` is the number of requests in flight. For a rollout that does one thing at a time these are the plain sums. Each record carries `sub`: the index of its asyncio task among the tasks of the rollout that made a record, in order of their first one. The One rollout view draws one lane per task when there are several.
 
-`extra/task_waits.json`: column arrays `t0`, `t1`, `site` (index into `sites`), `ro`, `g`, `sub`, `src` (0 = wait span, 1 = sampled), `attr`, plus `rows` (per site and source: `count`, `share` of task time, `p50_s`, `p90_s`, `max_s`, `own_task`), `tasks`, `task_s` and `time` (the split of task time). `extra/tools.json` also has `limits_auto`: the pools the capture found by itself. `series/tools/parked`: tasks parked.
+`extra/task_waits.json`: column arrays `t0`, `t1`, `site` (index into `sites`), `ro`, `g`, `sub`, `src` (0 = wait span, 1 = sampled), `attr`, plus `rows` (per site and source: `count`, `share` of task time, `p50_s`, `p90_s`, `max_s`, `own_task`), `tasks`, `task_s`, `time` (the split of task time) and `by_name` (the same split per task name, null without names). `extra/tools.json` also has `limits_auto`: the pools the capture found by itself. `series/tools/parked`: tasks parked.
 
 `extra/task_samples.json` (with the `tasks` layer): `samples`, `mean_tasks` and `rows` of `where`, `share`, `mean_tasks`.
 

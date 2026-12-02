@@ -56,6 +56,16 @@ def build_task_samples(rollout, T0, END):
     return {"samples": len(recs), "mean_tasks": round(n / len(recs), 1), "rows": rows}
 
 
+def task_names(rollout):
+    """{rollout id: {task index: name}} from the `tname` records: the names the user gave the asyncio tasks of a
+    rollout (the last one, if a task was renamed). Rollouts whose tasks have no name are absent."""
+    out = collections.defaultdict(dict)
+    for r in rollout:
+        if r["k"] == "tname" and r.get("ro") is not None and r.get("sub") is not None:
+            out[r["ro"]][r["sub"]] = str(r["name"])
+    return out
+
+
 def _overlap(iv, others):
     """Seconds of (a, b) covered by the sorted, non-overlapping intervals `others`."""
     a, b = iv
@@ -140,7 +150,9 @@ def build_task_waits(rollout, req_done, T0, END, ts):
             by_task[key]["cwait"].append((r["tq"], r["t0"]))
             by_task[key]["crun"].append((r["t0"], r["t1"]))
     tot = collections.Counter()
-    for (rid, _), t in by_task.items():
+    names_of = task_names(rollout)
+    per_name = collections.defaultdict(collections.Counter)  # task name -> its seconds per bucket, over all rollouts
+    for (rid, sub), t in by_task.items():
         r = ro_recs[rid]
         wall = r["t1"] - r["t0"]
         clip = lambda ivs: sorted((max(a, r["t0"]), min(b, r["t1"])) for a, b in ivs if b > r["t0"] and a < r["t1"] and b > a)  # noqa: E731
@@ -159,16 +171,33 @@ def build_task_waits(rollout, req_done, T0, END, ts):
         tot["parked"] += g_all - g_run_cw
         tot["done"] += done
         tot["other"] += max(0.0, wall - g_all - done)
+        name = names_of.get(rid, {}).get(sub)
+        if name is not None:
+            pn = per_name[name]
+            pn["tasks"] += 1
+            pn["task_s"] += wall
+            pn["generate"] += gen
+            pn["call_run"] += g_run - gen
+            pn["call_wait"] += g_run_cw - g_run
+            pn["parked"] += g_all - g_run_cw
+            pn["done"] += done
+            pn["other"] += max(0.0, wall - g_all - done)
     task_s = tot["task_s"]
 
     rows = []
     groups = collections.defaultdict(list)
+    own_names = collections.defaultdict(set)
     for r in kept:
-        groups[(r["site"], r.get("src") == "span", r.get("sub") is None)].append(r["t1"] - r["t0"])
+        key = (r["site"], r.get("src") == "span", r.get("sub") is None)
+        groups[key].append(r["t1"] - r["t0"])
+        if r.get("tn"):
+            own_names[key].add(r["tn"])
     for (site, span, own), d in groups.items():
         # `own`: the wait of a task that made no request and no call, which is the rollout's own task waiting for the
         # tasks it started; it is listed and is in no share
-        rows.append({"site": site, "src": "span" if span else "sampled", "own_task": own, "count": len(d), "total_task_s": round(sum(d), 1),
+        tn = own_names.get((site, span, own))
+        rows.append({"site": site, "src": "span" if span else "sampled", "own_task": own, "task_name": next(iter(tn)) if tn and len(tn) == 1 else None,
+                     "count": len(d), "total_task_s": round(sum(d), 1),
                      "share": None if own or not task_s else round(sum(d) / task_s, 4), "p50_s": _q(d, 0.5), "p90_s": _q(d, 0.9),
                      "max_s": round(max(d), 3)})  # fmt: skip
     rows.sort(key=lambda g: -g["total_task_s"])
@@ -176,6 +205,11 @@ def build_task_waits(rollout, req_done, T0, END, ts):
     time = {k: round(tot[k] / task_s, 4) for k in ("generate", "parked", "call_wait", "call_run", "done", "other")} if task_s else None
     table["task_s"], table["tasks"], table["time"] = round(task_s, 1), len(by_task), time
     table["covered_sampled"] = covered_n
+    # the same split per task name (an agent's role, when the user named the tasks), largest first; at most 12 names
+    table["by_name"] = [
+        {"name": n, "tasks": int(c["tasks"]), **{k: round(c[k] / c["task_s"], 4) for k in ("generate", "parked", "call_wait", "call_run", "done", "other")}}
+        for n, c in sorted(per_name.items(), key=lambda kv: -kv[1]["task_s"])[:12] if c["task_s"]
+    ] or None  # fmt: skip
 
     series = None
     counted = [r for r in kept if r.get("sub") is not None]
@@ -292,7 +326,7 @@ def build_tools(rollout, req_done, T0, END, ts):
     for r in tot:
         if r.get("ro") is not None:
             by_ro[r["ro"]].append(r)
-    rollouts = {k: [] for k in ("id", "g", "t0", "t1", "gen_s", "req_s", "n_req", "n_tools", "wait_s", "run_s", "ok", "gen", "gen_sub",
+    rollouts = {k: [] for k in ("id", "g", "t0", "t1", "gen_s", "req_s", "n_req", "n_tools", "wait_s", "run_s", "ok", "gen", "gen_sub", "names",
                                 "pre_s", "between_s", "post_s")}
     per_name = {n: {"wait": [], "run": [], "fail": 0} for n in names}
     for r in tot:
@@ -301,6 +335,7 @@ def build_tools(rollout, req_done, T0, END, ts):
         per_name[r["name"]]["run"].append(x)
         per_name[r["name"]]["fail"] += 0 if r["ok"] else 1
     ro_split = []  # per rollout: {name: [wait, run]}
+    names_of = task_names(rollout)
     for r in sorted(ro_recs, key=lambda r: r["t0"]):
         # gen: wall time with at least one request in flight; req: request seconds (larger when requests overlap)
         turns = sorted((req_done[i]["t0"], req_done[i]["t1"]) for i in r.get("reqs") or [] if i in req_done)
@@ -346,6 +381,8 @@ def build_tools(rollout, req_done, T0, END, ts):
         rollouts["gen"].append([rel(x) for i in r.get("reqs") or [] if i in req_done for x in (req_done[i]["t0"], req_done[i]["t1"])])
         # which of the rollout's tasks made each turn (see capture/tools.py `subs`); all 0 for a single-task rollout
         rollouts["gen_sub"].append([req_done[i].get("sub") or 0 for i in r.get("reqs") or [] if i in req_done])
+        # {task index: name} for the tasks the user named (asyncio task names), None when none has one
+        rollouts["names"].append({str(k): v for k, v in sorted(names_of[r["id"]].items())} if r["id"] in names_of else None)
         ro_split.append({ni[n]: [round(v[0], 3), round(v[1], 3)] for n, v in split.items()})
     rollouts["split"] = ro_split
 

@@ -29,6 +29,9 @@ turn_reqs: contextvars.ContextVar = contextvars.ContextVar("agprof_turn_reqs", d
 # runs several things at once (a team of agents, each in its own task) gets one index per task, so its requests and
 # calls can be told apart. A single-task rollout only ever has index 0.
 subs: contextvars.ContextVar = contextvars.ContextVar("agprof_subs", default=None)
+# Names of those tasks, when the user gave them one: {index: name}. asyncio's own API is the whole interface
+# (`create_task(coro, name="agent 1")`, `task.set_name(...)`); a default name (`Task-12`) counts as no name.
+sub_names: contextvars.ContextVar = contextvars.ContextVar("agprof_sub_names", default=None)
 # True while the task is inside a generation request (set by the loop hook on generate_one_turn)
 in_turn: contextvars.ContextVar = contextvars.ContextVar("agprof_in_turn", default=False)
 # The innermost manual tool_span entered in this context. Automatic capture skips what an open span already covers.
@@ -57,7 +60,36 @@ def sub_index():
     i = seen.get(task)
     if i is None:
         i = seen[task] = len(seen)
+    note_task_name(task, i, sub_names.get(), rollout_of.get())
     return i
+
+
+TASK_NAME_MAX = 60
+
+
+def user_task_name(task):
+    """The name the user gave the task, cut to TASK_NAME_MAX characters, or None for asyncio's default (`Task-12`)."""
+    try:
+        name = task.get_name()
+    except Exception:
+        return None
+    if not name or (name.startswith("Task-") and name[5:].isdigit()):
+        return None
+    return name[:TASK_NAME_MAX]
+
+
+def note_task_name(task, i, names, ro):
+    """Write the task's name once per (rollout, task index), and again only if it changes (`set_name` called after the
+    task's first record)."""
+    if names is None or _LOG is None:
+        return
+    name = user_task_name(task)
+    if name is not None and names.get(i) != name:
+        names[i] = name
+        try:
+            _LOG.rec("tname", ro=ro, sub=i, name=name)
+        except Exception:
+            _LOG.errors += 1
 
 
 def new_cover(name):
