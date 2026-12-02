@@ -241,14 +241,14 @@ def test_env_server_under_agprof_exec(tmp_path):
     ro = e["extra/rollouts.json"]
     assert ro["n_req"] == [2] and ro["sb"] == [[0]] and ro["sb_s"][0]["agent"] > 0 and ro["join"] == [None]
     sb = e["extra/sandboxes.json"]
-    assert sb["level"] == ["host"] and sb["why"] == ["in-box kit not installed"] and sb["backend"] == ["local-box"]
+    assert sb["level"] == ["no-cgroup"] and sb["backend"] == ["local-box"]  # the in-box kit is in, the box has no cgroup of its own
     summ = manifest["meta"]["summary"]["sandbox"]
     assert summ["trials"] == 1 and summ["model_calls"] == 2 and summ["model_calls_unattributed"] == 0
     assert manifest["capture"]["build_problems"] == {}
     p = subprocess.run([sys.executable, "-m", "trl_asyncgrpo_profile.cli", "sandbox", str(out)], env=env, capture_output=True, text=True)
     print(p.stdout)
     assert p.returncode == 0 and "model call" in p.stdout and "exec solve.sh [sb 0]" in p.stdout and "rc=0" in p.stdout
-    assert "level host (in-box kit not installed)" in p.stdout
+    assert "level no-cgroup" in p.stdout
 
 
 def test_a_server_log_cut_mid_line_builds(tmp_path):
