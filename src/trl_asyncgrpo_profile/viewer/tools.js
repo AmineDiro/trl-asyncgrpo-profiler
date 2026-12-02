@@ -11,7 +11,8 @@ let TOOLS = TOOLS_DEFAULT();
 function prepTools() {
   TOOLS = TOOLS_DEFAULT();
   const EMPTY = { tq: [], t0: [], t1: [], name: [], ok: [], ro: [], g: [], turn: [], attr: [], names: [], attrs: [], limits: {} };
-  const T = R.tools && R.tools.tq?.length ? R.tools : R.rollouts?.t0?.length || R.waits || R.task_samples ? EMPTY : null;
+  const TW = R.task_waits?.t0 ? R.task_waits : null;
+  const T = R.tools && R.tools.tq?.length ? R.tools : R.rollouts?.t0?.length || R.waits || R.task_samples || TW ? EMPTY : null;
   if (!T) { R.tl = null; return; }
   const n = T.tq.length, A = (i) => (T.attr[i] ? T.attrs[T.attr[i] - 1] || {} : {});
   // several declared pools (for example one for tool calls and one for grading): calls name theirs in the `pool`
@@ -21,7 +22,15 @@ function prepTools() {
   for (let i = 0; i < n; i++) { const r = T.ro[i]; if (r >= 0) { if (!R.tl.byRo.has(r)) R.tl.byRo.set(r, []); R.tl.byRo.get(r).push(i); } }
   const S = R.series.tools || {};
   R.tl.maxWait = Math.max(1, ...(S.waiting || []).map((v) => v || 0));
+  // A limit is shown only when the bundle has one: declared by the user, or found by the capture on a semaphore or an
+  // executor the calls went through. `cap` only scales the running band; without a limit it is the most calls seen
+  // running at once and is never called a pool or a number of slots.
   R.tl.cap = R.tl.limit || Math.max(1, ...(S.slots_held || []).map((v) => v || 0));
+  R.tl.waitWord = R.tl.limit ? "waiting for a slot" : "waiting";
+  R.tl.anyWait = (S.waiting || []).some((v) => v > 0);
+  // Task waits: tasks of a rollout parked on something that is not a call. Never counted with the calls.
+  R.tl.tw = TW; R.tl.maxPark = Math.max(1, ...(S.parked || []).map((v) => v || 0)); R.tl.twByRo = new Map();
+  if (TW) for (let i = 0; i < TW.t0.length; i++) { const r = TW.ro[i]; if (r >= 0) { if (!R.tl.twByRo.has(r)) R.tl.twByRo.set(r, []); R.tl.twByRo.get(r).push(i); } }
   R.tl.outcome = (i) => A(i).outcome || (T.ok[i] ? "ok" : "error");
   // A record marked `nested` (made automatically inside a wrapped call) or `outer` (a wrapper whose call a manual span
   // describes) is listed with the calls, but its time is already in another record: it adds to no total.
@@ -50,10 +59,17 @@ function toolShare(w0, w1) {
 // full pool. Above it: calls waiting for a slot, on its own scale (waiting can be many times the pool size, and on one
 // shared scale the running band would be a few pixels). A strip along the top marks a call that takes every slot.
 const LANE = { runH: 24, exH: 6 };
+// tasks parked at time t, per wait site (exact, from the wait table)
+function parkedAt(t) {
+  const TW = R.tl.tw, out = new Map(); if (!TW) return out;
+  for (let i = 0; i < TW.t0.length; i++) { if (TW.t0[i] > t) break; if (TW.t1[i] >= t && TW.sub[i] >= 0) out.set(TW.site[i], (out.get(TW.site[i]) || 0) + 1); }
+  return out;
+}
+// Up to three bands on one time axis, each with its own scale and its label on the left: tasks parked (task waits, not
+// calls), calls waiting, calls running. The running band ends at the pool size only when the bundle has a limit.
 function drawToolsLane(ctx, X, r, v0, v1, clipL, w) {
   const S = R.series.tools, tl = R.tl; if (!S || !tl) return;
   const { T } = tl, sl = slotLayout();
-  const top = r.y + 14 + LANE.exH + 2, base = r.y + r.h - 3, runTop = base - LANE.runH, waitBase = runTop - 3, waitH = waitBase - top;
   const [i0, i1] = idxRange(v0, v1), a = Math.max(0, i0 - 1), b = Math.min(R.st.length, i1 + 1);
   const area = (arr, y0, hh, max, color) => {
     let open = false; ctx.beginPath();
@@ -66,37 +82,51 @@ function drawToolsLane(ctx, X, r, v0, v1, clipL, w) {
     }
     ctx.fillStyle = color; ctx.fill();
   };
-  area(S.waiting, waitBase, waitH, tl.maxWait, cssv("--c-wait"));
-  area(S.running, base, LANE.runH, tl.cap, cssv("--c-score"));
-  // the pool size: running cannot go above this line
-  ctx.strokeStyle = cssv("--ink"); ctx.globalAlpha = 0.6; ctx.setLineDash([4, 3]); ctx.beginPath(); ctx.moveTo(clipL, runTop + 0.5); ctx.lineTo(w - 8, runTop + 0.5); ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha = 1;
+  const bands = [];
+  if (S.parked) bands.push({ arr: S.parked, max: tl.maxPark, color: cssv("--c-other"), label: `tasks parked, not calls: up to ${fmtI(tl.maxPark)}` });
+  if (S.waiting && (tl.anyWait || tl.limit)) bands.push({ arr: S.waiting, max: tl.maxWait, color: cssv("--c-wait"), label: `calls ${tl.waitWord}: up to ${fmtI(tl.maxWait)}` });
+  if (S.running && tl.n) bands.push({ arr: S.running, max: tl.cap, color: cssv("--c-score"), label: tl.limit ? `calls running, of ${fmtI(tl.limit)} slots` : "calls running (no limit)", limit: !!tl.limit });
+  const top = r.y + 4 + (sl.excl.length ? LANE.exH + 2 : 0), H = r.y + r.h - 3 - top, bh = H / Math.max(1, bands.length);
+  ctx.font = `11px ${cssv("--font-mono")}`; ctx.textBaseline = "alphabetic";
+  bands.forEach((bd, j) => {
+    const y0 = top + (j + 1) * bh - 1, hh = bh - 14;
+    area(bd.arr, y0, hh, bd.max, bd.color);
+    if (bd.limit) { ctx.strokeStyle = cssv("--ink"); ctx.globalAlpha = 0.6; ctx.setLineDash([4, 3]); ctx.beginPath(); ctx.moveTo(clipL, y0 - hh + 0.5); ctx.lineTo(w - 8, y0 - hh + 0.5); ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha = 1; }
+    // the label sits above its band on a strip of the lane's background, so data under it never runs through the text
+    const tw = ctx.measureText(bd.label).width; ctx.fillStyle = cssv("--soft"); ctx.globalAlpha = 0.85; ctx.fillRect(clipL + 2, y0 - hh - 13, tw + 6, 12); ctx.globalAlpha = 1;
+    ctx.fillStyle = cssv("--muted"); ctx.fillText(bd.label, clipL + 4, y0 - hh - 3);
+  });
   // calls that take every slot: hatched while collecting the slots, solid while running with all of them
   for (const i of sl.excl) {
     if (T.t1[i] < v0 || T.tq[i] > v1) continue;
     const xq = X(T.tq[i]), x0 = X(T.t0[i]), x1 = X(T.t1[i]);
-    ctx.fillStyle = hatch(ctx, cssv("--c-pause")); ctx.fillRect(xq, r.y + 14, Math.max(1, x0 - xq), LANE.exH);
-    ctx.fillStyle = cssv("--c-pause"); ctx.fillRect(x0, r.y + 14, Math.max(1.5, x1 - x0), LANE.exH);
+    ctx.fillStyle = hatch(ctx, cssv("--c-pause")); ctx.fillRect(xq, r.y + 2, Math.max(1, x0 - xq), LANE.exH);
+    ctx.fillStyle = cssv("--c-pause"); ctx.fillRect(x0, r.y + 2, Math.max(1.5, x1 - x0), LANE.exH);
   }
-  ctx.font = `11px ${cssv("--font-mono")}`; ctx.textBaseline = "alphabetic";
-  ctx.fillStyle = cssv("--muted");
-  ctx.fillText(`waiting for a slot: up to ${fmtI(tl.maxWait)} calls (top of this band)`, clipL + 4, r.y + 10);
-  const lbl = tl.limit ? `${fmtI(tl.limit)} slots` : `max ${fmtI(tl.cap)} running`;
-  ctx.fillStyle = cssv("--ink"); ctx.fillText(lbl, w - 12 - ctx.measureText(lbl).width, runTop - 3);
   const p = TOOLS.pin;
-  if (p && p.t1 >= v0 && p.tq <= v1) { ctx.strokeStyle = cssv("--ink"); ctx.lineWidth = 1.5; ctx.strokeRect(X(p.tq), r.y + 13, Math.max(2, X(p.t1) - X(p.tq)), r.h - 15); ctx.lineWidth = 1; }
+  if (p && p.t1 >= v0 && p.tq <= v1) { ctx.strokeStyle = cssv("--ink"); ctx.lineWidth = 1.5; ctx.strokeRect(X(p.tq), r.y + 1, Math.max(2, X(p.t1) - X(p.tq)), r.h - 3); ctx.lineWidth = 1; }
 }
 function toolsLaneTip(card, t, k) {
   const S = R.series.tools, tl = R.tl; if (!S || !tl) return "";
-  if (S.running[k] == null) return card(cssv("--soft"), "no tool call recorded here", "");
   const { T, A } = tl, sl = slotLayout(), wk = waitingAt(t), run = runningAt(t), wait = wk.reduce((x, y) => x + y, 0);   // exact at the cursor, not the nearest sample
+  const park = parkedAt(t), parked = [...park.values()].reduce((x, y) => x + y, 0);
+  if (!tl.n && !tl.tw) return card(cssv("--soft"), "nothing recorded here", "");
   const ex = sl.excl.find((i) => T.tq[i] <= t && T.t1[i] >= t);
-  const byKind = wait ? wk.map((v, j) => (v ? `<br>${SW(toolColor(j))}${esc(T.names[j])}: ${fmtI(v)} waiting` : "")).join("") : "";
-  let body = `${SW(cssv("--c-score"))}<b>${fmtI(run)}</b> running${tl.limit ? ` of ${fmtI(tl.limit)} slots` : ""}<br>${SW(cssv("--c-wait"))}<b>${fmtI(wait)}</b> waiting for a slot${byKind}`;
+  let body = "";
+  if (tl.n) {
+    body += `${SW(cssv("--c-score"))}<b>${fmtI(run)}</b> call${run === 1 ? "" : "s"} running${tl.limit ? ` of ${fmtI(tl.limit)} slots` : ""}<br>${SW(cssv("--c-wait"))}<b>${fmtI(wait)}</b> call${wait === 1 ? "" : "s"} ${tl.waitWord}`;
+    body += wk.map((v, j) => (v ? `<br>&nbsp;&nbsp;${SW(toolColor(j))}${esc(T.names[j])}: ${fmtI(v)}` : "")).join("");
+  }
+  if (tl.tw) {
+    body += `${body ? "<br>" : ""}${SW(cssv("--c-other"))}<b>${fmtI(parked)}</b> task${parked === 1 ? "" : "s"} parked, waiting for something that is not a call`;
+    body += [...park.entries()].sort((x, y) => y[1] - x[1]).map(([j, v]) => `<br>&nbsp;&nbsp;${esc(tl.tw.sites[j])}: ${fmtI(v)}`).join("");
+  }
   if (ex != null) {
     const collecting = t < T.t0[ex], a = A(ex);
     body += `<br>${SW(cssv("--c-pause"))}<b>${esc(T.names[T.name[ex]])}</b>${a.db ? " on " + esc(String(a.db)) : ""} ${collecting ? `is collecting all ${fmtI(a.slots)} slots: it holds the ones it has and waits for the rest, so no other call can start` : `holds all ${fmtI(a.slots)} slots while it runs, so no other call can start`}.`;
   }
-  return card(wait ? cssv("--c-wait") : cssv("--c-score"), wait ? `${fmtI(wait)} tool calls waiting, ${fmtI(run)} running` : `${fmtI(run)} tool calls running, none waiting`, body);
+  const head = [tl.n ? `${fmtI(run)} call${run === 1 ? "" : "s"} running, ${fmtI(wait)} ${tl.waitWord}` : "", tl.tw ? `${fmtI(parked)} task${parked === 1 ? "" : "s"} parked` : ""].filter(Boolean).join(" · ");
+  return card(wait ? cssv("--c-wait") : parked ? cssv("--c-other") : cssv("--c-score"), head, body);
 }
 
 // ---------------------------------------------------------------- drilldown tab
@@ -118,17 +148,20 @@ function toolOverview(p) {
   for (const i of idx) { const b = by[T.name[i]], [w, r] = R.tl.wr(i); b.wait.push(w); b.run.push(r); if (!T.ok[i]) b.fail++; }
   const sum = (v) => v.reduce((a, b) => a + b, 0);
   const maxTot = Math.max(1e-9, ...by.map((b) => sum(b.wait) + sum(b.run)));
+  // task-seconds of the rollouts in the window: their wall time times the tasks a rollout runs (1 unless it runs several)
+  const tpr = R.tl.tw?.tasks && R.rollouts?.t0?.length ? Math.max(1, R.tl.tw.tasks / R.rollouts.t0.length) : 1, taskS = sh ? sh.wall * tpr : 0;
   let h = "";
   if (sh) {
-    const seg = [["generating (waiting for vLLM)", sh.gen, stageColor("generating"), false], ["waiting for a tool slot", sh.wait, cssv("--c-wait"), true], ["running tools", sh.run, cssv("--c-score"), false], ["other (prompting, parsing, queueing)", sh.other, cssv("--c-other"), false]];
+    const seg = [["generating (waiting for vLLM)", sh.gen, stageColor("generating"), false], [R.tl.limit ? "calls waiting for a slot" : "calls waiting", sh.wait, cssv("--c-wait"), true], ["calls running", sh.run, cssv("--c-score"), false], ["other (prompting, parsing, queueing)", sh.other, cssv("--c-other"), false]];
     h += `<h4 class="th">Where rollout time goes <span class="small">${fmtN(sh.n)} rollouts in the window, ${fmtS(sh.wall / sh.n)} each on average</span></h4>
       <div class="tbar">${seg.map(([l, v, c, hat]) => (v > 0.002 ? `<i style="flex:${v};background:${hat ? hatchCss(c) : c}" data-tip="${esc(l)}: ${pct(v, 1)} of rollout wall time"></i>` : "")).join("")}</div>
       <div class="legend" style="border:0;padding:4px 0 0">${seg.map(([l, v, c, hat]) => `<span><i style="background:${hat ? hatchCss(c) : c}"></i>${l} <b>${pct(v, 1)}</b></span>`).join("")}</div>`;
   }
   if (sh && sh.req > sh.genS * 1.05) h += `<p class="small" style="margin-top:6px">These rollouts run several requests at once: <b>${(sh.req / sh.genS).toFixed(2)}</b> in flight on average while a rollout generates. "Generating" is the time with at least one request in flight, and each second of a rollout is counted once (generating, else a tool running, else a call waiting).</p>`;
+  h += taskTimeHtml();
   const TS = R.task_samples;
   if (TS?.rows?.length) {
-    h += `<h4 class="th">What the tasks of running rollouts are doing <span class="small">sampled once a second over the whole run: ${fmtN(TS.samples)} samples, ${TS.mean_tasks} tasks on average. A place is the innermost frame of the task that is not library code.</span></h4><table class="ttab"><thead><tr><th>Where</th><th>Share of task time</th><th>Tasks there on average</th></tr></thead><tbody>${TS.rows.slice(0, 10).map((r) => `<tr><td class="mono">${esc(r.where)}</td><td class="mono">${pct(r.share, 1)}</td><td class="mono">${r.mean_tasks}</td></tr>`).join("")}</tbody></table>`;
+    h += `<h4 class="th">Sampled task states <span class="small">the sampler's raw counts, once a second over the whole run: ${fmtN(TS.samples)} samples, ${TS.mean_tasks} tasks on average. A place is the innermost frame of the task that is not library code.</span></h4><table class="ttab"><thead><tr><th>Where</th><th>Share of sampled states</th><th>Tasks there on average</th></tr></thead><tbody>${TS.rows.slice(0, 10).map((r) => `<tr><td class="mono">${esc(r.where)}</td><td class="mono">${pct(r.share, 1)}</td><td class="mono">${r.mean_tasks}</td></tr>`).join("")}</tbody></table>`;
   }
   if (sh?.phases) {
     const ph = [["generation requests", sh.gen, stageColor("generating")], ["before the first request", sh.phases.pre, cssv("--c-collate")], ["between requests", sh.phases.between, cssv("--c-opt")], ["after the last request", sh.phases.post, cssv("--c-bwd")]];
@@ -142,22 +175,41 @@ function toolOverview(p) {
   // records the automatic capture did not write: say so next to the numbers they are missing from
   const ac = R.meta?.summary?.auto_capture?.counts, lost = ac ? (ac.dropped_rate_cap || 0) + (ac.dropped_global_cap || 0) : 0;
   if (lost || ac?.hook_errors) h += `<p class="small" style="margin-top:10px"><b class="r">Incomplete:</b> ${lost ? `${fmtN(lost)} automatic records were dropped by the rate cap (${fmtN(ac.dropped_rate_cap || 0)} per name, ${fmtN(ac.dropped_global_cap || 0)} overall), so calls and waits below are undercounted where the same call ran more than ${fmtN(R.meta.summary.auto_capture.max_records_per_s || 500)} times a second. ` : ""}${ac?.hook_errors ? `${fmtN(ac.hook_errors)} records were lost to errors inside the capture hooks.` : ""}</p>`;
-  if (!R.tl.n) { p.innerHTML = h + `<p class="small" style="margin-top:12px">No tool call was recorded in this run: no stock tool call, no thread-pool call inside a rollout, and no <code>tool_span</code>.</p><h4 class="th">Slowest rollouts in the window</h4><div id="tool-slow"></div>`; tipify(p); slowestRollouts(p); return; }
-  h += `<h4 class="th">By tool <span class="small">${fmtN(idx.length)} calls in the window. Hatched = waiting for a slot, solid = running.</span></h4><table class="ttab"><thead><tr><th>Tool</th><th>Calls</th><th>Failed</th><th>Wait p50</th><th>Wait p90</th><th>Wait max</th><th>Run p50</th><th>Run p90</th><th>Run max</th><th style="width:30%">Total time</th></tr></thead><tbody>`;
+  if (!R.tl.n) { p.innerHTML = h + `<p class="small" style="margin-top:12px">No tool call was recorded in this run: no stock tool call, no thread-pool call inside a rollout, and no <code>tool_span</code>. A tool that is a plain function called inside a custom rollout loop is not seen without a <code>tool_span</code>.</p><h4 class="th">Slowest rollouts in the window</h4><div id="tool-slow"></div>`; tipify(p); slowestRollouts(p); return; }
+  h += `<h4 class="th">By tool <span class="small">${fmtN(idx.length)} calls in the window. Hatched = ${R.tl.waitWord}, solid = running. The last column is the calls' seconds over the task-seconds of the rollouts in the window${tpr > 1.05 ? ` (${tpr.toFixed(1)} tasks per rollout)` : ""}.</span></h4><table class="ttab"><thead><tr><th>Tool</th><th>Calls</th><th>Failed</th><th>Wait p50</th><th>Wait p90</th><th>Wait max</th><th>Run p50</th><th>Run p90</th><th>Run max</th><th style="width:30%">Share of task time</th></tr></thead><tbody>`;
   T.names.forEach((nm, k) => {
     const b = by[k]; if (!b.run.length) return;
     const w = sum(b.wait), r = sum(b.run), c = toolColor(k);
+    const sp = (v) => (taskS ? (v / taskS < 0.0005 && v > 0 ? "<0.1%" : pct(v / taskS, 1)) : "–");
     h += `<tr><td>${SW(c)}${esc(nm)}</td><td>${fmtN(b.run.length)}</td><td>${b.fail ? `<b class="r">${fmtN(b.fail)}</b>` : "0"}</td><td>${fmtS(quant(b.wait, 0.5))}</td><td>${fmtS(quant(b.wait, 0.9))}</td><td>${fmtS(Math.max(...b.wait))}</td><td>${fmtS(quant(b.run, 0.5))}</td><td>${fmtS(quant(b.run, 0.9))}</td><td>${fmtS(Math.max(...b.run))}</td>
-      <td><div class="tbar s" style="width:${Math.max(2, (100 * (w + r)) / maxTot)}%"><i style="flex:${w};background:${hatchCss(c)}" data-tip="waiting ${fmtS(w)} in total"></i><i style="flex:${r};background:${c}" data-tip="running ${fmtS(r)} in total"></i></div><span class="small mono">${fmtS(w)} waiting · ${fmtS(r)} running</span></td></tr>`;
+      <td><div class="tbar s" style="width:${Math.max(2, (100 * (w + r)) / maxTot)}%"><i style="flex:${w};background:${hatchCss(c)}" data-tip="waiting: ${sp(w)} of task time (${fmtS(w)} of call time summed over calls)"></i><i style="flex:${r};background:${c}" data-tip="running: ${sp(r)} of task time (${fmtS(r)} of call time summed over calls)"></i></div><span class="small mono">${sp(w)} waiting · ${sp(r)} running</span></td></tr>`;
   });
-  h += `</tbody></table><h4 class="th">Who holds the slots, and who waits <span class="small">top: calls waiting for a slot. Bottom: one row per slot, one bar per running call.</span></h4><div id="tool-slots"></div>
-    <h4 class="th">Longest waits <span class="small">the 15 calls that waited longest in the window, and what they waited behind</span></h4><div id="tool-waits"></div>
-    <h4 class="th">Slowest rollouts in the window <span class="small">click one to read it turn by turn</span></h4><div id="tool-slow"></div>`;
+  h += `</tbody></table>`;
+  // The slot view exists only when the bundle has a limit: without one there are no slots to hold.
+  if (R.tl.limit) h += `<h4 class="th">Who holds the slots, and who waits <span class="small">top: calls waiting for a slot. Bottom: one row per slot, one bar per running call.</span></h4><div id="tool-slots"></div>`;
+  else h += `<p class="small" style="margin-top:10px">No limit applies to these calls: none was declared and the capture found no semaphore or thread pool that they went through. So there is no pool, no slot, and nothing to queue behind.</p>`;
+  if (R.tl.anyWait) h += `<h4 class="th">Longest waits <span class="small">the 15 calls that waited longest in the window${R.tl.limit ? ", and what they waited behind" : ""}</span></h4><div id="tool-waits"></div>`;
+  h += `<h4 class="th">Slowest rollouts in the window <span class="small">click one to read it turn by turn</span></h4><div id="tool-slow"></div>`;
   p.innerHTML = h;
   tipify(p);
-  const view = slotView($("#tool-slots", p), p.parentElement);
-  longestWaits($("#tool-waits", p), view);
+  const view = R.tl.limit ? slotView($("#tool-slots", p), p.parentElement) : null;
+  if (R.tl.anyWait) longestWaits($("#tool-waits", p), view);
   slowestRollouts(p);
+}
+// Task time: every task of every rollout counted for the rollout's whole wall time (four agents in a 60 s rollout are
+// 240 task-seconds). Shares only: a sum of task-seconds over a run is not a duration anyone waited.
+function taskTimeHtml() {
+  const TW = R.tl.tw; if (!TW?.time) return "";
+  const t = TW.time, multi = TW.tasks > (R.rollouts?.t0?.length || 0);
+  const seg = [["generating", t.generate, stageColor("generating"), false], ["parked: waiting for something that is not a call", t.parked, cssv("--c-other"), true], [R.tl.limit ? "calls waiting for a slot" : "calls waiting", t.call_wait, cssv("--c-wait"), true], ["calls running", t.call_run, cssv("--c-score"), false], ["done: after the task's last request, call or wait", t.done, cssv("--c-bwd"), false], ["other (prompting, parsing, not sampled)", t.other, cssv("--c-collate"), false]];
+  let h = `<h4 class="th">Where task time goes <span class="small">share of task time over the whole run: ${fmtN(TW.tasks)} tasks in ${fmtN(R.rollouts?.t0?.length || 0)} rollouts${multi ? " (a rollout runs several tasks at once, each counted for the rollout's whole duration)" : ""}</span></h4>
+    <div class="tbar">${seg.map(([l, v, c, hat]) => (v > 0.002 ? `<i style="flex:${v};background:${hat ? hatchCss(c) : c}" data-tip="${esc(l)}: ${pct(v, 1)} of task time"></i>` : "")).join("")}</div>
+    <div class="legend" style="border:0;padding:4px 0 0">${seg.map(([l, v, c, hat]) => `<span><i style="background:${hat ? hatchCss(c) : c}"></i>${l} <b>${pct(v, 1)}</b></span>`).join("")}</div>`;
+  if (TW.rows?.length) {
+    const src = (r) => (r.src === "span" ? "tool_span(kind=\"wait\")" : "sampled once a second");
+    h += `<h4 class="th">Task waits <span class="small">tasks parked on something that is not a call (a teammate's message, an event, a future), by where they wait. Not tool calls: they hold no slot and are in no tool total.</span></h4><table class="ttab"><thead><tr><th>Waiting at</th><th>Seen by</th><th>Waits</th><th>Share of task time</th><th>Median</th><th>p90</th><th>Longest</th></tr></thead><tbody>${TW.rows.slice(0, 10).map((r) => `<tr><td class="mono">${esc(r.site)}${r.own_task ? ` <span class="small">the rollout's own task, waiting for the tasks it started</span>` : ""}</td><td class="small">${src(r)}</td><td>${fmtN(r.count)}</td><td class="mono">${r.share == null ? "–" : pct(r.share, 1)}</td><td class="mono">${fmtS(r.p50_s)}</td><td class="mono">${fmtS(r.p90_s)}</td><td class="mono">${fmtS(r.max_s)}</td></tr>`).join("")}</tbody></table>${TW.rows.some((r) => r.src !== "span") ? `<p class="small">A sampled wait is as long as the number of samples that saw it: waits shorter than a second are mostly missed, and two waits at the same place with less than a second between them count as one.</p>` : ""}`;
+  }
+  return h;
 }
 function slowestRollouts(p) {
   const { T } = R.tl, S = STATS;
@@ -182,7 +234,7 @@ function otherAttrs(a) { return Object.entries(a).filter(([k]) => !KNOWN_ATTRS.h
 function tipify(root) { $$("[data-tip]", root).forEach((e) => { e.onmousemove = (ev) => showTip(ev, esc(e.dataset.tip)); e.onmouseleave = hideTip; }); }
 function callTip(i) {
   const { T, A } = R.tl, a = A(i), wait = T.t0[i] - T.tq[i], run = T.t1[i] - T.t0[i];
-  return `${SW(toolColor(T.name[i]))}<b>${esc(T.names[T.name[i]])}</b>${a.db ? ` on <b>${esc(String(a.db))}</b>` : ""}${a.nested && a.tool ? ` <span class="muted">inside ${esc(String(a.tool))}, counted there</span>` : a.outer ? ` <span class="muted">described by a tool_span inside it, counted there</span>` : ""}<br>waited <b>${fmtS(wait)}</b> for a slot, ran <b>${fmtS(run)}</b>, ${esc(R.tl.outcome(i))}${a.slots > 1 ? ` · held ${a.slots} slots` : ""}<br><span class="mono">asked at ${fmtS(T.tq[i])}${T.ro[i] >= 0 ? ` · rollout ${T.ro[i]}` : ""}${T.turn[i] >= 0 ? ` · after turn ${T.turn[i]}` : ""}${a.rows != null ? ` · ${fmtI(a.rows)} rows` : ""}</span>${a.fp ? `<br><span class="muted mono">${esc(String(a.fp).slice(0, 140))}</span>` : ""}`;
+  return `${SW(toolColor(T.name[i]))}<b>${esc(T.names[T.name[i]])}</b>${a.db ? ` on <b>${esc(String(a.db))}</b>` : ""}${a.nested && a.tool ? ` <span class="muted">inside ${esc(String(a.tool))}, counted there</span>` : a.outer ? ` <span class="muted">described by a tool_span inside it, counted there</span>` : ""}<br>waited <b>${fmtS(wait)}</b>${R.tl.limit ? " for a slot" : ""}, ran <b>${fmtS(run)}</b>, ${esc(R.tl.outcome(i))}${a.slots > 1 ? ` · held ${a.slots} slots` : ""}<br><span class="mono">asked at ${fmtS(T.tq[i])}${T.ro[i] >= 0 ? ` · rollout ${T.ro[i]}` : ""}${T.turn[i] >= 0 ? ` · after turn ${T.turn[i]}` : ""}${a.rows != null ? ` · ${fmtI(a.rows)} rows` : ""}</span>${a.fp ? `<br><span class="muted mono">${esc(String(a.fp).slice(0, 140))}</span>` : ""}`;
 }
 
 // tool wall-time flame: tool -> phase -> db -> query shape. Width = seconds summed over calls.
@@ -196,16 +248,16 @@ function toolFlame(p) {
     const tail = [];
     if (a.db != null) tail.push([String(a.db), { k }]);
     tail.push([a.fp ? String(a.fp) : R.tl.outcome(i), { k }]);
-    if (wait > 0) add([[T.names[k], { k }], ["waiting for a slot", { k, wait: true }], ...tail.map(([n, e]) => [n, { ...e, wait: true }])], wait);
+    if (wait > 0) add([[T.names[k], { k }], [R.tl.waitWord, { k, wait: true }], ...tail.map(([n, e]) => [n, { ...e, wait: true }])], wait);
     if (run > 0) add([[T.names[k], { k }], ["running", { k }], ...tail], run);
   }
   const fin = (n) => { n.ch = [...n.ch.values()].sort((a, b) => b.v - a.v); n.ch.forEach(fin); return n; };
   fin(root);
-  p.innerHTML = `<div class="small">Wall seconds of every tool call in the window, summed: tool → waiting or running → database → query shape (literals removed). ${fmtN(idx.length)} calls, ${fmtS(root.v)} in total. Hatched = waiting for a slot. Click to zoom, click the top bar to zoom out.</div><div class="crumbs"></div><canvas class="flame"></canvas>`;
+  p.innerHTML = `<div class="small">Call-seconds of every tool call in the window, summed: tool → waiting or running → the call's <code>db</code> and <code>fp</code> attributes when it has them. ${fmtN(idx.length)} calls, ${fmtS(root.v)} call-seconds. Hatched = ${R.tl.waitWord}. Task waits are not in here. Click to zoom, click the top bar to zoom out.</div><div class="crumbs"></div><canvas class="flame"></canvas>`;
   if (!root.v) { p.innerHTML += `<p class="small">No tool call in this window.</p>`; return; }
   new Flame($("canvas", p), root, {
     color: (n) => (n === root ? cssv("--c-other") : toolColor(n.k ?? 0)), hatch: (n) => n.wait, fmt: (v) => fmtS(v),
-    kind: (n) => (n === root ? "" : n.wait ? "time before the call got a slot" : "time the call was running"),
+    kind: (n) => (n === root ? "" : n.wait ? (R.tl.limit ? "time before the call got a slot" : "time before the call started running") : "time the call was running"),
     desc: (n) => `${fmtN(n.n)} calls · mean ${fmtS(n.v / Math.max(1, n.n))}${n.mx ? ` · longest ${fmtS(n.mx)}` : ""}`,
     onZoom: (anc, fl) => crumbs($(".crumbs", p), anc, fl),
   });
@@ -314,12 +366,18 @@ function toolRollout(p) {
   const lanes = multi
     ? [...subs.map((s) => [`task ${s + 1}`, cssv("--c-gen"), "s" + s]), ...(calls.some((i) => !subs.includes(subOf(i))) ? [["other calls", cssv("--c-other"), "s-1"]] : [])]
     : [["generate", cssv("--c-gen")], ...used.map((n) => [T.names[n], toolColor(n), n])];
+  // task waits of this rollout (its own task's wait for the tasks it started is left out): on the task's lane, or on
+  // a lane of their own when the rollout has one task
+  const TW = R.tl.tw, tws = (R.tl.twByRo.get(Ro.id[k]) || []).filter((i) => TW.sub[i] >= 0);
+  if (!multi && tws.length) lanes.push(["task waits", cssv("--c-other"), "tw"]);
+  const twRow = (i) => { const r = lanes.findIndex((l) => l[2] === (multi ? "s" + TW.sub[i] : "tw")); return r < 0 ? lanes.length - 1 : r; };
+  const twTip = (i) => `${SW(cssv("--c-other"))}<b>parked at ${esc(TW.sites[TW.site[i]])}</b><br>${fmtS(TW.t1[i] - TW.t0[i])} waiting for something that is not a call${TW.src[i] ? " (sampled once a second)" : ""}<br><span class="mono">${fmtS(TW.t0[i])} → ${fmtS(TW.t1[i])}</span>`;
   const genRow = (j) => (multi ? subs.indexOf(gsub[j / 2]) : 0);
   const callRow = (i) => { const r = lanes.findIndex((l) => l[2] === (multi ? "s" + subOf(i) : T.name[i])); return r < 0 ? lanes.length - 1 : r; };
   p.innerHTML = `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:6px"><label class="small">Rollout <input id="ro-id" type="number" value="${Ro.id[k]}" style="width:90px"></label><button id="ro-prev">‹ previous</button><button id="ro-next">next ›</button><button id="ro-show">Show on the timeline</button>
-    <span class="small">group ${Ro.g[k]} · ${fmtS(a)} → ${fmtS(b)} (${fmtS(b - a)}) · ${gen.length / 2} generation turn${gen.length === 2 ? "" : "s"} (${fmtS(Ro.gen_s[k])}${multi ? ` with a request in flight, ${subs.length} tasks` : ""}) · ${calls.length} tool calls (waited ${fmtS(Ro.wait_s[k])}, ran ${fmtS(Ro.run_s[k])})</span></div>
+    <span class="small">group ${Ro.g[k]} · ${fmtS(a)} → ${fmtS(b)} (${fmtS(b - a)}) · ${gen.length / 2} generation turn${gen.length === 2 ? "" : "s"} (${fmtS(Ro.gen_s[k])}${multi ? ` with a request in flight, ${subs.length} tasks` : ""}) · ${calls.length} tool calls (waited ${fmtS(Ro.wait_s[k])}, ran ${fmtS(Ro.run_s[k])})${tws.length ? ` · ${tws.length} task waits` : ""}</span></div>
     <canvas id="ro-gantt" style="width:100%"></canvas>
-    <div class="legend" style="border:0;padding:4px 0"><span><i style="background:${cssv("--c-gen")}"></i>generating</span><span><i style="background:${hatchCss(cssv("--c-wait"))}"></i>hatched: waiting for a slot</span><span><i style="background:${cssv("--c-score")}"></i>solid: tool running</span>${multi ? used.map((n) => `<span><i style="background:${toolColor(n)}"></i>${esc(T.names[n])}</span>`).join("") : ""}</div>
+    <div class="legend" style="border:0;padding:4px 0"><span><i style="background:${cssv("--c-gen")}"></i>generating</span><span><i style="background:${hatchCss(cssv("--c-wait"))}"></i>hatched: call ${R.tl.waitWord}</span><span><i style="background:${cssv("--c-score")}"></i>solid: call running</span>${tws.length ? `<span><i style="background:${hatchCss(cssv("--c-other"))}"></i>task parked, waiting for something that is not a call</span>` : ""}${multi ? used.map((n) => `<span><i style="background:${toolColor(n)}"></i>${esc(T.names[n])}</span>`).join("") : ""}</div>
     <table class="ttab"><thead><tr><th>At</th><th>What</th><th>Waited</th><th>Took</th><th>Detail</th></tr></thead><tbody id="ro-list"></tbody></table>`;
   const c = $("#ro-gantt", p), RH = 24, [ctx, w] = setupCanvas(c, lanes.length * RH + 20), L = 170;
   const X = (t) => L + ((t - a) / Math.max(1e-9, b - a)) * (w - L - 6);
@@ -327,6 +385,10 @@ function toolRollout(p) {
   lanes.forEach(([name], j) => { ctx.fillStyle = cssv("--soft"); ctx.fillRect(L, j * RH + 3, w - L - 6, RH - 6); ctx.fillStyle = cssv("--ink"); ctx.fillText(name.length > 24 ? name.slice(0, 23) + "…" : name, 2, j * RH + RH / 2); });
   const hits = [];
   for (let j = 0; j < gen.length; j += 2) { ctx.fillStyle = cssv("--c-gen"); const x = X(gen[j]), ww = Math.max(1, X(gen[j + 1]) - x), gr = genRow(j); ctx.fillRect(x, gr * RH + 4, ww, RH - 8); hits.push([x, gr, ww, `${SW(cssv("--c-gen"))}<b>generation turn ${j / 2 + 1}</b><br>${fmtS(gen[j + 1] - gen[j])} waiting for vLLM<br><span class="mono">${fmtS(gen[j])} → ${fmtS(gen[j + 1])}</span>`]); }
+  for (const i of tws) {
+    const row = twRow(i), x = X(Math.max(a, TW.t0[i])), ww = Math.max(1, X(Math.min(b, TW.t1[i])) - x);
+    ctx.fillStyle = hatch(ctx, cssv("--c-other")); ctx.fillRect(x, row * RH + 4, ww, RH - 8); hits.push([x, row, ww, twTip(i)]);
+  }
   for (const i of calls) {
     const row = callRow(i), col = toolColor(T.name[i]), y = row * RH + (multi ? 8 : 4);
     if (T.t0[i] > T.tq[i]) { ctx.fillStyle = hatch(ctx, col); ctx.fillRect(X(T.tq[i]), y, Math.max(1, X(T.t0[i]) - X(T.tq[i])), RH - 8); }
@@ -339,6 +401,7 @@ function toolRollout(p) {
   const ev = [];
   for (let j = 0; j < gen.length; j += 2) ev.push([gen[j], `<tr><td class="mono">${fmtS(gen[j])}</td><td>${SW(cssv("--c-gen"))}generation turn ${j / 2 + 1}${multi ? ` · task ${gsub[j / 2] + 1}` : ""}</td><td>–</td><td class="mono">${fmtS(gen[j + 1] - gen[j])}</td><td></td></tr>`]);
   for (const i of calls) { const at = A(i); ev.push([T.tq[i], `<tr><td class="mono">${fmtS(T.tq[i])}</td><td>${SW(toolColor(T.name[i]))}${esc(T.names[T.name[i]])}${multi && subOf(i) >= 0 ? ` · task ${subOf(i) + 1}` : ""}</td><td class="mono">${fmtS(T.t0[i] - T.tq[i])}</td><td class="mono">${fmtS(T.t1[i] - T.t0[i])}</td><td class="q mono" title="${esc(String(at.q ?? at.fp ?? ""))}">${at.db ? esc(String(at.db)) + " · " : ""}${esc(R.tl.outcome(i))}${at.rows != null ? ` · ${fmtI(at.rows)} rows` : ""}${at.fp ? " · " + esc(String(at.fp)) : ""}${otherAttrs(at) ? " · " + esc(otherAttrs(at)) : ""}</td></tr>`]); }
+  for (const i of tws) ev.push([TW.t0[i], `<tr><td class="mono">${fmtS(TW.t0[i])}</td><td>${SW(cssv("--c-other"))}parked at ${esc(TW.sites[TW.site[i]])}${multi ? ` · task ${TW.sub[i] + 1}` : ""}</td><td class="mono">${fmtS(TW.t1[i] - TW.t0[i])}</td><td>–</td><td class="q mono">${TW.src[i] ? "sampled" : "span"}${TW.attr[i] ? " · " + esc(otherAttrs(TW.attrs[TW.attr[i] - 1] || {})) : ""}</td></tr>`]);
   $("#ro-list", p).innerHTML = ev.sort((x, y) => x[0] - y[0]).map((x) => x[1]).join("");
   const go = (id) => { if (Ro.id.includes(id)) { TOOLS.ro = id; toolRollout(p); } };
   $("#ro-id", p).onchange = (e2) => go(+e2.target.value);
@@ -353,8 +416,9 @@ function toolFinding(S) {
   const sh = toolShare(S.w0, S.w1); if (!sh) return null;
   const v = sh.wait + sh.run; if (v <= 0.05) return null;
   const lim = R.tl.limit ? ` The pool has ${fmtN(R.tl.limit)} slots.` : "";
-  const h = sh.wait >= sh.run ? `Rollouts spend ${pct(sh.wait)} of their time waiting for a tool slot` : `Rollouts spend ${pct(sh.run)} of their time running tools`;
-  return [v, { h, p: `Of each rollout's wall time in this window, ${pct(sh.gen)} is generation, ${pct(sh.wait, 1)} is waiting for a tool slot and ${pct(sh.run, 1)} is tools running.${lim} A rollout that waits on a tool holds its place among the running rollouts without generating.`, go: { node: "rollout", tab: "tools" }, btn: "Show the tool calls" }];
+  const ww = R.tl.limit ? "waiting for a tool slot" : "in tool calls that wait to start";
+  const h = sh.wait >= sh.run ? `Rollouts spend ${pct(sh.wait)} of their time ${ww}` : `Rollouts spend ${pct(sh.run)} of their time running tools`;
+  return [v, { h, p: `Of each rollout's wall time in this window, ${pct(sh.gen)} is generation, ${pct(sh.wait, 1)} is ${ww} and ${pct(sh.run, 1)} is tools running.${lim} A rollout that waits on a tool holds its place among the running rollouts without generating.`, go: { node: "rollout", tab: "tools" }, btn: "Show the tool calls" }];
 }
 
 // ---------------------------------------------------------------- failed HTTP attempts the rollout loop retried
@@ -383,8 +447,12 @@ function slotLayout() {
   // one group of rows per pool; without declared pools, one group as large as the most calls seen at once (max 48)
   const groups = tl.pools ? tl.pools.map((p) => ({ ...p, free: [], rows: [] })) : [{ name: null, size: tl.limit || 0, free: [], rows: [] }];
   const groupOf = (i) => (tl.pools ? groups.find((g) => g.name === A(i).pool) || groups[0] : groups[0]);
+  // A call holds a slot only when it belongs to a pool: it names one, or the user declared a limit for the calls that
+  // name none. Limits the capture found by itself apply to the calls that went through them, not to the others.
+  const auto = new Set(T.limits_auto || []), declared = Object.keys(T.limits || {}).some((k) => !auto.has(k));
+  const pooled = (i) => !!tl.limit && ((A(i).pool != null && A(i).pool in (T.limits || {})) || declared);
   const order = [];
-  for (let i = 0; i < n; i++) if (T.t1[i] > T.t0[i] && (A(i).slots ?? 1) !== 0 && !tl.dup(i)) order.push(i);
+  for (let i = 0; i < n; i++) if (pooled(i) && T.t1[i] > T.t0[i] && (A(i).slots ?? 1) !== 0 && !tl.dup(i)) order.push(i);
   order.sort((a, b) => T.t0[a] - T.t0[b]);
   const excl = [];
   for (const i of order) {
@@ -473,7 +541,7 @@ function slotView(host, pane) {
     ctx.stroke(); ctx.lineWidth = 1;
     if (tl.limit) { ctx.setLineDash([4, 3]); ctx.globalAlpha = 0.6; ctx.beginPath(); ctx.moveTo(L, Y(tl.limit)); ctx.lineTo(W - 6, Y(tl.limit)); ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha = 1; }
     ctx.fillStyle = cssv("--muted");
-    ctx.fillText(fmtI(ymax) + " calls", 4, Y(ymax) + 4);
+    ctx.fillText(fmtI(ymax), 4, Y(ymax) + 4);   // the axis top; "calls" is in the title next to it
     if (tl.limit) { const lb = `${tl.limit} slots`; ctx.fillStyle = cssv("--ink"); ctx.fillText(lb, W - 10 - ctx.measureText(lb).width, Y(tl.limit) - 7); }
     else ctx.fillText("0", 4, Y(0) - 2);
     ctx.fillStyle = cssv("--ink"); ctx.fillText("calls waiting for a slot, by tool (area) · calls running (line)", L + 6, 9);
@@ -572,12 +640,13 @@ function longestWaits(host, view) {
   idx.sort((a, b) => T.t0[b] - T.tq[b] - (T.t0[a] - T.tq[a]));
   const top = idx.slice(0, 15);
   if (!top.length) { host.innerHTML = `<p class="small">No call waited in this window.</p>`; return; }
-  host.innerHTML = `<table class="ttab"><thead><tr><th>Asked at</th><th>Call</th><th>Waited</th><th>Ran</th><th>Waited behind</th><th></th></tr></thead><tbody>${top.map((i) => {
-    const a = A(i), wb = waitedBehind(i);
-    return `<tr><td class="mono">${fmtS(T.tq[i])}</td><td>${SW(toolColor(T.name[i]))}${esc(T.names[T.name[i]])}${a.db ? ` <span class="small">on ${esc(String(a.db))}</span>` : ""}</td><td class="mono"><b class="r">${fmtS(T.t0[i] - T.tq[i])}</b></td><td class="mono">${fmtS(T.t1[i] - T.t0[i])}</td><td>${esc(wb.text)}</td><td><button data-i="${i}">Show</button></td></tr>`;
+  host.innerHTML = `<table class="ttab"><thead><tr><th>Asked at</th><th>Call</th><th>Waited</th><th>Ran</th>${view ? "<th>Waited behind</th>" : ""}<th></th></tr></thead><tbody>${top.map((i) => {
+    const a = A(i), wb = view ? waitedBehind(i) : null;
+    return `<tr><td class="mono">${fmtS(T.tq[i])}</td><td>${SW(toolColor(T.name[i]))}${esc(T.names[T.name[i]])}${a.db ? ` <span class="small">on ${esc(String(a.db))}</span>` : ""}</td><td class="mono"><b class="r">${fmtS(T.t0[i] - T.tq[i])}</b></td><td class="mono">${fmtS(T.t1[i] - T.t0[i])}</td>${wb ? `<td>${esc(wb.text)}</td>` : ""}<td><button data-i="${i}">Show</button></td></tr>`;
   }).join("")}</tbody></table>`;
   $$("button[data-i]", host).forEach((b) => (b.onclick = () => {
     const i = +b.dataset.i, pad = Math.max(3, (T.t1[i] - T.tq[i]) * 0.25);
+    if (!view) { TOOLS.pin = { tq: T.tq[i], t0: T.t0[i], t1: T.t1[i] }; setView(T.tq[i] - pad, T.t1[i] + pad, true); return; }   // no slot view without a limit: show it on the timeline
     TOOLS.svMark = T.tq[i]; view.setRange(T.tq[i] - pad, T.t1[i] + pad);
     $("#sv-c").scrollIntoView({ block: "center", behavior: "smooth" });
   }));

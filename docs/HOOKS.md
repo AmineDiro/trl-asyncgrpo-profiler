@@ -167,7 +167,7 @@ Cost per call: `tests/test_auto.py::test_overhead_per_call` prints it. On a CPU 
 - Details only the code knows: which database, the query text, rows returned. Add them with `tool_span`.
 - An event loop that is not asyncio's own (uvloop): `run_in_executor` cannot be patched there. Not tested.
 
-Planned, not built: sizes of thread pools read from the executors and pools told apart per instance (see [ROADMAP.md](ROADMAP.md)). The task sampler exists in a first form (the `tasks` layer): counts per place, not yet tied to single rollouts.
+A thread-pool call that holds no semaphore permit gets its executor as its pool, named `thread pool <thread name prefix> (<max_workers> threads)`, so each executor is a pool of its own. Not done: TRL's own tool pool (stock tool calls are recorded by the tool wrapper, which does not name the pool). The task sampler writes counts per place and one wait per stretch a task stayed parked at one place, with its rollout and task index.
 
 ## When TRL changes
 

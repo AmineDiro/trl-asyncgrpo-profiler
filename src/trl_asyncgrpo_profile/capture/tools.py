@@ -128,6 +128,19 @@ def _write(name, t_queued, t_start, t_end, ok, attrs, manual_record):
         log.errors += 1
 
 
+def _write_wait(name, t0, t1, ok, attrs):
+    """A task parked on something that is not a call (a teammate's message, an event, a future): a `twait` record,
+    kept apart from tool calls by the builder and the viewer."""
+    log = _LOG
+    if log is None:
+        return
+    try:
+        log.rec("twait", site=str(name), t0=t0, t1=t1, ok=bool(ok), ro=rollout_of.get(), g=group_of.get(),
+                sub=sub_index(), src="span", a=attrs or None)  # fmt: skip
+    except Exception:
+        log.errors += 1
+
+
 def set_tool_limit(n, pool="tools"):
     """Tell the profile how many tool calls can run at once (the size of the pool they share), for the viewer."""
     if _LOG is not None:
@@ -135,10 +148,10 @@ def set_tool_limit(n, pool="tools"):
 
 
 class ToolSpan:
-    __slots__ = ("name", "t_queued", "t_start", "ok", "attrs", "parent", "open")
+    __slots__ = ("name", "t_queued", "t_start", "ok", "attrs", "parent", "open", "kind")
 
-    def __init__(self, name, attrs, parent=None):
-        self.name, self.attrs = name, attrs
+    def __init__(self, name, attrs, parent=None, kind="call"):
+        self.name, self.attrs, self.kind = name, attrs, kind
         self.parent, self.open = parent, True
         self.t_queued = time.time()
         self.t_start = None
@@ -165,11 +178,33 @@ class _Noop:
 _NOOP = _Noop()
 
 
+KINDS = ("call", "wait")
+
+
 @contextlib.contextmanager
-def tool_span(name, **attrs):
-    """Time one tool call. Works in sync and async code, and across `asyncio.to_thread` (the context is copied)."""
+def tool_span(name, kind="call", **attrs):
+    """Time one tool call. Works in sync and async code, and across `asyncio.to_thread` (the context is copied).
+
+    `kind="wait"`: the span is not a call. The task is parked until something else happens (a teammate's message, an
+    event, the result of another task). It is recorded as a task wait: it holds no slot, counts in no tool total, and
+    the profile shows it as a share of task time under the name given. `started()` has no meaning for it."""
+    if kind not in KINDS:
+        raise ValueError(f"tool_span(kind={kind!r}): kind is 'call' or 'wait'")
     if _LOG is None:
         yield _NOOP
+        return
+    if kind == "wait":
+        # not pushed on the manual stack: a wait covers no automatic record, and nests under nothing
+        sp = ToolSpan(name, attrs, None, kind)
+        try:
+            yield sp
+        except BaseException as e:
+            sp.ok = False
+            sp.attrs.setdefault("error", type(e).__name__)
+            raise
+        finally:
+            sp.open = False
+            _write_wait(sp.name, sp.t_queued, time.time(), sp.ok, sp.attrs)
         return
     sp = ToolSpan(name, attrs, manual.get())
     manual.set(sp)

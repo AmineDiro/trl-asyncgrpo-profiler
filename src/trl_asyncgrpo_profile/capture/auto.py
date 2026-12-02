@@ -207,6 +207,21 @@ def _sem_pool(st, attrs):
     return e[2] if first and e[3] else None
 
 
+def _executor_pool(st, ex, attrs):
+    """A thread-pool call that went through no semaphore is limited by its executor: the pool is the executor, its
+    size is `max_workers`. A call made while holding semaphore permits keeps the semaphore as its pool."""
+    if "pool" in attrs or ex is None:
+        return
+    n = getattr(ex, "_max_workers", None)
+    if not n:
+        return
+    label = f"thread pool {getattr(ex, '_thread_name_prefix', '') or 'unnamed'} ({n} threads)"
+    if st.pools.get(label) != n:
+        st.pools[label] = n
+        T._LOG.rec("tool_limit", pool=label, n=int(n), t=time.time(), auto=True)
+    attrs["pool"] = label
+
+
 def _emit(st, name, tq, t0, t1, ok, ctx, attrs, cov):
     """One automatic record. `cov`: the cover marker of the call it was made under, read when the call started."""
     log = T._LOG
@@ -312,6 +327,10 @@ def _install_threads():
                     box[1] = time.time()
 
             fut = orig(self, executor, timed, *args)
+            try:
+                _executor_pool(st, executor if executor is not None else getattr(self, "_default_executor", None), plan[1])
+            except Exception:
+                _err(st)
         else:
             # a process pool or any other executor: the function must reach it untouched (it may be pickled)
             box = _NO_SPLIT
@@ -774,37 +793,79 @@ def task_site(task):
     return f"{getattr(code, 'co_qualname', code.co_name)} ({os.path.basename(code.co_filename)}:{best.f_lineno})"
 
 
-def sample_tasks():
-    """{where: tasks} over the tasks that belong to a rollout right now: `generating` for a task inside a generation
-    request, else where it waits (see task_site). Runs in the event-loop thread, so no task moves while it looks."""
-    by = {}
+def _task_states():
+    """[(task, rollout, group, where, subs)] for the tasks that belong to a rollout right now."""
+    out = []
     me = asyncio.current_task()
     for task in asyncio.all_tasks():
         if task is me or task.done():
             continue
         ctx = task.get_context()
-        if ctx.get(T.rollout_of) is None:
+        ro = ctx.get(T.rollout_of)
+        if ro is None:
             continue
-        where = "generating" if ctx.get(T.in_turn) else task_site(task)
+        out.append((task, ro, ctx.get(T.group_of), "generating" if ctx.get(T.in_turn) else task_site(task), ctx.get(T.subs)))
+    return out
+
+
+def sample_tasks():
+    """{where: tasks} over the tasks that belong to a rollout right now: `generating` for a task inside a generation
+    request, else where it waits (see task_site). Runs in the event-loop thread, so no task moves while it looks."""
+    by = {}
+    for _, _, _, where, _ in _task_states():
         by[where] = by.get(where, 0) + 1
     return by
 
 
+def _end_wait(log, e, period):
+    """One sampled wait: a task seen at the same place in `n` samples in a row. The times are widened by half a
+    period on each side, so the length is about n periods: right on average, never exact."""
+    task, ro, g, site, subs, t_first, t_last, n = e
+    sub = subs.get(task) if subs is not None else None
+    log.rec("twait", site=site, t0=t_first - period / 2, t1=t_last + period / 2, ok=True, ro=ro, g=g, sub=sub, src="sampled", n=n)
+
+
 async def task_sampler(period=TASK_SAMPLE_PERIOD_S):
-    """What the tasks of the running rollouts are doing, once per `period`: one `tasks` record with a count per place.
-    This is what shows a wait no patch can see: a future, an event, a sleep, a result another task computes."""
+    """What the tasks of the running rollouts are doing, once per `period`: one `tasks` record with a count per place,
+    and one `twait` record per stretch a task stayed parked at one place outside a generation request. This is what
+    shows a wait no patch can see: a future, an event, a sleep, a result another task computes."""
     st = _STATE
-    while _STATE is st and st is not None:
-        await asyncio.sleep(period)
+    open_waits = {}  # task -> [task, rollout, group, site, subs, first sample, last sample, samples]
+    try:
+        while _STATE is st and st is not None:
+            await asyncio.sleep(period)
+            try:
+                c0 = time.perf_counter()
+                log = T._LOG
+                if log is not None:
+                    now = time.time()
+                    by, seen = {}, set()
+                    for task, ro, g, where, subs in _task_states():
+                        by[where] = by.get(where, 0) + 1
+                        if where == "generating":
+                            continue
+                        seen.add(task)
+                        e = open_waits.get(task)
+                        if e is not None and e[3] == where:
+                            e[6], e[7] = now, e[7] + 1
+                        else:
+                            if e is not None:
+                                _end_wait(log, e, period)
+                            open_waits[task] = [task, ro, g, where, subs, now, now, 1]
+                    for task in [t for t in open_waits if t not in seen]:
+                        _end_wait(log, open_waits.pop(task), period)
+                    if by:
+                        log.rec("tasks", t=now, by=by)
+                st.cost_s += time.perf_counter() - c0
+                st.counts["task_samples"] += 1
+            except Exception:
+                _err(st)
+    finally:
         try:
-            c0 = time.perf_counter()
             log = T._LOG
-            if log is not None:
-                by = sample_tasks()
-                if by:
-                    log.rec("tasks", t=time.time(), by=by)
-            st.cost_s += time.perf_counter() - c0
-            st.counts["task_samples"] += 1
+            for e in open_waits.values():  # the sampler is stopped while tasks are still parked
+                if log is not None:
+                    _end_wait(log, e, period)
         except Exception:
             _err(st)
 

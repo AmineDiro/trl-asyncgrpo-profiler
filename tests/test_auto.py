@@ -373,11 +373,11 @@ def test_released_and_cancelled_acquires_leave_nothing_behind(cap):
         with pytest.raises(asyncio.CancelledError):
             await t
         sem.release()
-        await asyncio.to_thread(work)  # holds nothing now: no pool
+        await asyncio.to_thread(work)  # holds no permit now: its pool is the thread pool it ran in, not the semaphore
 
     asyncio.run(main())
     (r,) = cap.tools()
-    assert "pool" not in r["a"] and r["t0"] - r["tq"] < 0.05
+    assert r["a"]["pool"].startswith("thread pool asyncio") and r["t0"] - r["tq"] < 0.05
 
 
 def test_running_time_ends_in_the_worker_not_when_the_loop_gets_to_it(cap):
@@ -646,10 +646,105 @@ def test_task_sampler_says_where_rollout_tasks_wait(cap):
     assert sum(by.values()) == 5 and by["?"] == 1
     samples = cap.records("tasks")
     assert len(samples) >= 2 and samples[0]["by"][site] == 3 and cap.state.counts["task_samples"] >= 2
+    # one sampled wait per parked task, as long as the samples that saw it; nothing for the task inside a request
+    waits = [w for w in cap.records("twait") if w["site"] == site]
+    assert len(waits) == 3 and all(w["src"] == "sampled" and w["ro"] == 7 and w["n"] >= 2 for w in waits)
+    assert all(-1e-6 <= (w["t1"] - w["t0"]) - w["n"] * 0.02 < 0.05 for w in waits)  # n periods, plus how late the samples ran
+    assert not [w for w in cap.records("twait") if w["site"] == "generating"]
     from trl_asyncgrpo_profile.build.tools import build_task_samples
 
     table = build_task_samples(samples, 0, time.time() + 1)
     assert table["rows"][0]["where"] == site and table["rows"][0]["share"] == 0.6 and table["rows"][0]["mean_tasks"] == 3.0
+
+
+def test_a_wait_span_is_a_task_wait_not_a_tool_call(cap):
+    cap.start()
+
+    async def agent():
+        with tool_span("message"):  # an inline tool: a plain function call on the event loop
+            pass
+        with tool_span("idle", kind="wait", agent="a") as sp:
+            await asyncio.to_thread(work, 0.03)  # what it waits for; an automatic record inside is still written
+            sp.set(outcome="woken")
+
+    async def main():
+        in_rollout(2)
+        await asyncio.gather(agent(), agent())
+
+    asyncio.run(main())
+    assert sorted(r["name"] for r in cap.tools()) == sorted(["message", "message", f"{__name__}.work", f"{__name__}.work"])
+    waits = cap.records("twait")
+    assert [(w["site"], w["src"], w["ro"], w["a"]) for w in waits] == [("idle", "span", 2, {"agent": "a", "outcome": "woken"})] * 2
+    assert sorted(w["sub"] for w in waits) == [0, 1] and all(0.03 <= w["t1"] - w["t0"] < 0.5 for w in waits)
+    with pytest.raises(ValueError):
+        with tool_span("x", kind="pool"):
+            pass
+
+
+def test_limits_come_from_what_calls_went_through_never_from_how_many_ran(cap):
+    cap.start()
+
+    async def main():
+        in_rollout(1)
+        for _ in range(3):  # inline calls, one after the other: this is not a pool of one
+            with tool_span("inline"):
+                time.sleep(0.002)
+        await asyncio.to_thread(work, 0.01)  # the loop's default thread pool
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3, thread_name_prefix="sql") as ex:
+            await asyncio.gather(*(asyncio.get_running_loop().run_in_executor(ex, work, 0.01) for _ in range(5)))
+        sem = asyncio.Semaphore(2)
+        async with sem:
+            await asyncio.to_thread(work, 0.01)
+
+    asyncio.run(main())
+    limits = {r["pool"]: r["n"] for r in cap.records("tool_limit")}
+    assert all(r["auto"] for r in cap.records("tool_limit"))
+    sem_pool = next(k for k in limits if k.startswith("Semaphore(2)"))
+    default_pool = next(k for k in limits if k.startswith("thread pool asyncio"))
+    assert limits["thread pool sql (3 threads)"] == 3 and limits[sem_pool] == 2 and len(limits) == 3
+    pools = [(r["name"], (r["a"] or {}).get("pool")) for r in cap.tools()]
+    assert pools[:3] == [("inline", None)] * 3
+    assert [p for _, p in pools[3:]] == [default_pool] + ["thread pool sql (3 threads)"] * 5 + [sem_pool]
+    # the builder passes the limits through and says which ones the capture found by itself
+    recs = cap.records()
+    t0, t1 = min(r["tq"] for r in cap.tools()), time.time()
+    table, _, _, summ = build_tools(recs, {}, t0, t1, [])
+    assert table["limits"] == limits and sorted(table["limits_auto"]) == sorted(limits)
+    # and a run whose calls are all inline has no limit at all
+    only_inline = [r for r in recs if r["k"] == "tool" and r["name"] == "inline"]
+    assert build_tools(only_inline, {}, t0, t1, [])[0]["limits"] == {}
+
+
+def test_task_waits_are_a_share_of_task_time():
+    from trl_asyncgrpo_profile.build.tools import build_task_waits
+
+    # one rollout of 100 s with two agents (tasks 0 and 1) and its own task, which only waits for them
+    done = {0: {"t0": 0, "t1": 40, "sub": 0}, 1: {"t0": 0, "t1": 30, "sub": 1}, 2: {"t0": 60, "t1": 100, "sub": 1}, 3: {"t0": 50, "t1": 60, "sub": 0}}
+    rollout = [
+        {"k": "rollout", "id": 0, "g": 0, "t0": 0, "t1": 100, "reqs": [0, 1, 2, 3], "ok": True},
+        # agent 0: generates 0-40, idles 40-50 (span), generates 50-60, then is done
+        {"k": "twait", "site": "idle", "t0": 40, "t1": 50, "ok": True, "ro": 0, "g": 0, "sub": 0, "src": "span", "a": None},
+        # agent 1: generates 0-30, runs a tool 30-32 after queueing 2 s for it, is parked 34-60 (seen by the sampler)
+        {"k": "tool", "name": "sql", "tq": 30, "t0": 32, "t1": 34, "ok": True, "ro": 0, "g": 0, "turn": 1, "sub": 1, "a": None},
+        {"k": "twait", "site": "Board.idle (team.py:216)", "t0": 34, "t1": 60, "ok": True, "ro": 0, "g": 0, "sub": 1, "src": "sampled", "n": 26},
+        # the sampler also saw agent 0 parked where the span already says so, and the rollout's own task
+        {"k": "twait", "site": "Board.idle (team.py:216)", "t0": 40.5, "t1": 49.5, "ok": True, "ro": 0, "g": 0, "sub": 0, "src": "sampled", "n": 9},
+        {"k": "twait", "site": "run_team (team.py:476)", "t0": 0.5, "t1": 99.5, "ok": True, "ro": 0, "g": 0, "sub": None, "src": "sampled", "n": 99},
+    ]
+    table, series, summ = build_task_waits(rollout, done, 0, 100, [45.0, 70.0])
+    assert table["tasks"] == 2 and table["task_s"] == 200.0 and table["covered_sampled"] == 1
+    assert table["time"] == {"generate": 0.6, "parked": 0.18, "call_wait": 0.01, "call_run": 0.01, "done": 0.2, "other": 0.0}
+    rows = {(r["site"], r["src"]): r for r in table["rows"]}
+    assert rows[("idle", "span")]["share"] == 0.05 and rows[("idle", "span")]["count"] == 1
+    assert rows[("Board.idle (team.py:216)", "sampled")]["share"] == 0.13 and rows[("Board.idle (team.py:216)", "sampled")]["max_s"] == 26
+    own = rows[("run_team (team.py:476)", "sampled")]
+    assert own["own_task"] and own["share"] is None
+    assert series == [2, None]  # both agents parked at 45 s; nothing known after the last wait; the own task is not counted
+    assert summ["time"] == table["time"]
+    # the tool tables know nothing of the waits
+    tools, ro, _, tsumm = build_tools(rollout, done, 0, 100, [])
+    assert tools["names"] == ["sql"] and tsumm["calls"] == 1 and tsumm["by_tool"]["sql"]["wait_total_s"] == 2.0
+    assert ro["wait_s"] == [0.0]  # of the rollout's wall time: the other agent had a request in flight meanwhile
 
 
 def test_rate_caps_drop_and_count(cap):

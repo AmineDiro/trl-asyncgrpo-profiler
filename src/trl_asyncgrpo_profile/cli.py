@@ -285,6 +285,16 @@ def cmd_push(args):
         did = ([f"published {len(bundles)} run{'s' if len(bundles) != 1 else ''}"] if bundles else []) + ([f"removed {', '.join(removed)}"] if removed else [])
         print(f"{' and '.join(did)}: {len(rows)} run{'s' if len(rows) != 1 else ''} in the Space")
         print(f"https://huggingface.co/spaces/{args.space}")
+        # read the visibility back: the Space is created private, but an existing one keeps its own setting
+        try:
+            private = hub.space_is_private(args.space)
+        except Exception:  # noqa: BLE001
+            private = None
+        if private is False and not args.public:
+            print(f"WARNING: {args.space} is PUBLIC: anyone can read these profiles. It was not made public by this command; "
+                  "set it private in the Space's settings if that is not intended.", file=sys.stderr)  # fmt: skip
+        elif private is not None:
+            print(f"the Space is {'private' if private else 'public'}")
         return 0
     rows = hub.push(bundles, args.repo, private=not args.public, path_in_repo=args.path_in_repo)
     print(f"pushed {len(bundles)} bundle{'s' if len(bundles) != 1 else ''} to https://huggingface.co/datasets/{args.repo} ({len(rows)} in its index)")

@@ -56,6 +56,144 @@ def build_task_samples(rollout, T0, END):
     return {"samples": len(recs), "mean_tasks": round(n / len(recs), 1), "rows": rows}
 
 
+def _overlap(iv, others):
+    """Seconds of (a, b) covered by the sorted, non-overlapping intervals `others`."""
+    a, b = iv
+    return sum(max(0.0, min(b, d) - max(a, c)) for c, d in others if d > a and c < b)
+
+
+def build_task_waits(rollout, req_done, T0, END, ts):
+    """
+    Task waits: a task of a rollout parked on something that is not a call (a teammate's message, an event, a future).
+    From the `twait` records: hand-written `tool_span(kind="wait")` spans (`src` span) and the stretches the task
+    sampler saw a task parked at one place (`src` sampled, lengths in whole sampling periods).
+
+    Returns (table, series, summary) or (None, None, None). The table lists the waits and, per site, their count,
+    median, longest and share of task time. Task time is the sum over the tasks of every rollout of the rollout's
+    wall time: four agents in a 60 s rollout are 240 task-seconds. `time` splits it into generating, parked,
+    calls waiting for a limit, calls running, done (after the task's last activity) and other.
+    """
+    ro_recs = {r["id"]: r for r in rollout if r["k"] == "rollout" and r["t1"] >= T0 and r["t0"] <= END}
+    recs = sorted((r for r in rollout if r["k"] == "twait" and r["t1"] >= T0 and r["t0"] <= END), key=lambda r: r["t0"])
+    if not ro_recs:
+        return None, None, None
+    rel = lambda t: round(t - T0, 4)  # noqa: E731
+
+    # a sampled wait that a hand-written span of the same task already describes is not counted a second time
+    spans = collections.defaultdict(list)
+    for r in recs:
+        if r.get("src") == "span" and r.get("ro") is not None:
+            spans[(r["ro"], r.get("sub"))].append((r["t0"], r["t1"]))
+    merged = {}
+    for k, ivs in spans.items():
+        out = []
+        for a, b in sorted(ivs):
+            if out and a <= out[-1][1]:
+                out[-1][1] = max(out[-1][1], b)
+            else:
+                out.append([a, b])
+        merged[k] = out
+    kept, covered_n = [], 0
+    for r in recs:
+        if r.get("src") != "span" and r.get("ro") is not None:
+            mine = merged.get((r["ro"], r.get("sub")))
+            if mine and _overlap((r["t0"], r["t1"]), mine) > 0.5 * (r["t1"] - r["t0"]):
+                covered_n += 1
+                continue
+        kept.append(r)
+
+    sites = sorted({r["site"] for r in kept})
+    si = {n: i for i, n in enumerate(sites)}
+    attrs, table = [], {k: [] for k in ("t0", "t1", "site", "ro", "g", "sub", "src", "attr")}
+    for r in kept:
+        table["t0"].append(rel(r["t0"]))
+        table["t1"].append(rel(r["t1"]))
+        table["site"].append(si[r["site"]])
+        table["ro"].append(-1 if r.get("ro") is None else r["ro"])
+        table["g"].append(-1 if r.get("g") is None else r["g"])
+        table["sub"].append(-1 if r.get("sub") is None else r["sub"])
+        table["src"].append(0 if r.get("src") == "span" else 1)
+        a = r.get("a")
+        if a:
+            attrs.append(a)
+            table["attr"].append(len(attrs))
+        else:
+            table["attr"].append(0)
+    table["sites"], table["attrs"] = sites, attrs
+
+    # ---- task time: per task of each rollout, what its seconds went to
+    by_task = collections.defaultdict(lambda: {"req": [], "wait": [], "cwait": [], "crun": []})
+    for rid, r in ro_recs.items():
+        for i in r.get("reqs") or []:
+            q = req_done.get(i)
+            if q is not None:
+                by_task[(rid, q.get("sub") or 0)]["req"].append((q["t0"], q["t1"]))
+    for r in kept:
+        key = (r.get("ro"), r.get("sub"))
+        if key in by_task:
+            by_task[key]["wait"].append((r["t0"], r["t1"]))
+    for r in rollout:
+        if r["k"] != "tool" or (r.get("a") or {}).get("nested") or (r.get("a") or {}).get("outer"):
+            continue
+        key = (r.get("ro"), r.get("sub") if r.get("sub") is not None else 0)
+        if key in by_task:
+            by_task[key]["cwait"].append((r["tq"], r["t0"]))
+            by_task[key]["crun"].append((r["t0"], r["t1"]))
+    tot = collections.Counter()
+    for (rid, _), t in by_task.items():
+        r = ro_recs[rid]
+        wall = r["t1"] - r["t0"]
+        clip = lambda ivs: sorted((max(a, r["t0"]), min(b, r["t1"])) for a, b in ivs if b > r["t0"] and a < r["t1"] and b > a)  # noqa: E731
+        req, wait, cwait, crun = clip(t["req"]), clip(t["wait"]), clip(t["cwait"]), clip(t["crun"])
+        # each second of the task goes to one bucket, in this order
+        gen = covered(req)[0]
+        g_run = covered(sorted(req + crun))[0]
+        g_run_cw = covered(sorted(req + crun + cwait))[0]
+        g_all = covered(sorted(req + crun + cwait + wait))[0]
+        last = max([b for _, b in req + crun + cwait + wait], default=r["t0"])
+        done = max(0.0, r["t1"] - last)
+        tot["task_s"] += wall
+        tot["generate"] += gen
+        tot["call_run"] += g_run - gen
+        tot["call_wait"] += g_run_cw - g_run
+        tot["parked"] += g_all - g_run_cw
+        tot["done"] += done
+        tot["other"] += max(0.0, wall - g_all - done)
+    task_s = tot["task_s"]
+
+    rows = []
+    groups = collections.defaultdict(list)
+    for r in kept:
+        groups[(r["site"], r.get("src") == "span", r.get("sub") is None)].append(r["t1"] - r["t0"])
+    for (site, span, own), d in groups.items():
+        # `own`: the wait of a task that made no request and no call, which is the rollout's own task waiting for the
+        # tasks it started; it is listed and is in no share
+        rows.append({"site": site, "src": "span" if span else "sampled", "own_task": own, "count": len(d), "total_task_s": round(sum(d), 1),
+                     "share": None if own or not task_s else round(sum(d) / task_s, 4), "p50_s": _q(d, 0.5), "p90_s": _q(d, 0.9),
+                     "max_s": round(max(d), 3)})  # fmt: skip
+    rows.sort(key=lambda g: -g["total_task_s"])
+    table["rows"] = rows[:40]
+    time = {k: round(tot[k] / task_s, 4) for k in ("generate", "parked", "call_wait", "call_run", "done", "other")} if task_s else None
+    table["task_s"], table["tasks"], table["time"] = round(task_s, 1), len(by_task), time
+    table["covered_sampled"] = covered_n
+
+    series = None
+    counted = [r for r in kept if r.get("sub") is not None]
+    if counted and ts:
+        ev = sorted([(r["t0"], 1) for r in counted] + [(r["t1"], -1) for r in counted])
+        t, acc, run = [e[0] for e in ev], [], 0
+        for _, w in ev:
+            run += w
+            acc.append(run)
+        first, last = counted[0]["t0"], max(r["t1"] for r in counted)
+        series = []
+        for x in ts:
+            i = bisect.bisect_right(t, x) - 1
+            series.append((acc[i] if i >= 0 else 0) if first - 1 <= x <= last + 1 else None)
+    summ = {"tasks": len(by_task), "task_s": round(task_s, 1), "time": time, "waits": len(kept), "sites": rows[:8]}
+    return (table if kept or task_s else None), series, summ
+
+
 def build_http_errors(rollout, T0, END):
     """Failed HTTP attempts the rollout loop retried: [t, error index, label index] rows, or None when none recorded."""
     recs = sorted((r for r in rollout if r["k"] == "http_err" and T0 <= r["t"] <= END), key=lambda r: r["t"])
@@ -75,7 +213,10 @@ def build_tools(rollout, req_done, T0, END, ts):
     """
     recs = sorted((r for r in rollout if r["k"] == "tool" and r["t1"] >= T0 and r["tq"] <= END), key=lambda r: r["tq"])
     ro_recs = [r for r in rollout if r["k"] == "rollout" and r["t1"] >= T0 and r["t0"] <= END]
+    # A limit exists only when the user declared one (set_tool_limit) or the capture found one that calls went
+    # through (a semaphore's value, an executor's max_workers). Nothing is inferred from how many calls ran at once.
     limits = {r["pool"]: r["n"] for r in rollout if r["k"] == "tool_limit"}
+    limits_auto = sorted({r["pool"] for r in rollout if r["k"] == "tool_limit" and r.get("auto")})
     if not recs and not ro_recs:
         return None, None, None, None
     rel = lambda t: round(t - T0, 4)  # noqa: E731
@@ -117,6 +258,7 @@ def build_tools(rollout, req_done, T0, END, ts):
     tools["names"] = names
     tools["attrs"] = attrs
     tools["limits"] = limits
+    tools["limits_auto"] = limits_auto
 
     # how many calls wait and run at each series sample, and how many pool slots the running ones hold
     def count_at(starts, ends, weights=None):

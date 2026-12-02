@@ -550,12 +550,14 @@ def build_run(RAW, NAME, warmup_steps=5):
         queue["loop_lag_s"] = lag
     series["queue"] = queue
 
-    from .tools import build_http_errors, build_task_samples, build_tools, build_waits
+    from .tools import build_http_errors, build_task_samples, build_task_waits, build_tools, build_waits
 
     auto_summ = next((r for r in reversed(rollout) if r["k"] == "auto"), None)
     waits, http_errors, http_summ, tools, rollouts, tool_series, tool_summ, task_samples = [None] * 8
+    task_waits, park_series, task_wait_summ = None, None, None
     try:
         task_samples = build_task_samples(rollout, T0, END)
+        task_waits, park_series, task_wait_summ = build_task_waits(rollout, done, T0, END, ts)
         waits = build_waits(rollout, T0, END)
         http_errors, http_summ = build_http_errors(rollout, T0, END)
         tools, rollouts, tool_series, tool_summ = build_tools(rollout, done, T0, END, ts)
@@ -563,6 +565,8 @@ def build_run(RAW, NAME, warmup_steps=5):
         problems["tools"] = repr(e)
     if tool_series:
         series["tools"] = tool_series
+    if park_series:
+        series.setdefault("tools", {})["parked"] = park_series
 
     # ---------------------------------------------------------------------------------------------------------------------
     # Flames (py-spy raw/collapsed)
@@ -970,7 +974,7 @@ def build_run(RAW, NAME, warmup_steps=5):
     meta["host"] = {k: job.get(k) for k in ("cpus", "mem_mb", "ngpu", "api_servers")}
 
     meta["tool_frames"] = tool_frames
-    run = {"build_problems": problems, "task_samples": task_samples, "waits": waits, "http_errors": http_errors, "tools": tools, "rollouts": rollouts, "meta": meta, "health_probes": health_probes, "health_probes_keepalive": health_probes_keepalive, "spans": spans, "requests": requests, "steps": steps, "series": series, "flames": flames, "kernels": kernels}
+    run = {"build_problems": problems, "task_samples": task_samples, "task_waits": task_waits, "waits": waits, "http_errors": http_errors, "tools": tools, "rollouts": rollouts, "meta": meta, "health_probes": health_probes, "health_probes_keepalive": health_probes_keepalive, "spans": spans, "requests": requests, "steps": steps, "series": series, "flames": flames, "kernels": kernels}
 
     # ---------------------------------------------------------------------------------------------------------------------
     # Summary
@@ -1043,6 +1047,8 @@ def build_run(RAW, NAME, warmup_steps=5):
         summ["http_errors"] = http_summ
     if waits:
         summ["waits"] = {"count": waits["count"], "total_s": waits["total_s"], "top": waits["groups"][:5]}
+    if task_wait_summ:
+        summ["task_waits"] = task_wait_summ
     if auto_summ:
         summ["auto_capture"] = {k: v for k, v in auto_summ.items() if k != "k"}
     if lag_recs:

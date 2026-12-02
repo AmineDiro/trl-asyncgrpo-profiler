@@ -142,6 +142,12 @@ def push_space(bundles, space, private=True, title=None, remove=(), viewer_dir=N
     return rows, removed
 
 
+def space_is_private(space):
+    """Whether the Space is private right now, read back from the Hub. `--space` only sets the visibility when it creates
+    the Space: one that already exists keeps what its settings say, whoever changed them."""
+    return bool(_hub().HfApi().space_info(space).private)
+
+
 def pull(repo, dest):
     """Download every bundle of the repo (and its index.json) into `dest`. Returns the directory."""
     hf = _hub()

@@ -30,6 +30,7 @@ def get_stock(item): ...
 record_tool("get_price", t_asked, t_started, t_finished, ok=True, db="price list")
 ```
 
+- `tool_span("name", kind="wait")` marks a span that is not a call: the task is parked until something else happens (a teammate's message, an event, the result of another task). It is recorded as a task wait, see below. The default is `kind="call"`.
 - An exception inside a span marks the call as failed and is re-raised. Without `started()` the whole span counts as running.
 - A span covers what happens inside it: automatic records made while it is open are skipped, so nothing is counted twice. Under TRL's stock tool calling, a tool that opens a span is described by the span: the tool's own record is kept, marked `outer`, and adds to no total. A span opened inside another span is marked `nested` in the same way.
 - When no capture is active all of these return at once, so they can stay in the code. `from trl_asyncgrpo_profile import tool_span` does not import torch.
@@ -56,6 +57,18 @@ Size: attributes are stored once per call as JSON. Keep them short: in the text-
 
 Three more records come from the loop hooks: one `rollout` per `generate_one` (its start, end and generation requests); one request per `_post` to a completions endpoint made outside `generate_one_turn`, so a custom loop that samples by itself still gets its requests recorded; and one `http_err` per failed attempt inside TRL's `_retry`, which otherwise hides transport errors from every other hook.
 
+## Limits, slots and task waits
+
+Three different things used to be drawn as "waiting for a slot". They are kept apart:
+
+- **A limit** exists only when one was declared (`set_tool_limit`) or found by the capture on something the calls went through: an asyncio semaphore's value, or the `max_workers` of the thread pool a call ran in (when it held no semaphore). Nothing is inferred from how many calls happened to run at once. A tool that is a plain function called on the event loop runs one at a time because the loop does, and that is not a pool of one.
+- **A slot** is one unit of such a limit. The slot view, "calls waiting for a slot" and "who holds the slots" are shown only for a run that has a limit. Without one, calls are drawn as running, and time before a call started is plain "waiting".
+- **A task wait** is a task of a rollout parked on something that is not a call. It comes from `tool_span(kind="wait")` or from the `tasks` layer, which samples once a second where rollout tasks are parked and writes one wait per stretch a task stayed at one place. Task waits hold no slot, are in no tool total and are never counted as calls waiting. A sampled wait that a hand-written wait span of the same task covers is dropped.
+
+Totals are shares of **task time**: the sum, over the tasks of every rollout, of the rollout's wall time (four agents in a 60 s rollout are 240 task-seconds). The Tools tab splits it into generating, parked, calls waiting, calls running, done (after the task's last activity) and other, and lists each wait site with its count, median, longest wait and share. A sum of task-seconds is never shown as a duration.
+
+Why `kind=` on `tool_span` and not a new function: the public API stays `profile`, `Steps`, `tool_span`, and a wait is the same act for the user (time this block, name it, attach attributes), with one word saying it is not a call.
+
 ## CPU stacks under tool code
 
 `profile(..., tool_frames=[...])` lists substrings of stack frames that belong to tool code (module or function names); `_execute_tool_calls` is always in the list. py-spy already samples every thread of the rollout worker; the builder keeps stacks through tool code down to 0.02% of samples (0.2% for the rest), and the viewer can cut each stack at its first tool frame.
@@ -70,6 +83,8 @@ Three more records come from the loop hooks: one `rollout` per `generate_one` (i
 
 A rollout may run several requests at once (a team of agents, each in its own asyncio task). Every second of a rollout is counted once: `gen_s` is the time with at least one request in flight, `run_s` the rest of the time with a call running, `wait_s` the rest of the time with a call waiting. `req_s` is the sum of the request durations, so `req_s / gen_s` is the number of requests in flight. For a rollout that does one thing at a time these are the plain sums. Each record carries `sub`: the index of its asyncio task among the tasks of the rollout that made a record, in order of their first one. The One rollout view draws one lane per task when there are several.
 
+`extra/task_waits.json`: column arrays `t0`, `t1`, `site` (index into `sites`), `ro`, `g`, `sub`, `src` (0 = wait span, 1 = sampled), `attr`, plus `rows` (per site and source: `count`, `share` of task time, `p50_s`, `p90_s`, `max_s`, `own_task`), `tasks`, `task_s` and `time` (the split of task time). `extra/tools.json` also has `limits_auto`: the pools the capture found by itself. `series/tools/parked`: tasks parked.
+
 `extra/task_samples.json` (with the `tasks` layer): `samples`, `mean_tasks` and `rows` of `where`, `share`, `mean_tasks`.
 
 `series/tools/{waiting,running,slots_held}`: counts on the telemetry time base.
@@ -82,7 +97,7 @@ Full query texts are kept (cut at 1,500 characters by the instrumented code in t
 
 ## In the viewer
 
-- **Timeline lane "tool calls"**: calls running (bottom band, scaled to the pool size) and calls waiting for a slot (band above, own scale), with a strip marking a call that takes every slot. Hover gives exact counts, per tool.
+- **Timeline lane "tool calls"**: up to three bands, each labelled: tasks parked (task waits, not calls), calls waiting, calls running. Only a run with a limit shows the pool size (dashed line), "waiting for a slot" and the strip marking a call that takes every slot. Hover gives exact counts, calls per tool and parked tasks per wait site.
 - **Timeline lane "failed requests"**: one tick per HTTP attempt to vLLM that failed and was retried.
 - **Rollout worker → Tools**:
   - *Overview*: where rollout time goes, per-tool wait and run percentiles, the slot view (waiting by tool above, one row per slot below, zoomable), the 15 longest waits with what each waited behind, slowest rollouts.
