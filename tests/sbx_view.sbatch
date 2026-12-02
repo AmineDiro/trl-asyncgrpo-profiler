@@ -1,9 +1,11 @@
 #!/bin/bash
-# An env server's capture (two Harbor trials in a local box, model calls through a proxy) under `agprof exec --out`,
-# built ext/-only, printed with `agprof sandbox`, and opened in the viewer.   sbatch -p <cpu partition> tests/sbx_view.sbatch
+# The sandbox views in the real viewer, on three bundles: an env server's capture (two Harbor trials in a local box,
+# model calls through a proxy) under `agprof exec --out`, built ext/-only and printed with `agprof sandbox`; the
+# fixture capture with the inside of six sandboxes (tests/sbx_fixture.py), with a trainer; the same, ext/-only.
+#   sbatch -p <cpu partition> tests/sbx_view.sbatch
 #   AGPROF_CHROMIUM_ENV: script printing the LD_LIBRARY_PATH lines headless Chromium needs on this node
 #SBATCH --job-name=agprof-sbx-view
-#SBATCH --time=00:20:00
+#SBATCH --time=00:30:00
 #SBATCH --output=tests/logs/%x-%j.out
 set -uo pipefail
 cd "${SLURM_SUBMIT_DIR:-.}"
@@ -15,5 +17,18 @@ W=$L/tests/out/sbx; rm -rf $W; mkdir -p $W
 $PY -m trl_asyncgrpo_profile.cli build $W/server | head -3
 $PY -m trl_asyncgrpo_profile.cli check $W/server.agprof
 $PY -m trl_asyncgrpo_profile.cli sandbox $W/server 1
+for name in inside inside-ext; do
+    $PY tests/sbx_fixture.py $W/$name $([ $name = inside-ext ] && echo --ext-only)
+    $PY -m trl_asyncgrpo_profile.cli build $W/$name | head -3
+    $PY -m trl_asyncgrpo_profile.cli check $W/$name.agprof
+done
+$PY -m trl_asyncgrpo_profile.cli sandbox $W/inside 0
 [ -z "${AGPROF_CHROMIUM_ENV:-}" ] || source <("$AGPROF_CHROMIUM_ENV")
-cd tests && uv run --no-project --with playwright==1.55.0 --with numpy python sbx_view_check.py $W/shots $W/server.agprof; echo "viewer rc=$?"
+rc=0
+cd tests
+run() { uv run --no-project --with playwright==1.55.0 --with numpy python sbx_view_check.py "$@" || rc=1; }
+run $W/shots/server $W/server.agprof --min-cmds 0 --cap 0 --calls "start,exec solve.sh,upload_dir,stop,phase=agent,phase=grade,phase=teardown"
+run $W/shots/inside $W/inside.agprof --ro 0 --cap 4
+run $W/shots/inside-ext $W/inside-ext.agprof --cap 4
+echo "viewer rc=$rc"
+exit $rc

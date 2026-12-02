@@ -369,12 +369,16 @@ class Inside:
         def wall(r):
             return (r.get("t1_hi") or r.get("t1") or 0) - (r.get("t0") or r.get("t1") or 0)
 
+        subs = collections.defaultdict(list)  # command -> the commands it started
+        for j, i in enumerate(parent):
+            if i is not None:
+                subs[i].append(cmds[j])
         names = []
         for i, c in enumerate(cmds):
             name = c.get("name")
             if name in WRAPPERS or name is None:
                 ks = [p for p in kids[i] if p.get("comm")]
-                sub = [cmds[j] for j in range(len(cmds)) if parent[j] == i and cmds[j].get("name") not in WRAPPERS + (None,)]
+                sub = [s for s in subs[i] if s.get("name") not in WRAPPERS + (None,)]
                 if ks:
                     name = max(ks, key=wall)["comm"]
                 elif sub:
