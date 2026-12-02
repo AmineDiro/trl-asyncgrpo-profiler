@@ -62,6 +62,7 @@ def by_kind(records, kind, src=None):
 
 
 BUSY = "python3 -c 'import time\nt=time.time()\nwhile time.time()-t<0.3: pass'"
+TICK = 0.7  # wait this long after a command: the poller's next tick has seen it gone (its end)
 
 
 # ---------------------------------------------------------------- install
@@ -75,6 +76,18 @@ def test_install_reports_the_box(kit):
     assert abs(kit["in_clk"] - time.time()) < 5 and kit["in_pid1"] < time.time()
     assert kit["rec"] > 0 and kit["bash"]
     assert oct(os.stat(kit["d"]).st_mode)[-4:] == "1777"
+
+
+def test_install_readable_by_another_user_under_umask_077(tmp_path):
+    # the install runs as root with root's umask; the agent may be another user, who must read the hook and the module
+    out = sh("umask 077; " + sp.install_command(str(tmp_path / "k")), timeout=10)
+    try:
+        assert sp.parse_install(out.stdout) is not None, out
+        for f in ("hook.sh", "py/sitecustomize.py", "rec.sh"):
+            assert os.stat(tmp_path / "k" / f).st_mode & 0o444 == 0o444, f
+        assert os.stat(tmp_path / "k" / "py").st_mode & 0o555 == 0o555
+    finally:
+        open(tmp_path / "k" / "stop", "w").close()
 
 
 def test_install_fails_closed(tmp_path):
@@ -92,23 +105,27 @@ def test_install_fails_closed(tmp_path):
 
 @pytest.mark.skipif(BASH is None, reason="no bash")
 @pytest.mark.parametrize("epoch", [True, False], ids=["epochrealtime", "no-epochrealtime"])
-def test_hook_exit_codes_and_children_cpu(kit, tmp_path, epoch):
+def test_hook_ends_come_from_the_poller(kit, tmp_path, epoch):
     env = env_with(kit)
     if not epoch:  # bash before 5.0 has no EPOCHREALTIME: the hook falls back to /proc/uptime
-        pre = tmp_path / "pre.sh"
-        pre.write_text(f"unset EPOCHREALTIME\n. {kit['d']}/hook.sh\n")
-        env["BASH_ENV"] = str(pre)
+        pre = os.path.join(kit["d"], "pre.sh")  # the hook itself as BASH_ENV, next to its log (sourced by hand it skips)
+        with open(pre, "w") as f:
+            f.write("unset EPOCHREALTIME\n" + open(kit["d"] + "/hook.sh").read())
+        env["BASH_ENV"] = pre
     t = time.time()
-    rcs = [subprocess.run(["bash", "-c", c], env=env).returncode for c in ["/bin/true", "sleep 0.2", "echo hi >/dev/null; exit 3", BUSY]]
+    rcs = [subprocess.run(["bash", "-c", c], env=env).returncode for c in ["/bin/true", "sleep 1.2", "echo hi >/dev/null; exit 3", BUSY]]
     assert rcs == [0, 0, 3, 0]
+    time.sleep(TICK)
     state = sp.new_state(kit)
     recs, p = pull(state)
-    cmds = by_kind(recs, "icmd", "sh")
+    cmds = sorted(by_kind(recs, "icmd", "sh"), key=lambda r: r["t0"])
     assert p["ok"] and p["bad"] == 0
-    assert [(r["name"], r["rc"]) for r in cmds] == [("true", 0), ("sleep", 0), ("echo", 3), ("python3", 0)]
-    assert all(t - 1 < r["t0"] <= r["t1"] < time.time() + 1 for r in cmds)
-    assert 0.19 < cmds[1]["t1"] - cmds[1]["t0"] < 0.4
-    assert cmds[3]["cu"] >= 0.25 and cmds[0]["cu"] < 0.05
+    assert [(r["name"], r["rc"]) for r in cmds] == [("true", None), ("sleep", None), ("echo", None), ("python3", None)]
+    assert all(t - 1 < r["t0"] <= r["t1"] < r["t1_hi"] < time.time() + 1 for r in cmds)
+    assert all(r["t1_hi"] - r["t1"] < 0.7 for r in cmds)  # within one tick of the poller (plus its walk)
+    sleep = cmds[1]  # seen alive: last seen 0.7 s before it ended at most, seen gone after
+    assert 0.5 < sleep["t1"] - sleep["t0"] <= 1.25 and sleep["t1_hi"] - sleep["t0"] >= 1.2 and sleep["u"] is not None
+    assert cmds[0]["t1"] == cmds[0]["t0"] and cmds[0]["u"] is None  # never seen: ended before the next tick
     assert all(r["ppid"] == os.getpid() for r in cmds)
 
 
@@ -116,11 +133,12 @@ def test_hook_exit_codes_and_children_cpu(kit, tmp_path, epoch):
 def test_hook_nested_bash_logs_each_once(kit):
     env = env_with(kit)
     subprocess.run(["bash", "-c", 'bash -c "ls / >/dev/null"; . "$BASH_ENV"; . "$BASH_ENV"; true'], env=env, check=True)
+    time.sleep(TICK)
     cmds = by_kind(pull(sp.new_state(kit))[0], "icmd")
     assert sorted(r["name"] for r in cmds) == ["bash", "ls"]
     outer = next(r for r in cmds if r["name"] == "bash")
     inner = next(r for r in cmds if r["name"] == "ls")
-    assert inner["ppid"] == outer["pid"] and outer["t0"] < inner["t0"] < inner["t1"] < outer["t1"]
+    assert inner["ppid"] == outer["pid"] and outer["t0"] < inner["t0"] <= inner["t1_hi"] <= outer["t1_hi"]
 
 
 @pytest.mark.skipif(BASH is None, reason="no bash")
@@ -134,22 +152,27 @@ def test_hook_chains_the_images_bash_env(tmp_path):
         assert info["bash_env"] == str(img)
         r = subprocess.run(["bash", "-c", 'echo "$IMAGE_VAR"'], env=env_with(info), capture_output=True)
         assert r.stdout == b"from-image\n" and marker.read_text() == "sourced\n"
+        time.sleep(TICK)
         assert [c["name"] for c in by_kind(pull(sp.new_state(info))[0], "icmd")] == ["echo"]
     finally:
         open(tmp_path / "k" / "stop", "w").close()
 
 
 @pytest.mark.skipif(BASH is None, reason="no bash")
-def test_hook_command_with_its_own_exit_trap_has_no_end(kit):
+def test_hook_command_with_its_own_exit_trap_or_exec_has_an_end(kit):
     env = env_with(kit)
     r = subprocess.run(["bash", "-c", "trap 'echo bye' EXIT; exit 2"], env=env, capture_output=True)
     assert r.stdout == b"bye\n" and r.returncode == 2
     subprocess.run(["bash", "-c", "exec /bin/true"], env=env, check=True)
+    p = subprocess.Popen(["bash", "-c", "sleep 30"], env=env)  # still running at the final pull
+    time.sleep(TICK)
     state = sp.new_state(kit)
-    assert by_kind(pull(state)[0], "icmd") == []  # still waiting for an end
+    cmds = by_kind(pull(state)[0], "icmd")
+    assert sorted(r["name"] for r in cmds) == ["exec", "trap"] and all(r["t1_hi"] and not r.get("noend") for r in cmds)
     cmds = by_kind(pull(state, final=True)[0], "icmd")
-    assert sorted(r["name"] for r in cmds) == ["exec", "trap"]
-    assert all(r["noend"] and r["t1"] is None and r["rc"] is None and r["t0"] for r in cmds)
+    p.kill()
+    p.wait()
+    assert [(r["name"], r["noend"], r["t1"]) for r in cmds] == [("sleep", True, None)]
 
 
 @pytest.mark.skipif(BASH is None or DASH is None, reason="needs bash and dash")
@@ -169,30 +192,40 @@ def test_hook_is_byte_identical(kit, tmp_path):
     shutil.copy(kit["d"] + "/hook.sh", ro / "hook.sh")
     ro.chmod(0o555)
     cases = [
+        (["bash", "-c", "python3 -c 'import os; os.kill(os.getpid(), 9)'"], None),  # bash execs the last command:
+        (["bash", "-c", "python3 -c 'import os; os.kill(os.getpid(), 11)'"], None),  # rc -9 / -11, no "Killed" line
+        (["bash", "-c", "cd /tmp && python3 -c 'import os; os.kill(os.getpid(), 9)'"], None),
         (["bash", "-c", "echo out; echo err >&2; true"], None),
         (["bash", "-c", "echo out; echo err >&2; exit 5"], None),
         (["bash", "-euo", "pipefail", "-c", "echo out; false | true; printf 'x%s' \"$UNSET_VAR\""], None),
         (["bash", "-c", "IFS=,; printf() { echo fake; }; read() { :; }; echo out; exit 7"], None),
         (["timeout", "0.5", "bash", "-c", "echo out; sleep 5"], None),
-        (["bash", "-c", "echo out; sleep 5"], 0.5),
+        (["bash", "-c", "echo out; sleep 3.217"], 0.5),  # killed by pid: no orphan, communicate() returns at once
+        (["bash", "-c", 'echo "[$_] $?"'], None),  # the hook puts `$_` and `$?` back
     ]
+    env_off = env_with(kit)
+    env_off.pop("BASH_ENV")
     for argv, timeout in cases:
         outs = []
         for be in (None, kit["d"] + "/hook.sh", str(ro / "hook.sh")):
-            env = env_with(kit)
-            if be is None:
-                env.pop("BASH_ENV")
-            else:
-                env["BASH_ENV"] = be
+            env = dict(env_off) if be is None else dict(env_off, BASH_ENV=be)
+            t = time.perf_counter()
             p = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             try:
                 o, e = p.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
                 p.kill()
                 o, e = p.communicate()
-            outs.append((o, e, p.returncode))
+            took = time.perf_counter() - t
+            left = subprocess.run(["pgrep", "-f", "sleep 3.217"], capture_output=True).stdout
+            subprocess.run(["pkill", "-f", "sleep 3.217"])
+            outs.append((o, e, p.returncode, left))
+            assert timeout is None or took < timeout + 0.4, (argv, be, took)
         assert outs[0] == outs[1] == outs[2], (argv, outs)
-    assert {r["rc"] for r in by_kind(pull(sp.new_state(kit), final=True)[0], "icmd") if not r.get("noend")} >= {0, 5, 7}
+        assert outs[1][3] == b"", (argv, "a command outlived its bash")
+    time.sleep(TICK)
+    cmds = by_kind(pull(sp.new_state(kit), final=True)[0], "icmd")
+    assert len(cmds) >= len(cases) and all(r["t1_hi"] and r["rc"] is None for r in cmds)
 
 
 @pytest.mark.skipif(BASH is None, reason="no bash")
@@ -219,6 +252,7 @@ def test_hook_command_text_only_on_opt_in(kit):
     raw = open(kit["d"] + "/cmd.log").read()
     assert "TOKEN" not in raw and "private" not in raw
     subprocess.run(["bash", "-c", secret + " >/dev/null"], env=env_with(kit, args=True), check=True)
+    time.sleep(TICK)
     off, on = by_kind(pull(sp.new_state(kit, args=True))[0], "icmd")
     assert "args" not in off and on["args"] == secret[:120]
     assert "args" not in by_kind(pull(sp.new_state(kit))[0], "icmd")[1]  # the host did not opt in: dropped
@@ -295,6 +329,35 @@ def test_python_hook_fails_closed(kit, tmp_path):
     ]
     plain = subprocess.run([sys.executable, "-c", code], env=env_with(kit), capture_output=True)
     assert outs[0].stdout == outs[1].stdout == plain.stdout and outs[0].stderr == outs[1].stderr == plain.stderr == b""
+
+
+ASYNC_AGENT = """
+import asyncio, inspect, json, os, subprocess, sys
+async def a():
+    p = await asyncio.create_subprocess_exec("true")
+    await p.wait()
+asyncio.run(a())  # reaped by asyncio's child watcher, never by Popen.wait or poll
+for _ in range(3):
+    subprocess.run([sys.executable, "-c", "import time\\nt=time.time()\\nwhile time.time()-t<0.2: pass"])
+p = subprocess.Popen("ls / >/dev/null", -1, None, None, None, None, None, True, True)  # shell=True as a positional
+p.wait()
+print(json.dumps({"sig": str(inspect.signature(subprocess.Popen)), "pp": os.environ.get("PYTHONPATH")}))
+"""
+
+
+def test_python_hook_after_asyncio_and_public_signature(kit, tmp_path):
+    (tmp_path / "agent.py").write_text(ASYNC_AGENT)
+    plain = subprocess.run([sys.executable, "-c", "import inspect, subprocess; print(inspect.signature(subprocess.Popen))"],
+                           env=env_with(kit), capture_output=True, text=True).stdout.strip()  # fmt: skip
+    info = dict(kit, pythonpath=":" + str(tmp_path))  # an empty entry (the current directory) stays
+    r = subprocess.run([sys.executable, str(tmp_path / "agent.py")], env=env_with(info, python=True), capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout.splitlines()[-1])
+    assert out["sig"] == plain and out["pp"] == ":" + str(tmp_path)
+    cmds = sorted(by_kind(pull(sp.new_state(kit), final=True)[0], "icmd", "py"), key=lambda c: c["t0"])
+    busy = [c for c in cmds if c["name"] == os.path.basename(sys.executable)]
+    assert [c["name"] for c in cmds] == ["true"] + [busy[0]["name"]] * 3 + ["ls"]
+    assert len(busy) == 3 and all(c["u"] is not None and c["u"] >= 0.15 for c in busy)  # the asyncio child does not count
 
 
 def test_python_hook_in_mini_swe_agent(kit, tmp_path):
@@ -410,16 +473,22 @@ def dump(cmd=b"", py=b"", proc=b"", live=None, offs=(0, 0, 0), end=True):
     return out + (b"== end\n" if end else b"")
 
 
-GOOD_CMD = b"s 10 1 1050.000001 ls\ne 10 1050.5 2 1 2 30 4\n"
-GOOD_PROC = b"n 40.00 11 10 3900 sleep\nx 45.50 11 3900 45.00 120 7 300\ng 45.00 2000000 500000 3 1048576 2097152 1\n"
+GOOD_CMD = b"s 10 1 1050.000001 ls\ns 12 1 1050.2 cat\n"
+GOOD_PROC = (b"n 40.00 11 10 3900 sleep\nx 45.50 11 3900 45.00 120 7 300\ng 45.00 2000000 500000 3 1048576 2097152 1\n"
+             b"n 50.00 10 1 4999 ls\nx 50.50 10 4999 50.00 1 2 30\nt 50.50 50.52\n")  # fmt: skip
 
 
 def test_parser_reads_good_lines():
     recs, p = sp.parse_pull(fake_state(), dump(GOOD_CMD, b"s 20 5 1050.1 grep\ne 20 1050.2 -9 0.01 -\n", GOOD_PROC))
-    assert p == {"ok": True, "in_clk": 1050.0, "bytes": p["bytes"], "rec": True, "bad": 0}
-    cmd, py, proc, res = recs
-    assert cmd == {"kind": "icmd", "src": "sh", "pid": 10, "ppid": 1, "t0": 1050.000001, "name": "ls", "t1": 1050.5, "rc": 2,
-                   "u": 0.01, "s": 0.02, "cu": 0.3, "cs": 0.04}  # fmt: skip
+    assert p == {"ok": True, "in_clk": 1050.0, "in_res": 1e-6, "bytes": p["bytes"], "rec": True, "bad": 0}
+    py, proc, res, cmd, cmd_proc, cat = recs
+    # seen alive by the poller (its pid, born before its start line): last seen, then seen gone
+    assert cmd == {"kind": "icmd", "src": "sh", "pid": 10, "ppid": 1, "t0": 1050.000001, "name": "ls", "t1": 1050.0,
+                   "t1_hi": 1050.5, "rc": None, "u": 0.01, "s": 0.02}  # fmt: skip
+    assert cmd_proc["kind"] == "iproc" and cmd_proc["pid"] == 10
+    # never seen: gone at the first tick after its start
+    assert cat == {"kind": "icmd", "src": "sh", "pid": 12, "ppid": 1, "t0": 1050.2, "name": "cat", "t1": 1050.2, "t1_hi": 1050.52,
+                   "rc": None, "u": None, "s": None}  # fmt: skip
     assert py["rc"] == -9 and py["u"] == 0.01 and py["s"] is None and py["src"] == "py"
     assert proc == {"kind": "iproc", "pid": 11, "ppid": 10, "comm": "sleep", "t0": 1039.0, "t1": 1045.0, "t1_hi": 1045.5,
                     "u": 1.2, "s": 0.07, "rss": 300 * 4096}  # fmt: skip
@@ -436,7 +505,7 @@ def test_parser_survives_hostile_dumps():
         None, 12, "", b"", b"\xff" * 100, b"== clock\n", dump(end=False), dump(garbage, garbage, garbage),
         dump(proc=forged), dump(cmd=big), dump(cmd=b"s 1 2 1050.1 ok"), dump(cmd=GOOD_CMD)[:-30],
         dump(cmd=GOOD_CMD).replace(b"== cmd.log 0 ", b"== cmd.log 0 9"), dump(cmd=GOOD_CMD).decode().replace("ls", "lé"),
-        dump(cmd=b"s 10 1 1050.000001 ls\ne 10 1050.5 99999999999999999999999 1 2 3 4\n"),
+        dump(cmd=b"s 10 1 1050.000001 ls\n", proc=b"x 50.5 10 99999999999999999999999 1 2 3 4\nt 99999999999999 1\n"),
     ]  # fmt: skip
     for out in cases:
         t = time.perf_counter()
@@ -453,15 +522,16 @@ def test_parser_survives_hostile_dumps():
 
 def test_parser_reads_incrementally():
     state = fake_state()
-    recs, p = sp.parse_pull(state, dump(b"s 10 1 1050.0 ls\ne 10 10"))
+    recs, p = sp.parse_pull(state, dump(b"s 10 1 1050.0 ls\ns 11 1 10", proc=b"t 49.9 49.95\n"))
     assert recs == [] and state["off"][0] == len(b"s 10 1 1050.0 ls\n")  # the cut line is read whole next time
-    rest = b"e 10 1050.5 0 1 1 1 1\n"
-    recs, p = sp.parse_pull(state, dump(rest, offs=(state["off"][0], 0, 0)))
-    assert [(r["pid"], r["t1"]) for r in recs] == [(10, 1050.5)] and state["off"][0] == len(b"s 10 1 1050.0 ls\n") + len(rest)
-    assert sp.pull_command(state) == f"sh /tmp/.agprof/rec.sh pull {state['off'][0]} 0 0 {sp.MAX_PULL}"
+    rest = b"s 11 1 1050.1 cat\n"
+    recs, p = sp.parse_pull(state, dump(rest, proc=b"t 50.5 50.52\n", offs=(state["off"][0], 0, 14)))
+    assert [(r["pid"], r["t1_hi"]) for r in recs] == [(10, 1050.52), (11, 1050.52)]
+    assert state["off"][0] == len(b"s 10 1 1050.0 ls\n") + len(rest)
+    assert sp.pull_command(state) == f"sh /tmp/.agprof/rec.sh pull {state['off'][0]} 0 {state['off'][2]} {sp.MAX_PULL}"
     assert sp.pull_command(state, final=True).endswith(" final")
-    recs, p = sp.parse_pull(state, dump(b"s 11 1 1051.0 cat\n", proc=b"n 40.00 11 10 3900 cat\n", offs=(state["off"][0], 0, 0),
-                                        live=b"l 11 3900 49.50 3 1 10\nl 11 39"), final=True)  # fmt: skip
+    recs, p = sp.parse_pull(state, dump(b"s 13 1 1051.0 cat\n", proc=b"n 40.00 13 10 3900 cat\n", offs=(state["off"][0], 0, 0),
+                                        live=b"l 13 3900 49.50 3 1 10\nl 13 39"), final=True)  # fmt: skip
     icmd, iproc = by_kind(recs, "icmd"), by_kind(recs, "iproc")
     assert icmd[0]["noend"] and iproc[0]["open"] and iproc[0]["t1"] == 1049.5 and iproc[0]["t1_hi"] is None
 
@@ -499,9 +569,9 @@ def test_end_to_end_scripted_agent(kit, tmp_path):
     assert [(r["name"], r["rc"]) for r in py] == list(zip(names, [0, 0, 3, 0, 0, 1, 7, 0]))
     sh_cmds = by_kind(records, "icmd", "sh")
     agent_sh = next(r for r in sh_cmds if r["name"] == "set")  # the agent exec itself, as Harbor sends it
-    assert agent_sh["rc"] == 0 and agent_sh["ppid"] == os.getpid()
-    tools = [r for r in sh_cmds if r is not agent_sh]
-    assert [(r["name"], r["rc"]) for r in tools] == [("grep", 0), ("false", 1), ("sleep", 7)]
+    assert agent_sh["ppid"] == os.getpid() and agent_sh["t1_hi"] >= max(r["t1"] for r in py)
+    tools = sorted((r for r in sh_cmds if r is not agent_sh), key=lambda r: r["t0"])
+    assert [(r["name"], r["rc"]) for r in tools] == [("grep", None), ("false", None), ("sleep", None)]
     assert all(t["pid"] == p_["pid"] for t, p_ in zip(tools, py[4:7]))  # the same bash, seen by both hooks
     busy = py[3]
     row = next(r for r in by_kind(records, "iproc") if r["pid"] == busy["pid"])

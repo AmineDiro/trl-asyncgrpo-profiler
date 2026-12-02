@@ -23,6 +23,7 @@ MAX_PULL = 2 << 20  # bytes per file per pull: at most 6 MB of logs per pull
 MAX_LINES = 200_000  # per sandbox
 MAX_OPEN = 20_000  # started and not yet ended, per log
 _EOF = "__AGPROF_KIT_EOF__"
+_CHAIN = "# agprof: the image's own BASH_ENV\n"  # the line of hook.sh after which the install sources it
 
 _INT = r"-?\d{1,19}"
 _T = r"u?\d{1,12}(?:[.,]\d{1,9})?"
@@ -30,7 +31,6 @@ _F = r"\d{1,12}(?:\.\d{1,9})?"
 _NAME = re.compile(r"[A-Za-z0-9._+-]{1,32}")
 _LINE = {
     ("cmd", "s"): re.compile(rf"s (\d{{1,10}}) (\d{{1,10}}) ({_T}) (\S{{1,32}})"),
-    ("cmd", "e"): re.compile(rf"e (\d{{1,10}}) ({_T}) ({_INT}) (\d{{1,15}}|-) (\d{{1,15}}|-) (\d{{1,15}}|-) (\d{{1,15}}|-)"),
     ("py", "s"): re.compile(rf"s (\d{{1,10}}) (\d{{1,10}}) ({_F}) (\S{{1,32}})"),
     ("py", "e"): re.compile(rf"e (\d{{1,10}}) ({_F}) ({_INT}) ({_F}|-) ({_F}|-)"),
     ("a", "a"): re.compile(r"a (\d{1,10}) ([ -~]{0,120})"),
@@ -38,6 +38,7 @@ _LINE = {
     ("proc", "x"): re.compile(rf"x ({_F}) (\d{{1,10}}) (\d{{1,15}}) ({_F}) (\d{{1,15}}) (\d{{1,15}}) (\d{{1,15}})"),
     ("proc", "c"): re.compile(rf"c ({_F}) ({_F}) ({_F})"),
     ("proc", "g"): re.compile(rf"g ({_F})" + r" (\d{1,20}|-)" * 6),
+    ("proc", "t"): re.compile(rf"t ({_F}) ({_F})"),
     ("live", "l"): re.compile(rf"l (\d{{1,10}}) (\d{{1,15}}) ({_F}) (\d{{1,15}}) (\d{{1,15}}) (\d{{1,15}})"),
 }
 _INSTALL = {
@@ -61,23 +62,26 @@ def install_command(d=None, tag=None):
     """
     One `sh` script for one exec, as root, right after the sandbox starts: writes the kit into `d` (default
     `/tmp/.agprof-<tag>`, or `$HOME/.agprof-<tag>` when `/tmp` is not writable; the tag keeps two boxes that share a
-    `/tmp` apart), appends the image's own `BASH_ENV` to `hook.sh` so it still runs,
-    starts the poller in its own session, and prints the facts [`parse_install`] reads. Returns in well under a second.
+    `/tmp` apart) with umask 022, so an agent user other than root can read it, makes `hook.sh` source the image's
+    own `BASH_ENV` so it still runs, starts the poller in its own session, and prints the facts [`parse_install`] reads. Returns in well under a second.
     """
     sfx = f"-{tag}" if tag and re.fullmatch(r"[A-Za-z0-9]{1,16}", tag) else ""
     dirs = shlex.quote(d) if d else f'/tmp/.agprof{sfx} "${{HOME:-/root}}/.agprof{sfx}"'
-    files = []
-    for name, dest in (("hook.sh", "hook.sh"), ("sitecustomize.py", "py/sitecustomize.py"), ("rec.sh", "rec.sh")):
-        text = (KIT / name).read_text()
+
+    def cat(dest, text, mode=">"):
         assert _EOF not in text
-        files.append(f"cat > \"$D/{dest}\" <<'{_EOF}'\n{text}{'' if text.endswith(chr(10)) else chr(10)}{_EOF}\n")
-    return f"""D=
+        return f"cat {mode} \"$D/{dest}\" <<'{_EOF}'\n{text}{'' if text.endswith(chr(10)) else chr(10)}{_EOF}\n"
+
+    head, mark, tail = (KIT / "hook.sh").read_text().partition(_CHAIN)
+    assert mark
+    return f"""umask 022
+D=
 for c in {dirs}; do mkdir -p "$c/py" 2>/dev/null && [ -w "$c" ] && D=$c && break; done
 [ -n "$D" ] || {{ echo 'agprof no-dir'; exit 0; }}
-{''.join(files)}if [ -n "${{BASH_ENV-}}" ] && [ "$BASH_ENV" != "$D/hook.sh" ]; then
+{cat("py/sitecustomize.py", (KIT / "sitecustomize.py").read_text())}{cat("rec.sh", (KIT / "rec.sh").read_text())}{cat("hook.sh", head + mark)}if [ -n "${{BASH_ENV-}}" ] && [ "$BASH_ENV" != "$D/hook.sh" ]; then
   case $BASH_ENV in *"'"*) ;; *) printf ". '%s'\\n" "$BASH_ENV" >> "$D/hook.sh" ;; esac
 fi
-: >> "$D/cmd.log"; : >> "$D/py.log"; : >> "$D/proc.log"
+{cat("hook.sh", tail, ">>")}: >> "$D/cmd.log"; : >> "$D/py.log"; : >> "$D/proc.log"
 chmod 1777 "$D" 2>/dev/null; chmod 755 "$D/py" 2>/dev/null; chmod 666 "$D/cmd.log" "$D/py.log" 2>/dev/null
 cg=0
 [ "$(cat /proc/self/cgroup 2>/dev/null)" = "0::/" ] && [ -r /sys/fs/cgroup/cpu.stat ] && [ -r /sys/fs/cgroup/memory.current ] && cg=1
@@ -97,7 +101,7 @@ printf 'pythonpath=%s\\n' "${{PYTHONPATH-}}"
 printf 'bash_env=%s\\n' "${{BASH_ENV-}}"
 rp=; read -r rp 2>/dev/null < "$D/rec.pid"
 if [ -z "$rp" ] || [ ! -d "/proc/$rp" ]; then
-  rm -f "$D/stop"
+  rm -f "$D/stop" "$D/done"
   if command -v setsid >/dev/null 2>&1; then setsid sh "$D/rec.sh" run $cg </dev/null >/dev/null 2>&1 &
   else sh "$D/rec.sh" run $cg </dev/null >/dev/null 2>&1 &
   fi
@@ -128,11 +132,11 @@ def parse_install(text):
         info["clk_tck"] = info["clk_tck"] or 100
         info["pagesize"] = info["pagesize"] or 4096
         clock = info.pop("clock", None)
-        info["in_clk"] = info["in_pid1"] = None
+        info["in_clk"] = info["in_pid1"] = info["in_res"] = None
         info["_off"] = None
         if clock:
             info["_off"] = _offset(None, clock.split())
-            info["in_clk"] = float(clock.split()[1])
+            info["in_clk"], info["in_res"] = _clk(clock.split()[1])
             if info["pid1"] is not None:
                 info["in_pid1"] = round(info["pid1"] / info["clk_tck"] + sum(info["_off"]) / 2, 3)
         return info
@@ -166,6 +170,11 @@ def pull_command(state, final=False):
     return f"sh {shlex.quote(state['d'] + '/rec.sh')} pull {o[0]} {o[1]} {o[2]} {MAX_PULL}" + (" final" if final else "")
 
 
+def _clk(ep):
+    """A `date` reading and its resolution: busybox has no `%N`, so whole seconds (the clock was anywhere in the next 1 s)."""
+    return float(ep), (1e-6 if "." in ep else 1.0)
+
+
 def _offset(prev, clock):
     """
     Interval for epoch minus uptime from one clock line `<uptime> <epoch> <uptime>` (uptime has 10 ms steps; busybox
@@ -173,7 +182,7 @@ def _offset(prev, clock):
     was stepped).
     """
     u1, ep, u2 = (float(x) for x in clock)
-    lo, hi = ep - u2 - 0.01, ep + (1e-6 if "." in clock[1] else 1.0) - u1
+    lo, hi = ep - u2 - 0.01, ep + _clk(clock[1])[1] - u1
     if prev is not None and max(lo, prev[0]) <= min(hi, prev[1]):
         lo, hi = max(lo, prev[0]), min(hi, prev[1])
     return lo, hi
@@ -181,12 +190,13 @@ def _offset(prev, clock):
 
 def parse_pull(state, output, final=False):
     """
-    Records from one pull's output, and a summary `{ok, in_clk, bytes, rec, bad}` for the `sbpull` record. Updates
-    `state` in place: offsets advance to the last complete line of each log, so a line cut mid-write is read whole next
-    time. With `final`, commands that never logged their end (the command replaced bash with `exec`, or set its own EXIT
-    trap) come out with `t1=None` and `noend=True`, processes still running with `open=True` and no `t1_hi`.
+    Records from one pull's output, and a summary `{ok, in_clk, in_res, bytes, rec, bad}` for the `sbpull` record.
+    Updates `state` in place: offsets advance to the last complete line of each log, so a line cut mid-write is read
+    whole next time. A bash command (`src: "sh"`) ends when the poller sees its pid gone: `t1` last seen alive (its
+    start when never seen), `t1_hi` the tick that found it gone, `rc` None. With `final`, commands still running come out
+    with `t1=None` and `noend=True`, processes still running with `open=True` and no `t1_hi`.
     """
-    pull = {"ok": False, "in_clk": None, "bytes": 0, "rec": None, "bad": 0}
+    pull = {"ok": False, "in_clk": None, "in_res": None, "bytes": 0, "rec": None, "bad": 0}
     records = []
     bad0 = state["bad"]
     try:
@@ -217,7 +227,7 @@ def parse_pull(state, output, final=False):
         clock = sections.get("clock")
         if clock and len(clock) == 3 and all(re.fullmatch(_F, x) for x in clock):
             state["off_clk"] = _offset(state["off_clk"], clock)
-            pull["in_clk"] = float(clock[1])
+            pull["in_clk"], pull["in_res"] = _clk(clock[1])
         rec = sections.get("rec")
         if rec and len(rec) == 2:
             pull["rec"] = rec[1] == "1"
@@ -290,14 +300,6 @@ def _parse_log(state, log, chunk):
                 r = {"kind": "icmd", "src": "sh" if log == "cmd" else "py", "pid": pid, "ppid": int(g[1])}
                 r.update(t0=_epoch(state, g[2]) if log == "cmd" else float(g[2]), name=_name(g[3]))
                 opened[log][pid] = r
-            elif kind == "e" and log == "cmd":
-                r = opened[log].pop(int(g[0]), None)
-                if r is None:
-                    state["bad"] += 1
-                    continue
-                cpu = [int(x) / tck if x != "-" else None for x in g[3:]]
-                r.update(t1=_epoch(state, g[1]), rc=int(g[2]), u=cpu[0], s=cpu[1], cu=cpu[2], cs=cpu[3])
-                out.append(r)
             elif kind == "e":
                 r = opened[log].pop(int(g[0]), None)
                 if r is None:
@@ -320,6 +322,11 @@ def _parse_log(state, log, chunk):
                     key, gone, last, cpu = (int(g[1]), int(g[2])), _up(state, float(g[0])), float(g[3]), g[4:]
                 else:
                     key, gone, last, cpu = (int(g[0]), int(g[1])), None, float(g[2]), g[3:]
+                c, born = opened["cmd"].get(key[0]), _up(state, key[1] / tck)
+                if kind == "x" and c is not None and None not in (c["t0"], born) and born <= c["t0"] + 0.05:
+                    del opened["cmd"][key[0]]  # the bash of a command (or what it exec'd) is gone: its end
+                    c.update(t1=_up(state, last), t1_hi=gone, rc=None, u=int(cpu[0]) / tck, s=int(cpu[1]) / tck)
+                    out.append(c)
                 r = opened["proc"].pop(key, None)
                 if r is None:
                     state["bad"] += kind == "x"
@@ -330,6 +337,14 @@ def _parse_log(state, log, chunk):
                 if kind == "l":
                     r["open"] = True
                 out.append(r)
+            elif kind == "t":  # a command started before this tick whose pid the tick did not list ended in between
+                lo, hi = state["off_clk"] or (0.0, 0.0)
+                tick, alive = _up(state, float(g[0])), {k[0] for k in opened["proc"]}
+                for pid, c in list(opened["cmd"].items()):
+                    if tick is not None and c["t0"] is not None and c["t0"] < tick - (hi - lo) and pid not in alive:
+                        del opened["cmd"][pid]
+                        c.update(t1=c["t0"], t1_hi=_up(state, float(g[1])), rc=None, u=None, s=None)
+                        out.append(c)
             elif kind == "c":  # the poller's own clock line, finer than the pull's on busybox
                 state["off_clk"] = _offset(state["off_clk"], list(g))
             elif kind == "g":
@@ -345,8 +360,6 @@ def _parse_log(state, log, chunk):
 
 def _noend(r):
     r.update(t1=None, rc=None, u=None, s=None, noend=True)
-    if r["src"] == "sh":
-        r.update(cu=None, cs=None)
     return r
 
 

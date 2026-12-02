@@ -6,11 +6,14 @@
 #       n <up> <pid> <ppid> <starttime> <comm>                         first seen at tick <up>
 #       x <up> <pid> <starttime> <last up> <utime> <stime> <max rss>   gone at tick <up>, last seen at <last up>
 #       g <up> <usage_usec> <throttled_usec> <nr_throttled> <mem.current> <mem.peak> <oom_kill>   1 Hz, cg=1 only
+#       t <up> <up after>                                              end of each tick: a process not listed by now is gone
 #     and rewrites `live` (l <pid> <starttime> <last up> <utime> <stime> <max rss>) for the processes still running.
-#     Times are /proc/uptime seconds, CPU in clock ticks, RSS in pages. Stops when `stop` appears or the directory goes.
+#     Times are /proc/uptime seconds, CPU in clock ticks, RSS in pages. Stops after the tick that sees `stop` (or when the
+#     directory goes), then creates `done`.
 #   sh rec.sh pull <cmd.log off> <py.log off> <proc.log off> <max bytes> [final]
 #     prints `== clock <up> <epoch> <up>`, `== rec <pid> <alive>`, then per file `== <name> <off> <n>` followed by
-#     exactly <n> bytes from <off> and a newline; `final` also prints `== live 0 <n>` + the live file and stops the poller.
+#     exactly <n> bytes from <off> and a newline; `final` first stops the poller and waits (up to 1.5 s) for its last
+#     tick, then also prints `== live 0 <n>` + the live file.
 D=${0%/*}
 [ "$D" = "$0" ] && D=.
 case $1 in
@@ -32,22 +35,22 @@ run)
   read -r u2 _ < /proc/uptime
   case $ep in
   *[!0-9.]* | '')  # busybox: whole seconds only, so find the moment the second turns (within ~30 ms)
-    u1=$u2 s0=$(date +%s) i=0
+    u1=$u2 s0=$(date +%s) s1=$s0 ep= i=0
     while [ $i -lt 60 ]; do
       sleep 0.02
       read -r ub _ < /proc/uptime
       s1=$(date +%s)
       read -r u2 _ < /proc/uptime
-      [ "$s1" != "$s0" ] && break
+      [ "$s1" != "$s0" ] && ep=$s1.000000 && break
       u1=$ub i=$((i + 1))
     done
-    ep=$s1.000000
+    [ -n "$ep" ] || ep=$s1  # the second never turned: whole seconds, which the reader widens by one
     ;;
   esac
   printf 'c %s %s %s\n' "$u1" "$ep" "$u2" >> "$D/proc.log"
   prev=
   tick=0
-  while [ ! -e "$D/stop" ] && [ -d "$D" ]; do
+  while [ -d "$D" ]; do
     read -r up _ < /proc/uptime
     cur=
     live=
@@ -101,6 +104,8 @@ run)
     done
     prev=$cur
     printf '%s' "$live" > "$D/live"
+    read -r ue _ < /proc/uptime
+    printf 't %s %s\n' "$up" "$ue" >> "$D/proc.log"
     if [ "$cg" = 1 ] && [ $((tick % 2)) = 0 ]; then
       u=- t=- n=- m=- p=- o=-
       while read -r k v; do
@@ -112,8 +117,10 @@ run)
       printf 'g %s %s %s %s %s %s %s\n' "$up" "$u" "$t" "$n" "$m" "$p" "$o" >> "$D/proc.log"
     fi
     tick=$((tick + 1))
+    [ -e "$D/stop" ] && break  # after one last tick, so what ended before the final pull is seen gone
     sleep 0.5
   done 2>/dev/null
+  : > "$D/done" 2>/dev/null
   ;;
 pull)
   shift
@@ -129,6 +136,11 @@ pull)
   printf '== rec %s %s\n' "${rp:--}" "$a"
   max=$4
   final=${5-}
+  if [ "$final" = final ]; then  # the poller's last tick first, so its last lines and `live` agree
+    : > "$D/stop"
+    i=0
+    while [ "$a" = 1 ] && [ ! -e "$D/done" ] && [ $i -lt 30 ]; do sleep 0.05; i=$((i + 1)); done
+  fi
   for f in cmd.log py.log proc.log; do
     o=$1
     shift
@@ -142,12 +154,10 @@ pull)
     printf '\n'
   done
   if [ "$final" = final ]; then
-    : > "$D/stop"
-    cat "$D/live" > "$D/live.snap" 2>/dev/null  # the poller rewrites live every tick: read one copy of it
-    sz=$(wc -c 2>/dev/null < "$D/live.snap")
+    sz=$(wc -c 2>/dev/null < "$D/live")
     sz=$((${sz:-0} + 0))
     printf '== live 0 %s\n' "$sz"
-    [ "$sz" -gt 0 ] && head -c "$sz" "$D/live.snap"
+    [ "$sz" -gt 0 ] && head -c "$sz" "$D/live"
     printf '\n'
   fi
   printf '== end\n'
