@@ -1,6 +1,7 @@
 #!/bin/sh
 # agprof in-box poller and reader. POSIX sh (dash, bash, busybox ash); the files live next to this script.
-#   sh rec.sh run [cg]                       every 0.5 s: walk /proc (own uid only, all when root), append to proc.log
+#   sh rec.sh run [cg]                       every 0.5 s: walk /proc (own uid only, all when root), append to proc.log;
+#     its own row counts the CPU of the cat and sleep it runs each tick
 #       c <up> <epoch> <up>                                            once: the box clock between two uptime reads
 #       n <up> <pid> <ppid> <starttime> <comm>                         first seen at tick <up>
 #       x <up> <pid> <starttime> <last up> <utime> <stime> <max rss>   gone at tick <up>, last seen at <last up>
@@ -71,8 +72,9 @@ run)
       fi
       pid=$1
       case $pid in '' | *[!0-9]*) continue ;; esac
-      [ "$pid" = "$me" ] && continue
       [ "$4" = "$me" ] && continue
+      u=${14} s=${15}
+      [ "$pid" = "$me" ] && u=$((${14} + ${16})) s=$((${15} + ${17}))  # the poller's own row: with its cat and sleep
       eval "o=\${P_$pid-}"
       if [ "${o%% *}" != "${22}" ]; then
         [ -n "$o" ] && printf 'x %s %s %s\n' "$up" "$pid" "$o" >> "$D/proc.log"
@@ -84,7 +86,7 @@ run)
         mx=${o##* }
         [ "${24}" -gt "$mx" ] && mx=${24}
       fi
-      o="${22} $up ${14} ${15} $mx"
+      o="${22} $up $u $s $mx"
       eval "P_$pid=\$o"
       cur="$cur $pid"
       live="${live}l $pid $o
@@ -141,10 +143,11 @@ pull)
   done
   if [ "$final" = final ]; then
     : > "$D/stop"
-    sz=$(wc -c 2>/dev/null < "$D/live")
+    cat "$D/live" > "$D/live.snap" 2>/dev/null  # the poller rewrites live every tick: read one copy of it
+    sz=$(wc -c 2>/dev/null < "$D/live.snap")
     sz=$((${sz:-0} + 0))
     printf '== live 0 %s\n' "$sz"
-    [ "$sz" -gt 0 ] && head -c "$sz" "$D/live"
+    [ "$sz" -gt 0 ] && head -c "$sz" "$D/live.snap"
     printf '\n'
   fi
   printf '== end\n'
