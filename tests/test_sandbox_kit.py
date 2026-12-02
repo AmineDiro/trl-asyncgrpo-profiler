@@ -191,6 +191,7 @@ def test_hook_is_byte_identical(kit, tmp_path):
     ro.mkdir()
     shutil.copy(kit["d"] + "/hook.sh", ro / "hook.sh")
     ro.chmod(0o555)
+    orphan = f"3.2{os.getpid()}"  # a sleep no other test run on this node has
     cases = [
         (["bash", "-c", "python3 -c 'import os; os.kill(os.getpid(), 9)'"], None),  # bash execs the last command:
         (["bash", "-c", "python3 -c 'import os; os.kill(os.getpid(), 11)'"], None),  # rc -9 / -11, no "Killed" line
@@ -200,7 +201,7 @@ def test_hook_is_byte_identical(kit, tmp_path):
         (["bash", "-euo", "pipefail", "-c", "echo out; false | true; printf 'x%s' \"$UNSET_VAR\""], None),
         (["bash", "-c", "IFS=,; printf() { echo fake; }; read() { :; }; echo out; exit 7"], None),
         (["timeout", "0.5", "bash", "-c", "echo out; sleep 5"], None),
-        (["bash", "-c", "echo out; sleep 3.217"], 0.5),  # killed by pid: no orphan, communicate() returns at once
+        (["bash", "-c", f"echo out; sleep {orphan}"], 0.5),  # killed by pid: no orphan, communicate() returns at once
         (["bash", "-c", 'echo "[$_] $?"'], None),  # the hook puts `$_` and `$?` back
     ]
     env_off = env_with(kit)
@@ -217,8 +218,8 @@ def test_hook_is_byte_identical(kit, tmp_path):
                 p.kill()
                 o, e = p.communicate()
             took = time.perf_counter() - t
-            left = subprocess.run(["pgrep", "-f", "sleep 3.217"], capture_output=True).stdout
-            subprocess.run(["pkill", "-f", "sleep 3.217"])
+            left = subprocess.run(["pgrep", "-f", f"^sleep {orphan}$"], capture_output=True).stdout
+            subprocess.run(["pkill", "-f", f"^sleep {orphan}$"])
             outs.append((o, e, p.returncode, left))
             assert timeout is None or took < timeout + 0.4, (argv, be, took)
         assert outs[0] == outs[1] == outs[2], (argv, outs)
