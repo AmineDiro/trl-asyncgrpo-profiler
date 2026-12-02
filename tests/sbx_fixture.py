@@ -1,0 +1,227 @@
+"""
+A capture directory with the inside of the sandboxes, written record by record in the formats of docs/SANDBOX.md
+(what the env server under `agprof exec --out` and the rollout child write, the in-box kit's records included): six
+Harbor trials of mini-swe-agent, model calls through the capture proxy, tool calls and processes inside each box.
+
+- trials 0-2: Apptainer boxes on the host's clock; 0 and 1 share an image (cold, then warm start), 2 waits 3 s for a
+  start slot; trial 0 has a tool call that exits 3; trial 1 runs `cd ... && pytest` (named after pytest)
+- trial 3: an HF sandbox whose clock is 37.25 s ahead, bounded by its pulls
+- trial 4: an Apptainer box the env server never stopped (the capture ends before), and its TRL rollout's result was
+  lost (`ext.trial` null): joined by time
+- trial 5: an HF sandbox whose clock jumped between pulls (durations only), with no TRL rollout
+
+    python tests/sbx_fixture.py OUT [--ext-only]      (--ext-only: just the env server's file, no trainer, no TRL)
+"""
+
+import json
+import os
+import sys
+
+
+T = 1_800_000_000.0
+AGENT = "mini-swe-agent"
+
+
+def _h(i, kind):
+    return f"{kind}{i:0{8 - len(kind)}x}"
+
+
+class Box:
+    """One trial in one sandbox, written as the env server's records."""
+
+    def __init__(self, out, sb, trial, cap, t, backend, image, *, start_wait=0.0, start_s=1.0, off=0.0, calls=4,
+                 tools=(), stop=True, jump=False, rtt=0.004):  # fmt: skip
+        self.out, self.sb, self.trial, self.off, self.rtt, self.jump = out, sb, trial, off, rtt, jump
+        self.pid = 300
+        R = out.append
+        R({"k": "trial", "trial": trial, "task": _h(sb, "task"), "agent": AGENT, "installed": True, "keys": [cap], "ro": None, "t": t})
+        R({"k": "tev", "ev": "start", "t": t, "ro": trial})
+        R({"k": "sbx0", "sb": sb, "trial": trial, "role": "env", "backend": backend, "image": image, "t": t})
+        R({"k": "tev", "ev": "environment-start", "t": t + 0.01, "ro": trial})
+        t_ask = t + 0.01
+        t0 = t_ask + start_wait
+        t_up = t0 + start_s
+        self.tool("start", "start", t_ask, t0, t_up)
+        # install exec of the kit: its bracket, the box's PID 1 start (the box process started 40 % into the start)
+        self.tool("exec ?", "setup", t_up, t_up + 0.002, t_up + 0.08)
+        self.pull(t_up + 0.002, t_up + 0.08, install=True)
+        R({"k": "sbx0", "sb": sb, "t": t_up + 0.08, "pidns": "pid:[4026532352]", "in_pid1": t0 + 0.4 * start_s + off, "cg_own": backend == "hf-sandbox"})
+        self.proc("sh", t_up + 0.03, None, 1, cpu=0.05, rss=1 << 20)  # the poller
+        self.tool("exec uv", "setup", t_up + 0.1, t_up + 0.1, t_up + 2.6)
+        self.proc("uv", t_up + 0.15, t_up + 2.55, 1, cpu=1.1, rss=80 << 20)
+        self.tool("upload_dir", "setup", t_up + 2.6, t_up + 2.6, t_up + 2.7)
+        a0 = t_up + 2.8
+        R({"k": "tev", "ev": "agent-start", "t": a0, "ro": trial})
+        # the agent-run exec: bash (it sources the hook: one command for the whole run), the agent process under it
+        x = a0 + 0.02
+        bash = self.cmd("set", x, None, 1, "sh")
+        agent = self.proc("python3", x + 0.03, None, ("c", bash), cpu=None, rss=120 << 20)
+        x += 0.4
+        tools = list(tools) or [("ls", 0.02, 0), ("cat", 0.01, 0), ("python3", 2.1, 0), ("grep", 0.05, 0)]
+        for k in range(calls):
+            d = 0.9 + 0.3 * (k % 3)
+            R({"k": "preq", "cap": cap, "t0": x, "t1": x + d, "p": 900 + 150 * k, "c": 60 + 10 * k, "st": 200, "ro": trial})
+            x += d + 0.05
+            for name, wall, rc in tools[k % len(tools): k % len(tools) + 1] if k < calls - 1 else ():
+                self.tool_call(agent, name, x, wall, rc)
+                x += wall + 0.12
+        x += 0.3
+        self.cmds[bash]["t1"] = x + off
+        self.cmds[bash].update(rc=0, u=0.01, s=0.01, cu=1.3, cs=0.2)
+        self.procs[agent].update(t1=x - 0.02 + off, t1_hi=x + 0.4 + off, u=1.1, s=0.15)
+        a1 = x + 0.05
+        self.tool(f"exec {AGENT}", "agent", a0, a0, a1, rc=0)
+        for p in range(int(t_up + 10), int(a1), 10):  # the 30 s pull, every 10 s here
+            self.pull(p, p + rtt)
+        R({"k": "tev", "ev": "agent-end", "t": a1, "ro": trial})
+        self.tool("download_dir", "download", a1, a1, a1 + 0.2)
+        if not stop:  # the server died: no grade, no stop, no final pull, so processes still running never came back
+            self.procs = [p for p in self.procs if p["t1"] is not None]
+            out += self.flush()
+            return
+        g0 = a1 + 0.25
+        R({"k": "tev", "ev": "verification-start", "t": g0, "ro": trial})
+        self.tool("upload_dir", "grade", g0, g0, g0 + 0.1)
+        self.tool("exec bash", "grade", g0 + 0.1, g0 + 0.1, g0 + 3.2, rc=0)
+        sh = self.proc("bash", g0 + 0.12, g0 + 3.15, 1, cpu=0.02)
+        self.proc("pytest", g0 + 0.2, g0 + 3.1, ("p", sh), cpu=2.4, rss=210 << 20)
+        self.tool("download_dir", "grade", g0 + 3.2, g0 + 3.2, g0 + 3.3)
+        d0 = g0 + 3.35
+        self.pull(d0, d0 + rtt)
+        for p in self.procs:  # the final pull lists what still runs: last seen then
+            if p["t1"] is None:
+                p["t1"] = d0 + off
+        self.tool("stop", "teardown", d0, d0 + rtt, d0 + 0.6)
+        R({"k": "sbx", "sb": sb, "trial": trial, "t_ask": t_ask, "t_up": t_up, "t_ready": t_up + 0.08, "t_down0": d0,
+           "t_down1": d0 + 0.6, "ok": True, "err": None, "n_exec": 5, "in_state": "full" if backend == "hf-sandbox" else "no-cgroup",
+           "in_bytes": 48211})  # fmt: skip
+        R({"k": "tev", "ev": "end", "t": d0 + 0.62, "ro": trial})
+        out += self.flush()
+
+    cmds, procs = None, None
+
+    def tool(self, name, phase, tq, t0, t1, rc=None):
+        a = {"src": "sandbox", "phase": phase, "sb": self.sb}
+        if rc is not None or name.startswith("exec"):
+            a["rc"] = 0 if rc is None else rc
+        if self.off and name.startswith("exec"):
+            a["in_ms"] = round((t1 - t0 - self.rtt) * 1000)
+        self.out.append({"k": "tool", "name": name, "tq": tq, "t0": t0, "t1": t1, "ok": rc in (None, 0), "ro": self.trial, "a": a})
+
+    def pull(self, t0, t1, install=False):
+        off = self.off + (900.0 if self.jump and t0 > self.out[0]["t"] + 12 else 0.0)  # the clock jumps 15 min
+        r = {"k": "sbpull", "sb": self.sb, "t0": t0, "t1": t1, "in_clk": round((t0 + t1) / 2 + off, 6), "bytes": 2048, "ok": True}
+        if install:
+            r["install"] = True
+        self.out.append(r)
+
+    def _new(self):
+        self.pid += 1
+        return self.pid
+
+    def cmd(self, name, t0, t1, ppid, src, rc=0, u=0.0, s=0.0):
+        if self.cmds is None:
+            self.cmds, self.procs = [], []
+        pid = self._new()
+        self.cmds.append({"k": "icmd", "sb": self.sb, "src": src, "pid": pid, "ppid": self._pid(ppid), "t0": t0 + self.off,
+                          "t1": None if t1 is None else t1 + self.off, "rc": rc, "u": u, "s": s, "name": name})  # fmt: skip
+        if src == "sh":
+            self.cmds[-1].update(cu=0.0, cs=0.0)
+        return len(self.cmds) - 1
+
+    def proc(self, comm, t0, t1, ppid, cpu=0.0, rss=8 << 20, pid=None):
+        if self.procs is None:
+            self.cmds, self.procs = [], []
+        pid = pid or self._new()
+        self.procs.append({"k": "iproc", "sb": self.sb, "pid": pid, "ppid": self._pid(ppid), "comm": comm, "t0": t0 + self.off,
+                           "t1": None if t1 is None else t1 + self.off, "t1_hi": None if t1 is None else t1 + 0.45 + self.off,
+                           "u": None if cpu is None else round(cpu * 0.9, 3), "s": None if cpu is None else round(cpu * 0.1, 3),
+                           "rss": rss, "open": t1 is None})  # fmt: skip
+        return len(self.procs) - 1
+
+    def _pid(self, ref):
+        """A parent: ("c", command index), ("p", process index) or a raw pid."""
+        if isinstance(ref, tuple):
+            return (self.cmds if ref[0] == "c" else self.procs)[ref[1]]["pid"]
+        return ref
+
+    def tool_call(self, agent, name, t0, wall, rc):
+        """One tool call of mini-swe-agent: `subprocess.Popen(cmd, shell=True)` (the Python hook's record, named by
+        the shell string's first word) and what runs under it."""
+        ap = ("p", agent)
+        i = self.cmd(name, t0, t0 + wall, ap, "py", rc=rc, u=0.004, s=0.002)
+        me = self.cmds[i]["pid"]
+        if name == "python3":
+            me_p = self.proc("sh", t0 + 0.002, t0 + wall - 0.002, ap, cpu=0.01, pid=me)
+            self.proc("python3", t0 + 0.01, t0 + wall - 0.01, ("p", me_p), cpu=wall - 0.15, rss=30 << 20)
+            self.cmds[i].update(u=round(wall - 0.2, 3), s=0.04)
+        elif name == "bash":  # bash -c 'sleep 3' or bash -c '...; exit 3': the nested bash logs itself
+            j = self.cmd("sleep" if rc == 0 else "exit", t0 + 0.004, t0 + wall - 0.003, ("c", i), "sh", rc=rc)
+            if wall > 0.5:
+                self.proc("sleep", t0 + 0.006, t0 + wall - 0.004, ("c", j), cpu=0.001)
+        elif name == "cd":  # cd /app && pytest -q: named after its longest child
+            me_p = self.proc("sh", t0 + 0.002, t0 + wall - 0.002, ap, cpu=0.01, pid=me)
+            self.proc("pytest", t0 + 0.02, t0 + wall - 0.02, ("p", me_p), cpu=wall * 0.7, rss=90 << 20)
+
+    def flush(self):
+        out = (self.cmds or []) + (self.procs or [])
+        self.cmds = self.procs = None
+        return out
+
+
+def write(path, ext_only=False):
+    """Write the capture into `path` (a new directory); return the expected facts the tests check."""
+    os.makedirs(os.path.join(path, "ext"), exist_ok=True)
+    srv = [{"k": "pid", "pid": 100, "ppid": 1}, {"k": "sbsrv", "t": T, "caps": {"MAX_CONCURRENT_ENVS": 4}}]
+    trials = [_h(i, "a") for i in range(6)]
+    caps = [_h(i, "c") for i in range(6)]
+    fail_tools = [("ls", 0.02, 0), ("bash", 0.03, 3), ("python3", 2.1, 0), ("bash", 3.05, 0), ("grep", 0.05, 0)]
+    specs = [
+        dict(t=T + 2, backend="singularity", image="11111111", start_s=8.0, calls=6, tools=fail_tools),
+        dict(t=T + 4, backend="singularity", image="11111111", start_s=1.2, calls=5, tools=[("cd", 1.4, 0), ("cat", 0.01, 0), ("python3", 2.1, 0)]),
+        dict(t=T + 5, backend="singularity", image="22222222", start_wait=3.0, start_s=1.5, calls=4),
+        dict(t=T + 12, backend="hf-sandbox", image="33333333", start_s=6.0, off=37.25, calls=5, rtt=0.012),
+        dict(t=T + 20, backend="singularity", image="11111111", start_s=1.1, calls=5, stop=False),
+        dict(t=T + 40, backend="hf-sandbox", image="33333333", start_s=4.0, off=5.0, calls=4, jump=True, rtt=0.015),
+    ]  # fmt: skip
+    pre = []
+    for sb, (th, cap, spec) in enumerate(zip(trials, caps, specs)):
+        recs = []
+        Box(recs, sb, th, cap, **spec)
+        pre += recs
+    srv += sorted(pre, key=lambda r: r.get("t", r.get("t0", r.get("tq", r.get("t_down1", 0)))) or 0)
+    with open(os.path.join(path, "ext", "envsrv-100.jsonl"), "w") as f:
+        f.write("\n".join(json.dumps(r) for r in srv) + "\n")
+    if ext_only:
+        return {"trials": trials}
+    # the rollout child: five TRL rollouts, one per trial 0-4; rollout 4 lost its result (transport failure)
+    ro = []
+    ends = {}
+    for r in srv:
+        if r["k"] in ("tev",) and r["ev"] in ("end", "agent-end"):
+            ends[r["ro"]] = max(ends.get(r["ro"], 0), r["t"])
+    for i in range(5):
+        t0, t1 = specs[i]["t"] - 0.2, ends[trials[i]] + 0.8
+        lost = i == 4
+        ro.append({"k": "rollout", "id": i, "g": i // 2, "t0": t0, "t1": t1, "reqs": [], "ok": not lost})
+        ro.append({"k": "tool", "name": "openenv session", "tq": t0 + 0.1, "t0": t0 + 0.1, "t1": t1 - 0.05, "ok": not lost, "ro": i,
+                   "g": i // 2, "turn": -1, "sub": 0, "a": {"src": "sandbox", "phase": "session", **({"error": "transport"} if lost else {})}})  # fmt: skip
+        ro.append({"k": "ext", "ro": i, "trial": None if lost else trials[i], "cap": None if lost else caps[i], "ok": not lost,
+                   "err": "transport" if lost else None, "t0": t0 + 0.1, "t1": t1 - 0.05})  # fmt: skip
+    with open(os.path.join(path, "rollout.jsonl"), "w") as f:
+        f.write("\n".join(json.dumps(r) for r in ro) + "\n")
+    # trainer rank 0: seven steps of 10 s
+    tr = [{"k": "pid", "pid": 1, "ppid": 0}]
+    for s in range(0, 7):
+        a = T + s * 10
+        for name, x0, x1 in (("wait_data", a, a + 4), ("forward", a + 4, a + 6), ("backward", a + 6, a + 8.5), ("optimizer", a + 8.5, a + 9),
+                             ("sync_pause", a + 9, a + 9.2), ("sync_transfer", a + 9.2, a + 9.8), ("step", a, a + 9.9)):  # fmt: skip
+            tr.append({"k": "span", "lane": "trainer_r0", "name": name, "t0": x0, "t1": x1, "step": s, "attrs": None})
+    with open(os.path.join(path, "trainer_r0.jsonl"), "w") as f:
+        f.write("\n".join(json.dumps(r) for r in tr) + "\n")
+    return {"trials": trials}
+
+
+if __name__ == "__main__":
+    write(sys.argv[1], ext_only="--ext-only" in sys.argv)
+    print("wrote", sys.argv[1])

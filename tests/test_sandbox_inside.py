@@ -1,0 +1,180 @@
+"""
+The builder for the inside of sandboxes (build/sandbox.py part 2) on capture directories written record by record
+(tests/sbx_fixture.py): clock bounds, commands under the right command and rollout, processes, the time join, levels,
+caps only when real, and a capture cut while sandboxes were still running. Needs numpy (the bundle writer).
+
+    sbatch -p <cpu partition> tests/sandbox.sbatch
+"""
+
+import json
+import os
+import zipfile
+
+import pytest
+
+from trl_asyncgrpo_profile.build import bundle
+from trl_asyncgrpo_profile.build.sandbox import clock_bounds, clock_of, pair_by_time, timeline_text
+from trl_asyncgrpo_profile.bundlefile import check_bundle
+
+import sbx_fixture
+
+
+def entries(path):
+    with zipfile.ZipFile(path) as z:
+        return {n: json.loads(z.read(n)) for n in z.namelist() if n.endswith(".json")}
+
+
+def built(tmp_path, ext_only=False, edit=None):
+    raw = str(tmp_path / "cap")
+    sbx_fixture.write(raw, ext_only=ext_only)
+    if edit:
+        edit(os.path.join(raw, "ext", "envsrv-100.jsonl"))
+    path, manifest, _ = bundle.build_bundle(raw, str(tmp_path / "cap.agprof"))
+    assert manifest["capture"]["build_problems"] == {}
+    assert check_bundle(path)[0] == []
+    return entries(path), manifest
+
+
+def test_clock_bounds_from_brackets():
+    # the box clock is 2.5 s ahead; each pull reads it somewhere inside the host's send/receive window
+    br = [(100.0, 100.010, 102.504), (130.0, 130.004, 132.501), (160.0, 160.020, 162.515)]
+    lo, hi, n = clock_bounds(br)
+    assert n == 3 and lo == pytest.approx(2.497) and hi == pytest.approx(2.501)
+    clk, off, unc, *_ = clock_of("hf-sandbox", br, True)
+    assert clk == "sb" and off == pytest.approx(2.499) and unc == pytest.approx(0.002)
+    # a clock that jumped between pulls (a VM restored from a snapshot): the brackets do not meet
+    jumped = br[:2] + [(190.0, 190.01, 1090.0)]
+    assert clock_bounds(jumped)[:2] == (None, None)
+    assert clock_of("hf-sandbox", jumped, True)[0] == "dur"
+    # no bracket at all: a local box shares the host clock, a remote one gives durations only
+    assert clock_of("singularity", [], True)[:3] == ("host", 0.0, 0.0)
+    assert clock_of("hf-sandbox", [], True)[0] == "dur"
+    # a local box whose brackets contain 0 is on the host clock; one whose brackets do not is aligned like a remote one
+    same = [(10.0, 10.003, 10.001), (40.0, 40.002, 40.002)]
+    assert clock_of("podman", same, True)[0] == "host"
+    assert clock_of("podman", [(10.0, 10.003, 15.001)], True)[0] == "sb"
+
+
+def test_pair_by_time_takes_only_unambiguous_pairs():
+    lost = [(7, 100.0, 140.0), (8, 150.0, 300.0)]
+    assert pair_by_time(lost, [("t1", 110.0, 130.0), ("t2", 250.0, 290.0)]) == {"t1": 7, "t2": 8}
+    # t1 overlaps both rollouts, so rollout 8 has two candidates: neither pair is certain, nothing is joined
+    assert pair_by_time(lost, [("t1", 110.0, 190.0), ("t2", 250.0, 290.0)]) == {}
+    assert pair_by_time([(7, 100.0, 200.0), (8, 100.0, 200.0)], [("t1", 110.0, 190.0)]) == {}
+
+
+def test_commands_land_under_their_command_exec_and_rollout(tmp_path):
+    e, manifest = built(tmp_path)
+    C, P, S, Ro, Tl = (e[f"extra/{k}.json"] for k in ("sbcmds", "sbprocs", "sandboxes", "rollouts", "tools"))
+    rows = [{k: C[k][i] for k in C} for i in range(len(C["sb"]))]
+    sb0 = [r for r in rows if r["sb"] == 0]
+    # the agent-run bash is the root, named after its longest child (the agent); the tool calls sit under it
+    root = sb0[0]
+    assert root["depth"] == 0 and root["name"] == "python3" and root["parent"] is None
+    names = [r["name"] for r in sb0 if r["depth"] == 1]
+    assert names == ["ls", "bash", "python3", "bash", "grep"]
+    failed = [r for r in sb0 if r["rc"] not in (0, None)]
+    assert [(r["name"], r["rc"], r["depth"]) for r in failed] == [("bash", 3, 1), ("exit", 3, 2)]
+    assert rows[failed[1]["parent"]] is failed[0] or C["name"][failed[1]["parent"]] == "bash"
+    assert all(r["ro"] == 0 for r in sb0)
+    # each command points at the host exec it ran under: the agent-run exec of its sandbox
+    for r in sb0:
+        i = next(i for i, a in enumerate(Tl["attrs"]) if a.get("sb") == 0 and a.get("x") == r["x"])
+        assert Tl["names"][Tl["name"][i]] == "exec mini-swe-agent" and Tl["t0"][i] <= r["t0"] and r["t1"] <= Tl["t1"][i]
+    # `cd /app && pytest` is named after pytest
+    assert "pytest" in [r["name"] for r in rows if r["sb"] == 1 and r["depth"] == 1]
+    # processes under their command; the busy python3 child under the python3 tool call
+    procs = [{k: P[k][i] for k in P if k != "folded"} for i in range(len(P["sb"]))]
+    busy = [p for p in procs if p["sb"] == 0 and p["comm"] == "python3" and not p["agent"]]
+    assert len(busy) == 1 and C["name"][busy[0]["cmd"]] == "python3" and C["depth"][busy[0]["cmd"]] == 1
+    assert busy[0]["u"] + busy[0]["s"] > 1.8
+    agent = [p for p in procs if p["sb"] == 0 and p["agent"]]
+    assert len(agent) == 1 and C["depth"][agent[0]["cmd"]] == 0
+    # the grader's pytest ran with no hook: a process with no command
+    assert any(p["comm"] == "pytest" and p["cmd"] is None for p in procs if p["sb"] == 0)
+    # the HF box is 37.25 s ahead: its commands are back on the host clock, inside their exec, with the bound
+    i3 = S["sb"].index(3)
+    assert S["clk"][i3] == "sb" and S["clk_n"][i3] >= 2 and S["clk_lo"][i3] < 37.25 < S["clk_hi"][i3]
+    sb3 = [r for r in rows if r["sb"] == 3]
+    assert sb3 and all(0 < r["unc"] <= 0.006 for r in sb3)
+    ex = next(i for i, a in enumerate(Tl["attrs"]) if a.get("sb") == 3 and a.get("phase") == "agent")
+    assert all(Tl["t0"][ex] <= r["t0"] and r["t1"] <= Tl["t1"][ex] for r in sb3)
+    # local boxes are on the host clock
+    assert [S["clk"][S["sb"].index(g)] for g in (0, 1, 2)] == ["host"] * 3
+
+
+def test_levels_join_by_time_and_open_sandboxes(tmp_path):
+    e, manifest = built(tmp_path)
+    S, Ro, C = e["extra/sandboxes.json"], e["extra/rollouts.json"], e["extra/sbcmds.json"]
+    lvl = dict(zip(S["sb"], zip(S["level"], S["why"])))
+    assert lvl[0] == ("no-cgroup", "the sandbox has no cgroup of its own") and lvl[3] == ("full", None)
+    assert lvl[5][0] == "durations" and "jumped" in lvl[5][1]
+    # the box the server never stopped: open, alive at the end, its inside records up to its last pull
+    assert lvl[4][0] == "open" and "last pull" in lvl[4][1] and S["alive_at_end"] == [False, False, False, False, True, False]
+    assert 4 in C["sb"]
+    # rollout 4 lost its result: joined to trial 4 by time; trial 5 has no TRL rollout and gets a row of its own
+    k4 = Ro["id"].index(4)
+    assert Ro["join"][k4] == "time" and Ro["sb"][k4] == [4]
+    assert Ro["join"][Ro["id"].index(0)] == "trial"
+    summ = manifest["meta"]["summary"]["sandbox"]
+    assert summ["rollouts_joined_by_time"] == 1 and summ["trials_without_rollout"] == 1
+    assert summ["commands_failed"] == 2 and summ["alive_at_end"] == 1
+    # ready split: the four parts add up to asked -> agent start
+    i = S["sb"].index(0)
+    parts = S["ask_box"][i] + S["box_healthy"][i] + S["up_setup"][i] + S["setup_agent"][i]
+    assert S["ready_at"][i] == "agent" and parts == pytest.approx(S["ready_s"][i], abs=0.01)
+    assert S["start_wait"][S["sb"].index(2)] == pytest.approx(3.0)
+    assert S["cold"][:2] == [True, False]  # same image: the second start is warm
+
+
+def test_agent_time_between_model_calls(tmp_path):
+    e, _ = built(tmp_path)
+    Ro = e["extra/rollouts.json"]
+    a = Ro["agent_split"][Ro["id"].index(0)]
+    assert a["calls"] == 6 and a["n_tools"] == 5
+    assert a["tools"] == pytest.approx(0.02 + 0.03 + 2.1 + 3.05 + 0.05, abs=0.01)
+    assert a["agent_cpu"] == pytest.approx(1.25, abs=0.01)
+    assert a["tools"] + a["agent_cpu"] + a["other"] == pytest.approx(a["between"], abs=0.001)
+    # the box with no clock bound: lengths only, marked approximate
+    assert Ro["agent_split"][Ro["id"].index(next(r for r, sb in zip(Ro["id"], Ro["sb"]) if sb == [5]))]["approx"] is True
+
+
+def test_caps_only_when_real(tmp_path):
+    e, manifest = built(tmp_path)
+    series = manifest["sections"]["series"] if "series" in manifest["sections"] else None
+    assert manifest["meta"]["summary"]["sandbox"]["caps"] == {"MAX_CONCURRENT_ENVS": 4}
+
+    def no_cap(path):
+        text = open(path).read().replace('"caps": {"MAX_CONCURRENT_ENVS": 4}', '"caps": {}')
+        open(path, "w").write(text)
+
+    _, manifest = built(tmp_path / "nocap", edit=no_cap)
+    assert manifest["meta"]["summary"]["sandbox"]["caps"] is None
+    assert series is None or not any(c["name"] == "sandbox/cap" for c in series["cols"])
+
+
+def test_processes_beyond_64_are_folded(tmp_path):
+    def many(path):
+        recs = [json.loads(line) for line in open(path)]
+        t = next(r["t"] for r in recs if r["k"] == "sbx0" and r["sb"] == 2)
+        recs += [{"k": "iproc", "sb": 2, "pid": 9000 + i, "ppid": 1, "comm": "git", "t0": t + 10 + i * 0.01, "t1": t + 10.6 + i * 0.01,
+                  "t1_hi": t + 11 + i * 0.01, "u": 0.01, "s": 0.0, "rss": 1 << 20} for i in range(80)]  # fmt: skip
+        open(path, "w").write("\n".join(json.dumps(r) for r in recs) + "\n")
+
+    e, _ = built(tmp_path, edit=many)
+    P = e["extra/sbprocs.json"]
+    assert sum(1 for g in P["sb"] if g == 2) == 64
+    f = P["folded"]
+    folded = sum(n for g, n in zip(f["sb"], f["count"]) if g == 2)
+    assert folded > 0 and "git" in [c for g, c in zip(f["sb"], f["comm"]) if g == 2]
+
+
+def test_ext_only_capture_builds_with_the_inside(tmp_path):
+    """An env server profiled on its own (no trainer, no TRL): every trial gets a rollout row, the inside views build."""
+    e, manifest = built(tmp_path, ext_only=True)
+    Ro = e["extra/rollouts.json"]
+    assert len(Ro["id"]) == 6 and all(j is None for j in Ro["join"])
+    assert set(e["extra/sbcmds.json"]["sb"]) == {0, 1, 2, 3, 4, 5}
+    assert manifest["meta"]["duration_s"] < 120  # the boxes' own clocks (one 15 min ahead) do not stretch the run
+    out, ok = timeline_text(str(tmp_path / "cap"))
+    assert ok and "commands inside" in out and "exit" in out and "rc=3" in out
