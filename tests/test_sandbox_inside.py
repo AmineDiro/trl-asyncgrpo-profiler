@@ -37,22 +37,27 @@ def built(tmp_path, ext_only=False, edit=None):
 
 def test_clock_bounds_from_brackets():
     # the box clock is 2.5 s ahead; each pull reads it somewhere inside the host's send/receive window
-    br = [(100.0, 100.010, 102.504), (130.0, 130.004, 132.501), (160.0, 160.020, 162.515)]
+    br = [(100.0, 100.010, 102.504, 1e-6), (130.0, 130.004, 132.501, 1e-6), (160.0, 160.020, 162.515, 1e-6)]
     lo, hi, n = clock_bounds(br)
-    assert n == 3 and lo == pytest.approx(2.497) and hi == pytest.approx(2.501)
+    assert n == 3 and lo == pytest.approx(2.497) and hi == pytest.approx(2.501, abs=1e-5)
     clk, off, unc, *_ = clock_of("hf-sandbox", br, True)
-    assert clk == "sb" and off == pytest.approx(2.499) and unc == pytest.approx(0.002)
+    assert clk == "sb" and off == pytest.approx(2.499, abs=1e-5) and unc == pytest.approx(0.002, abs=1e-5)
     # a clock that jumped between pulls (a VM restored from a snapshot): the brackets do not meet
-    jumped = br[:2] + [(190.0, 190.01, 1090.0)]
+    jumped = br[:2] + [(190.0, 190.01, 1090.0, 1e-6)]
     assert clock_bounds(jumped)[:2] == (None, None)
     assert clock_of("hf-sandbox", jumped, True)[0] == "dur"
     # no bracket at all: a local box shares the host clock, a remote one gives durations only
     assert clock_of("singularity", [], True)[:3] == ("host", 0.0, 0.0)
     assert clock_of("hf-sandbox", [], True)[0] == "dur"
     # a local box whose brackets contain 0 is on the host clock; one whose brackets do not is aligned like a remote one
-    same = [(10.0, 10.003, 10.001), (40.0, 40.002, 40.002)]
+    same = [(10.0, 10.003, 10.001, 1e-6), (40.0, 40.002, 40.002, 1e-6)]
     assert clock_of("podman", same, True)[0] == "host"
-    assert clock_of("podman", [(10.0, 10.003, 15.001)], True)[0] == "sb"
+    assert clock_of("podman", [(10.0, 10.003, 15.001, 1e-6)], True)[0] == "sb"
+    # busybox `date` has whole seconds: a same clock read at 10.7 prints 10, and the bracket must still hold 0
+    whole = [(10.7, 10.71, 10.0, 1.0), (40.2, 40.21, 40.0, 1.0)]
+    lo, hi, n = clock_bounds(whole)
+    assert lo <= 0 <= hi and hi - lo < 1.0
+    assert clock_of("podman", whole, True)[0] == "host"
 
 
 def test_pair_by_time_takes_only_unambiguous_pairs():
@@ -74,8 +79,9 @@ def test_commands_land_under_their_command_exec_and_rollout(tmp_path):
     names = [r["name"] for r in sb0 if r["depth"] == 1]
     assert names == ["ls", "bash", "python3", "bash", "grep"]
     failed = [r for r in sb0 if r["rc"] not in (0, None)]
-    assert [(r["name"], r["rc"], r["depth"]) for r in failed] == [("bash", 3, 1), ("exit", 3, 2)]
-    assert rows[failed[1]["parent"]] is failed[0] or C["name"][failed[1]["parent"]] == "bash"
+    assert [(r["name"], r["rc"], r["depth"]) for r in failed] == [("bash", 3, 1)]
+    nested = [r for r in sb0 if r["name"] == "exit"]  # the bash it ran logs itself: no exit code, its end from the poller
+    assert [(r["rc"], r["depth"], C["name"][r["parent"]]) for r in nested] == [(None, 2, "bash")] and nested[0]["t1_hi"] > nested[0]["t1"]
     assert all(r["ro"] == 0 for r in sb0)
     # each command points at the host exec it ran under: the agent-run exec of its sandbox
     for r in sb0:
@@ -118,7 +124,7 @@ def test_levels_join_by_time_and_open_sandboxes(tmp_path):
     assert Ro["join"][Ro["id"].index(0)] == "trial"
     summ = manifest["meta"]["summary"]["sandbox"]
     assert summ["rollouts_joined_by_time"] == 1 and summ["trials_without_rollout"] == 1
-    assert summ["commands_failed"] == 2 and summ["alive_at_end"] == 1
+    assert summ["commands_failed"] == 1 and summ["alive_at_end"] == 1  # the agent's `bash -c "exit 3"`; its bash row has no code
     # ready split: the four parts add up to asked -> agent start
     i = S["sb"].index(0)
     parts = S["ask_box"][i] + S["box_healthy"][i] + S["up_setup"][i] + S["setup_agent"][i]
@@ -218,3 +224,18 @@ def test_stack_files_out_of_place_or_garbled_are_skipped(tmp_path):
     e, _ = built(tmp_path, edit=edit)
     K = e["extra/sbstacks.json"]
     assert 5 not in K["pid"] and all("passwd" not in f and "no count" not in f for f in K["frames"])
+
+
+def test_agent_process_without_a_last_sighting_still_holds_its_tool_calls():
+    """Sandbox 52 of a real run (demo/runs/gpu-prof1, reduced to its own records): the final pull read the logs one
+    tick before the agent's process was seen gone, so it comes out `open` with its first sighting as `t1`. An open
+    process's end is unknown, not its first sighting: the tool calls it started later still sit under the agent run."""
+    from trl_asyncgrpo_profile.build.sandbox import Inside, Model
+
+    with open(os.path.join(os.path.dirname(__file__), "sbx_lost_final_x.jsonl")) as f:
+        recs = [json.loads(line) for line in f]
+    I = Inside(Model([("rollout", []), ("ext", recs)]), 0)
+    run = next(i for i, c in enumerate(I.cmds) if c["name"] == "mini-swe-agent")
+    tools = [c for c in I.cmds if c["src"] == "py"]
+    assert [c["name"] for c in tools] == ["uname", "ls", "wc", "cat"]
+    assert all(c["parent"] == run and c["depth"] == 1 for c in tools) and I.cmds[run]["run"]

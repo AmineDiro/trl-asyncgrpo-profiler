@@ -132,17 +132,17 @@ def _cut(ivs, holes):
 
 def clock_bounds(brackets):
     """
-    Bounds on a sandbox clock's offset from the host's (`inside - host`), from exec brackets `(t0, t1, inside)`: the
-    host sent the exec at t0, got the answer at t1, and the sandbox read its clock in between, so
-    `inside - t1 <= offset <= inside - t0`. Returns `(lo, hi, n)`; lo and hi are None when there is no bracket or
+    Bounds on a sandbox clock's offset from the host's (`inside - host`), from exec brackets `(t0, t1, inside, res)`:
+    the host sent the exec at t0, got the answer at t1, and the sandbox read its clock in between with resolution `res`
+    (1 s for busybox `date`, which truncates), so `inside - t1 <= offset <= inside + res - t0`. Returns `(lo, hi, n)`; lo and hi are None when there is no bracket or
     the brackets do not meet (the sandbox clock jumped, e.g. a VM restored from a snapshot).
     """
     lo, hi, n = None, None, 0
-    for t0, t1, inside in brackets:
-        if not all(isinstance(v, (int, float)) for v in (t0, t1, inside)) or t1 < t0:
+    for t0, t1, inside, res in brackets:
+        if not all(isinstance(v, (int, float)) for v in (t0, t1, inside, res)) or t1 < t0:
             continue
         n += 1
-        a, b = inside - t1, inside - t0
+        a, b = inside - t1, inside + res - t0
         lo = a if lo is None else max(lo, a)
         hi = b if hi is None else min(hi, b)
     if n and lo > hi:
@@ -227,7 +227,8 @@ class Model:
             if b is not None:
                 b.update({key: r[key] for key in ("pidns", "in_pid1", "btime", "cg_own") if r.get(key) is not None})
             if r.get("ok") and isinstance(r.get("in_clk"), (int, float)):
-                inner[(fi, r.get("sb"))]["sbpull"].append({"t0": r.get("t0"), "t1": r.get("t1"), "in_clk": r["in_clk"], "install": True})
+                inner[(fi, r.get("sb"))]["sbpull"].append({"t0": r.get("t0"), "t1": r.get("t1"), "in_clk": r["in_clk"], "in_res": r.get("in_res"),
+                                                           "install": True})  # fmt: skip
         order = sorted(local, key=lambda key: (local[key].get("t") or 0, key[0], key[1] or 0))
         self.gid = {key: i for i, key in enumerate(order)}
         for key in order:
@@ -320,7 +321,7 @@ def _num(*vs):
 def _dedup(cmds):
     """A Python agent's `bash -c` is in both hooks' logs: the agent's row (`py`) and the bash's own (`sh`), same pid,
     the bash's start inside the agent's window. Keep the agent's row (start, end, the exit code it got); its CPU from
-    the bash's row (own plus children's) when the agent's hook left it out. (A shell string the agent ran through
+    the bash's row (the poller's, own only) when the agent's hook left it out. (A shell string the agent ran through
     `sh -c` forks its bash: two processes, two rows, nested.) `cmds` sorted by start."""
     py = collections.defaultdict(list)
     for c in cmds:
@@ -344,7 +345,7 @@ class Inside:
     def __init__(self, m, g):
         b, I = m.boxes[g], m.inner.get(g) or {k: [] for k in INNER}
         self.rows = sorted(m.rows[g], key=lambda r: r["t0"])  # host calls; a call's place here is its `x`
-        brackets = [(p.get("t0"), p.get("t1"), p.get("in_clk")) for p in I["sbpull"]]
+        brackets = [(p.get("t0"), p.get("t1"), p.get("in_clk"), p.get("in_res") or 0.0) for p in I["sbpull"]]
         self.n_pulls = sum(1 for p in I["sbpull"] if not p.get("install"))
         self.last_pull = max((p["t1"] for p in I["sbpull"] if isinstance(p.get("t1"), (int, float))), default=None)
         cmds = _dedup(sorted((dict(c) for c in I["icmd"] if isinstance(c.get("t0"), (int, float))), key=lambda c: c["t0"]))
@@ -383,7 +384,7 @@ class Inside:
         def proc_at(pid, t):
             best = None
             for p in by_pid.get(pid, ()):
-                a, z = p.get("t0"), p.get("t1_hi") or p.get("t1")
+                a, z = p.get("t0"), None if p.get("open") else p.get("t1_hi") or p.get("t1")  # open: end not seen
                 if (a is None or a <= t + POLL_S) and (z is None or z >= t - POLL_S):
                     best = p
             return best
@@ -395,7 +396,8 @@ class Inside:
         def cmd_at(pid, t, slack):
             for i in cmd_by_pid.get(pid, ()):
                 c = cmds[i]
-                if c["t0"] - slack <= t and (c.get("t1") is None or t <= c["t1"] + slack):
+                end = c.get("t1_hi") or c.get("t1")  # a bash command's end is known to within one poller tick
+                if c["t0"] - slack <= t and (end is None or t <= end + slack):
                     return i
             return None
 
@@ -467,7 +469,7 @@ class Inside:
         self.agent_cpu = _num(*(v for p in ap for v in (p.get("u"), p.get("s")))) if ap else None
         self.cmds = [
             {"pid": c.get("pid"), "ppid": c.get("ppid"), "parent": parent[i], "depth": depth[i], "t0": H(c["t0"]),
-             "t1": H(c.get("t1")), "rc": c.get("rc"), "u": _num(c.get("u"), c.get("cu")), "s": _num(c.get("s"), c.get("cs")),
+             "t1": H(c.get("t1")), "t1_hi": H(c.get("t1_hi")), "rc": c.get("rc"), "u": _num(c.get("u"), c.get("cu")), "s": _num(c.get("s"), c.get("cs")),
              "name": names[i], "src": c.get("src"), "x": exec_of(H(c["t0"])), "open": bool(c.get("noend") or c.get("t1") is None),
              "run": False}
             for i, c in enumerate(cmds)
@@ -653,7 +655,7 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
     sandboxes = cols if m.boxes else None
 
     # commands and processes inside, on the host clock (`unc`: half-width of the clock bound; -1 = durations only)
-    cmd_cols = ("sb", "ro", "x", "pid", "ppid", "parent", "depth", "t0", "t1", "unc", "rc", "u", "s", "name", "src", "open", "run")
+    cmd_cols = ("sb", "ro", "x", "pid", "ppid", "parent", "depth", "t0", "t1", "t1_hi", "unc", "rc", "u", "s", "name", "src", "open", "run")
     proc_cols = ("sb", "ro", "cmd", "pid", "ppid", "comm", "t0", "t1", "t1_hi", "unc", "u", "s", "rss", "open", "agent")
     sbcmds = {k: [] for k in cmd_cols}
     sbprocs = {k: [] for k in proc_cols}
@@ -663,7 +665,7 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
         base = len(sbcmds["sb"])
         for c in I.cmds:
             row = dict(c, sb=g, ro=ro, unc=I.unc, parent=None if c["parent"] is None else base + c["parent"],
-                       t0=rel(c["t0"]), t1=rel(c["t1"]))  # fmt: skip
+                       t0=rel(c["t0"]), t1=rel(c["t1"]), t1_hi=rel(c["t1_hi"]))  # fmt: skip
             for k in cmd_cols:
                 sbcmds[k].append(row[k])
         keep = sorted(range(len(I.procs)), key=lambda k: -I.procs[k]["wall"])

@@ -1,0 +1,55 @@
+{"sb": 0, "trial": "aecffddd", "role": "env", "backend": "singularity", "image": "8930a446", "t": 1796252059.7060814, "k": "sbx0"}
+{"trial": "aecffddd", "task": "020536b9", "agent": "mini-swe-agent", "installed": true, "keys": ["1c1bf060", "a6e492c9"], "ro": null, "t": 1796252059.7062194, "k": "trial"}
+{"ev": "start", "t": 1796252059.7098625, "ro": "aecffddd", "k": "tev"}
+{"ev": "environment-start", "t": 1796252059.7098923, "ro": "aecffddd", "k": "tev"}
+{"name": "exec mkdir", "tq": 1796252071.7735171, "t0": 1796252071.7735171, "t1": 1796252071.833214, "ok": true, "ro": "aecffddd", "g": null, "turn": null, "sub": null, "a": {"src": "sandbox", "phase": "setup", "sb": 0, "rc": 0}, "k": "tool"}
+{"name": "start", "tq": 1796252059.7098923, "t0": 1796252059.7100675, "t1": 1796252071.8350823, "ok": true, "ro": "aecffddd", "g": null, "turn": null, "sub": null, "a": {"src": "sandbox", "phase": "start", "sb": 0}, "k": "tool"}
+{"sb": 0, "trial": "aecffddd", "t0": 1796252071.835113, "t1": 1796252071.9972625, "ok": true, "in_state": "no-cgroup", "pidns": "pid:[4026542582]", "in_pid1": 1796252059.885, "btime": 1796020064, "cg_own": false, "in_clk": 1796252071.9254062, "rec": 175, "k": "sbkit"}
+{"name": "exec ?", "tq": 1796252072.0107477, "t0": 1796252072.0107477, "t1": 1796252072.043052, "ok": true, "ro": "aecffddd", "g": null, "turn": null, "sub": null, "a": {"src": "sandbox", "phase": "setup", "sb": 0, "rc": 0}, "k": "tool"}
+{"name": "exec command", "tq": 1796252072.0433145, "t0": 1796252072.0433145, "t1": 1796252072.0752017, "ok": true, "ro": "aecffddd", "g": null, "turn": null, "sub": null, "a": {"src": "sandbox", "phase": "setup", "sb": 0, "rc": 0}, "k": "tool"}
+{"name": "exec command", "tq": 1796252072.0752983, "t0": 1796252072.0752983, "t1": 1796252072.1003792, "ok": true, "ro": "aecffddd", "g": null, "turn": null, "sub": null, "a": {"src": "sandbox", "phase": "setup", "sb": 0, "rc": 0}, "k": "tool"}
+{"name": "exec command", "tq": 1796252072.1005065, "t0": 1796252072.1005065, "t1": 1796252072.1341717, "ok": true, "ro": "aecffddd", "g": null, "turn": null, "sub": null, "a": {"src": "sandbox", "phase": "setup", "sb": 0, "rc": 0}, "k": "tool"}
+{"name": "exec command", "tq": 1796252072.13429, "t0": 1796252072.13429, "t1": 1796252072.161937, "ok": true, "ro": "aecffddd", "g": null, "turn": null, "sub": null, "a": {"src": "sandbox", "phase": "setup", "sb": 0, "rc": 0}, "k": "tool"}
+{"name": "exec curl", "tq": 1796252072.1624277, "t0": 1796252072.1624277, "t1": 1796252083.3477495, "ok": true, "ro": "aecffddd", "g": null, "turn": null, "sub": null, "a": {"src": "sandbox", "phase": "setup", "sb": 0, "rc": 0}, "k": "tool"}
+{"name": "exec uv", "tq": 1796252083.3480117, "t0": 1796252083.3480117, "t1": 1796252083.4448214, "ok": true, "ro": "aecffddd", "g": null, "turn": null, "sub": null, "a": {"src": "sandbox", "phase": "setup", "sb": 0, "rc": 0}, "k": "tool"}
+{"ev": "agent-start", "t": 1796252083.4451234, "ro": "aecffddd", "k": "tev"}
+{"name": "exec mkdir", "tq": 1796252083.446052, "t0": 1796252083.446052, "t1": 1796252083.4627905, "ok": true, "ro": "aecffddd", "g": null, "turn": null, "sub": null, "a": {"src": "sandbox", "phase": "agent", "sb": 0, "rc": 0}, "k": "tool"}
+{"name": "exec mini-swe-agent", "tq": 1796252083.4632292, "t0": 1796252083.4632292, "t1": 1796252094.3415434, "ok": true, "ro": "aecffddd", "g": null, "turn": null, "sub": null, "a": {"src": "sandbox", "phase": "agent", "sb": 0, "rc": 0}, "k": "tool"}
+{"ev": "agent-end", "t": 1796252094.3417475, "ro": "aecffddd", "k": "tev"}
+{"name": "exec cp", "tq": 1796252094.3419476, "t0": 1796252094.3419476, "t1": 1796252094.3554597, "ok": true, "ro": "aecffddd", "g": null, "turn": null, "sub": null, "a": {"src": "sandbox", "phase": "download", "sb": 0, "rc": 0}, "k": "tool"}
+{"name": "download_dir", "tq": 1796252094.3418014, "t0": 1796252094.3418014, "t1": 1796252094.3563075, "ok": true, "ro": "aecffddd", "g": null, "turn": null, "sub": null, "a": {"src": "sandbox", "phase": "download", "sb": 0}, "k": "tool"}
+{"name": "exec mkdir", "tq": 1796252094.3629208, "t0": 1796252094.3629208, "t1": 1796252094.3742378, "ok": true, "ro": "aecffddd", "g": null, "turn": null, "sub": null, "a": {"src": "sandbox", "phase": "download", "sb": 0, "rc": 0}, "k": "tool"}
+{"name": "exec cp", "tq": 1796252094.3743181, "t0": 1796252094.3743181, "t1": 1796252094.3862789, "ok": true, "ro": "aecffddd", "g": null, "turn": null, "sub": null, "a": {"src": "sandbox", "phase": "download", "sb": 0, "rc": 0}, "k": "tool"}
+{"name": "upload_dir", "tq": 1796252094.3620605, "t0": 1796252094.3620605, "t1": 1796252094.386614, "ok": true, "ro": "aecffddd", "g": null, "turn": null, "sub": null, "a": {"src": "sandbox", "phase": "download", "sb": 0}, "k": "tool"}
+{"name": "exec test", "tq": 1796252094.386922, "t0": 1796252094.386922, "t1": 1796252094.4179614, "ok": true, "ro": "aecffddd", "g": null, "turn": null, "sub": null, "a": {"src": "sandbox", "phase": "download", "sb": 0, "rc": 0}, "k": "tool"}
+{"name": "exec cp", "tq": 1796252094.4181101, "t0": 1796252094.4181101, "t1": 1796252094.4281914, "ok": true, "ro": "aecffddd", "g": null, "turn": null, "sub": null, "a": {"src": "sandbox", "phase": "download", "sb": 0, "rc": 0}, "k": "tool"}
+{"name": "download_dir", "tq": 1796252094.4180126, "t0": 1796252094.4180126, "t1": 1796252094.428333, "ok": true, "ro": "aecffddd", "g": null, "turn": null, "sub": null, "a": {"src": "sandbox", "phase": "download", "sb": 0}, "k": "tool"}
+{"ev": "verification-start", "t": 1796252094.4285667, "ro": "aecffddd", "k": "tev"}
+{"name": "exec rm", "tq": 1796252094.42882, "t0": 1796252094.42882, "t1": 1796252094.4547467, "ok": true, "ro": "aecffddd", "g": null, "turn": null, "sub": null, "a": {"src": "sandbox", "phase": "grade", "sb": 0, "rc": 0}, "k": "tool"}
+{"name": "exec mkdir", "tq": 1796252094.459792, "t0": 1796252094.459792, "t1": 1796252094.4696617, "ok": true, "ro": "aecffddd", "g": null, "turn": null, "sub": null, "a": {"src": "sandbox", "phase": "grade", "sb": 0, "rc": 0}, "k": "tool"}
+{"name": "exec cp", "tq": 1796252094.4697351, "t0": 1796252094.4697351, "t1": 1796252094.4802248, "ok": true, "ro": "aecffddd", "g": null, "turn": null, "sub": null, "a": {"src": "sandbox", "phase": "grade", "sb": 0, "rc": 0}, "k": "tool"}
+{"name": "upload_dir", "tq": 1796252094.4586987, "t0": 1796252094.4586987, "t1": 1796252094.4803774, "ok": true, "ro": "aecffddd", "g": null, "turn": null, "sub": null, "a": {"src": "sandbox", "phase": "grade", "sb": 0}, "k": "tool"}
+{"name": "exec chmod", "tq": 1796252094.4806144, "t0": 1796252094.4806144, "t1": 1796252094.5068183, "ok": true, "ro": "aecffddd", "g": null, "turn": null, "sub": null, "a": {"src": "sandbox", "phase": "grade", "sb": 0, "rc": 0}, "k": "tool"}
+{"name": "exec test.sh", "tq": 1796252094.5069046, "t0": 1796252094.5069046, "t1": 1796252094.5550444, "ok": true, "ro": "aecffddd", "g": null, "turn": null, "sub": null, "a": {"src": "sandbox", "phase": "grade", "sb": 0, "rc": 0}, "k": "tool"}
+{"name": "exec cp", "tq": 1796252094.5552146, "t0": 1796252094.5552146, "t1": 1796252094.5662804, "ok": true, "ro": "aecffddd", "g": null, "turn": null, "sub": null, "a": {"src": "sandbox", "phase": "grade", "sb": 0, "rc": 0}, "k": "tool"}
+{"name": "download_dir", "tq": 1796252094.5550973, "t0": 1796252094.5550973, "t1": 1796252094.5668068, "ok": true, "ro": "aecffddd", "g": null, "turn": null, "sub": null, "a": {"src": "sandbox", "phase": "grade", "sb": 0}, "k": "tool"}
+{"sb": 0, "src": "sh", "pid": 317, "ppid": 15, "t0": 1796252083.452105, "name": "set", "t1": 1796252083.461417, "rc": 0, "u": 0.0, "s": 0.0, "cu": 0.0, "cs": 0.0, "k": "icmd"}
+{"sb": 0, "src": "sh", "pid": 320, "ppid": 15, "t0": 1796252083.469641, "name": "set", "t1": 1796252094.339399, "rc": 0, "u": 0.0, "s": 0.0, "cu": 6.66, "cs": 1.0, "k": "icmd"}
+{"sb": 0, "src": "py", "pid": 354, "ppid": 321, "t0": 1796252091.328808, "name": "uname", "t1": 1796252091.332815, "rc": 0, "u": 0.001559, "s": 0.0, "k": "icmd"}
+{"sb": 0, "src": "py", "pid": 359, "ppid": 321, "t0": 1796252091.858991, "name": "ls", "t1": 1796252091.869836, "rc": 0, "u": 0.0, "s": 0.00372, "k": "icmd"}
+{"sb": 0, "src": "py", "pid": 364, "ppid": 321, "t0": 1796252092.170452, "name": "wc", "t1": 1796252092.176737, "rc": 0, "u": 0.002418, "s": 0.0, "k": "icmd"}
+{"sb": 0, "src": "py", "pid": 370, "ppid": 321, "t0": 1796252092.716553, "name": "cat", "t1": 1796252092.724121, "rc": 0, "u": 0.000727, "s": 0.00386, "k": "icmd"}
+{"sb": 0, "pid": 191, "ppid": 189, "comm": "uv", "t0": 1796252072.175177, "t1": 1796252074.045177, "t1_hi": 1796252074.555177, "u": 0.41, "s": 0.56, "rss": 44826624, "k": "iproc"}
+{"sb": 0, "pid": 204, "ppid": 189, "comm": "uv", "t0": 1796252074.165177, "t1": 1796252081.775177, "t1_hi": 1796252082.285177, "u": 2.46, "s": 3.41, "rss": 172179456, "k": "iproc"}
+{"sb": 0, "pid": 189, "ppid": 15, "comm": "bash", "t0": 1796252072.165177, "t1": 1796252083.315177, "t1_hi": 1796252083.825177, "u": 0.0, "s": 0.0, "rss": 1572864, "k": "iproc"}
+{"sb": 0, "pid": 304, "ppid": 189, "comm": "mini-swe-agent", "t0": 1796252081.915177, "t1": 1796252083.315177, "t1_hi": 1796252083.825177, "u": 0.93, "s": 0.14, "rss": 48676864, "k": "iproc"}
+{"sb": 0, "pid": 1, "ppid": 0, "comm": "appinit", "t0": 1796252059.885177, "t1": 1796252094.605177, "t1_hi": null, "u": 0.0, "s": 0.0, "rss": 15888384, "open": true, "k": "iproc"}
+{"sb": 0, "pid": 15, "ppid": 1, "comm": "python3", "t0": 1796252060.115177, "t1": 1796252094.605177, "t1_hi": null, "u": 0.31, "s": 0.08, "rss": 43253760, "open": true, "k": "iproc"}
+{"sb": 0, "pid": 175, "ppid": 1, "comm": "sh", "t0": 1796252071.995177, "t1": 1796252094.605177, "t1_hi": null, "u": 0.04, "s": 0.11, "rss": 1572864, "open": true, "k": "iproc"}
+{"sb": 0, "pid": 320, "ppid": 15, "comm": "bash", "t0": 1796252083.465177, "t1": 1796252083.825177, "t1_hi": null, "u": null, "s": null, "rss": null, "open": true, "k": "iproc"}
+{"sb": 0, "pid": 321, "ppid": 320, "comm": "mini-swe-agent", "t0": 1796252083.465177, "t1": 1796252083.825177, "t1_hi": null, "u": null, "s": null, "rss": null, "open": true, "k": "iproc"}
+{"sb": 0, "pid": 322, "ppid": 320, "comm": "tee", "t0": 1796252083.465177, "t1": 1796252083.825177, "t1_hi": null, "u": null, "s": null, "rss": null, "open": true, "k": "iproc"}
+{"sb": 0, "t0": 1796252094.5670717, "t1": 1796252094.6277297, "in_clk": 1796252094.5854135, "bytes": 1320, "ok": true, "final": true, "rec": true, "bad": 0, "n": 16, "err": null, "k": "sbpull"}
+{"name": "stop", "tq": 1796252094.567048, "t0": 1796252094.6278872, "t1": 1796252095.3870318, "ok": true, "ro": "aecffddd", "g": null, "turn": null, "sub": null, "a": {"src": "sandbox", "phase": "teardown", "sb": 0}, "k": "tool"}
+{"sb": 0, "trial": "aecffddd", "t_ask": 1796252059.7098923, "t_up": 1796252071.83511, "t_ready": 1796252072.043052, "t_down0": 1796252094.567048, "t_down1": 1796252095.3871298, "ok": true, "err": null, "n_exec": 21, "in_state": "no-cgroup", "in_bytes": 1320, "k": "sbx"}
+{"ev": "end", "t": 1796252095.387854, "ro": "aecffddd", "k": "tev"}

@@ -77,8 +77,7 @@ class Box:
                 self.chunks(a_pid, [bash_pid], x0=a0 + 1.1, x1=x, kind="agent", host=how != "inside")
                 for pid, anc, c0, c1 in self.py_tools:
                     self.chunks(pid, anc + [a_pid, bash_pid], c0, c1, kind="tool", host=how != "inside")
-        self.cmds[bash]["t1"] = x + off
-        self.cmds[bash].update(rc=0, u=0.01, s=0.01, cu=1.3, cs=0.2)
+        self.cmds[bash].update(t1=x + off, t1_hi=x + 0.45 + off, u=0.01, s=0.01)
         self.procs[agent].update(t1=x - 0.02 + off, t1_hi=x + 0.4 + off, u=1.1, s=0.15)
         a1 = x + 0.05
         self.tool(f"exec {AGENT}", "agent", a0, a0, a1, rc=0)
@@ -153,8 +152,8 @@ class Box:
         pid = self._new()
         self.cmds.append({"k": "icmd", "sb": self.sb, "src": src, "pid": pid, "ppid": self._pid(ppid), "t0": t0 + self.off,
                           "t1": None if t1 is None else t1 + self.off, "rc": rc, "u": u, "s": s, "name": name})  # fmt: skip
-        if src == "sh":
-            self.cmds[-1].update(cu=0.0, cs=0.0)
+        if src == "sh":  # the bash hook: no exit code, the end from the poller (last seen alive, then seen gone)
+            self.cmds[-1].update(rc=None, t1_hi=None if t1 is None else t1 + 0.4 + self.off)
         return len(self.cmds) - 1
 
     def proc(self, comm, t0, t1, ppid, cpu=0.0, rss=8 << 20, pid=None):
