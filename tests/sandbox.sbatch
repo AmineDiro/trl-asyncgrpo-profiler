@@ -1,0 +1,16 @@
+#!/bin/bash
+# Tests of the sandbox layer on Harbor 0.25.0 / OpenEnv 0.15.0 (Python 3.12), then the whole unit suite on 3.10 and 3.12.
+#   sbatch -p <cpu partition> tests/sandbox.sbatch
+#   SBX_VENV: venv with harbor==0.25.0 openenv==0.15.0 huggingface_hub pytest numpy aiohttp (tests/sbx_venv.sbatch)
+#   HARBOR_ENV_SRC: OpenEnv's envs/harbor_env at the v0.15.0 tag
+#SBATCH --job-name=agprof-sbx-test
+#SBATCH --time=00:30:00
+#SBATCH --output=tests/logs/%x-%j.out
+cd "${SLURM_SUBMIT_DIR:-.}"
+export HARBOR_ENV_SRC=${HARBOR_ENV_SRC:-/fsx/amine_dirhoussi/agprof-sandbox/judge/dl/oe015/envs}
+rc=0
+PYTHONPATH=src:tests ${SBX_VENV:-/fsx/amine_dirhoussi/envs/agprof-sbx}/bin/python -m pytest -q -rA -s tests/test_sandbox.py tests/test_auto.py tests/test_build.py || rc=1
+for PY in ${PYTHONS:-3.10 3.12}; do
+    uv run --no-project --python "$PY" --with pytest --with aiohttp --with numpy env PYTHONPATH=src python -m pytest -q tests/test_auto.py tests/test_build.py tests/test_sandbox.py || rc=1
+done
+exit $rc
