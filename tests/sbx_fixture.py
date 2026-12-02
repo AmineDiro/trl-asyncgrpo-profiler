@@ -42,10 +42,10 @@ class Box:
         t0 = t_ask + start_wait
         t_up = t0 + start_s
         self.tool("start", "start", t_ask, t0, t_up)
-        # install exec of the kit: its bracket, the box's PID 1 start (the box process started 40 % into the start)
-        self.tool("exec ?", "setup", t_up, t_up + 0.002, t_up + 0.08)
-        self.pull(t_up + 0.002, t_up + 0.08, install=True)
-        R({"k": "sbx0", "sb": sb, "t": t_up + 0.08, "pidns": "pid:[4026532352]", "in_pid1": t0 + 0.4 * start_s + off, "cg_own": backend == "hf-sandbox"})
+        # install exec of the kit (not a tool record): its bracket, the box's PID 1 start (40 % into the start)
+        R({"k": "sbkit", "sb": sb, "trial": trial, "t0": t_up + 0.002, "t1": t_up + 0.08, "ok": True,
+           "in_state": "full" if backend == "hf-sandbox" else "no-cgroup", "in_clk": round(t_up + 0.041 + off, 6),
+           "pidns": "pid:[4026532352]", "in_pid1": t0 + 0.4 * start_s + off, "btime": int(T - 86400), "cg_own": backend == "hf-sandbox"})  # fmt: skip
         self.proc("sh", t_up + 0.03, None, 1, cpu=0.05, rss=1 << 20)  # the poller
         self.tool("exec uv", "setup", t_up + 0.1, t_up + 0.1, t_up + 2.6)
         self.proc("uv", t_up + 0.15, t_up + 2.55, 1, cpu=1.1, rss=80 << 20)
@@ -108,12 +108,9 @@ class Box:
             a["in_ms"] = round((t1 - t0 - self.rtt) * 1000)
         self.out.append({"k": "tool", "name": name, "tq": tq, "t0": t0, "t1": t1, "ok": rc in (None, 0), "ro": self.trial, "a": a})
 
-    def pull(self, t0, t1, install=False):
+    def pull(self, t0, t1):
         off = self.off + (900.0 if self.jump and t0 > self.out[0]["t"] + 12 else 0.0)  # the clock jumps 15 min
-        r = {"k": "sbpull", "sb": self.sb, "t0": t0, "t1": t1, "in_clk": round((t0 + t1) / 2 + off, 6), "bytes": 2048, "ok": True}
-        if install:
-            r["install"] = True
-        self.out.append(r)
+        self.out.append({"k": "sbpull", "sb": self.sb, "t0": t0, "t1": t1, "in_clk": round((t0 + t1) / 2 + off, 6), "bytes": 2048, "ok": True})
 
     def _new(self):
         self.pid += 1

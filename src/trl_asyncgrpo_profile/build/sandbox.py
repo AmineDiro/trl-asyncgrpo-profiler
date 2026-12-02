@@ -24,7 +24,7 @@ import os
 
 
 PHASES = ("session", "start", "setup", "agent", "download", "grade", "teardown", "exec")
-SANDBOX_KINDS = ("sbx0", "sbx", "tev", "trial", "ext", "preq", "sbsrv", "auto", "icmd", "iproc", "ires", "sbpull")
+SANDBOX_KINDS = ("sbx0", "sbx", "tev", "trial", "ext", "preq", "sbsrv", "auto", "sbkit", "icmd", "iproc", "ires", "sbpull")
 LEVEL_WHY = {"no kit": "in-box kit not installed"}
 # Backends whose sandbox runs on another machine, so its clock is not the host's. Any other backend (Apptainer,
 # Podman, Docker, a local box) shares the host kernel's clock unless its pull brackets say otherwise.
@@ -177,16 +177,15 @@ class Model:
         self.exts, self.preqs, self.caps, self.status = [], [], {}, {}
         self.tools = []  # (file index, record): every tool record of ext files, and sandbox ones of the rollout child
         self.limits = []
-        local, stops, inner = {}, [], collections.defaultdict(lambda: {"icmd": [], "iproc": [], "ires": [], "sbpull": []})
+        local, stops, kits = {}, [], []
+        inner = collections.defaultdict(lambda: {"icmd": [], "iproc": [], "ires": [], "sbpull": []})
         for fi, (name, recs) in enumerate(files):
             for r in recs:
                 k = r["k"]
                 if k == "sbx0":
-                    b = local.get((fi, r.get("sb")))
-                    if b is None:
-                        local[(fi, r.get("sb"))] = dict(r, file=name, sbx=None)
-                    else:  # a later sbx0 adds what the install exec found (pidns, in_pid1, cg_own, ...)
-                        b.update({key: v for key, v in r.items() if v is not None and key not in ("k", "t", "sb")})
+                    local.setdefault((fi, r.get("sb")), dict(r, file=name, sbx=None))
+                elif k == "sbkit":
+                    kits.append((fi, r))
                 elif k in ("icmd", "iproc", "ires", "sbpull"):
                     inner[(fi, r.get("sb"))][k].append(r)
                 elif k == "sbx":
@@ -211,6 +210,12 @@ class Model:
             b = local.get((fi, r.get("sb")))
             if b is not None:
                 b["sbx"] = r
+        for fi, r in kits:  # the install exec: what it found in the box, and its clock bracket
+            b = local.get((fi, r.get("sb")))
+            if b is not None:
+                b.update({key: r[key] for key in ("pidns", "in_pid1", "btime", "cg_own") if r.get(key) is not None})
+            if r.get("ok") and isinstance(r.get("in_clk"), (int, float)):
+                inner[(fi, r.get("sb"))]["sbpull"].append({"t0": r.get("t0"), "t1": r.get("t1"), "in_clk": r["in_clk"], "install": True})
         order = sorted(local, key=lambda key: (local[key].get("t") or 0, key[0], key[1] or 0))
         self.gid = {key: i for i, key in enumerate(order)}
         for key in order:
@@ -279,6 +284,27 @@ def _num(*vs):
     return round(sum(vs), 4) if vs else None
 
 
+def _dedup(cmds):
+    """A Python agent's `bash -c` is in both hooks' logs: the agent's row (`py`) and the bash's own (`sh`), same pid,
+    the bash's start inside the agent's window. Keep the agent's row (start, end, the exit code it got); its CPU from
+    the bash's row (own plus children's) when the agent's hook left it out. (A shell string the agent ran through
+    `sh -c` forks its bash: two processes, two rows, nested.) `cmds` sorted by start."""
+    py = collections.defaultdict(list)
+    for c in cmds:
+        if c.get("src") == "py":
+            py[c.get("pid")].append(c)
+    out = []
+    for c in cmds:
+        if c.get("src") == "sh":
+            hit = next((p for p in py.get(c.get("pid"), ()) if p["t0"] <= c["t0"] and (p.get("t1") is None or c["t0"] <= p["t1"])), None)
+            if hit is not None:
+                if hit.get("u") is None:
+                    hit.update(u=_num(c.get("u"), c.get("cu")), s=_num(c.get("s"), c.get("cs")))
+                continue
+        out.append(c)
+    return out
+
+
 class Inside:
     """One sandbox's inside records on the host clock: its clock, commands (nested by parent pid) and processes."""
 
@@ -288,7 +314,7 @@ class Inside:
         brackets = [(p.get("t0"), p.get("t1"), p.get("in_clk")) for p in I["sbpull"]]
         self.n_pulls = sum(1 for p in I["sbpull"] if not p.get("install"))
         self.last_pull = max((p["t1"] for p in I["sbpull"] if isinstance(p.get("t1"), (int, float))), default=None)
-        cmds = sorted((c for c in I["icmd"] if isinstance(c.get("t0"), (int, float))), key=lambda c: c["t0"])
+        cmds = _dedup(sorted((dict(c) for c in I["icmd"] if isinstance(c.get("t0"), (int, float))), key=lambda c: c["t0"]))
         procs = [p for p in I["iproc"] if isinstance(p.get("t0"), (int, float)) or isinstance(p.get("t1"), (int, float))]
         self.clk, off, self.unc, self.lo, self.hi, self.n = clock_of(b.get("backend"), brackets, bool(cmds or procs))
         if self.clk == "dur":
@@ -404,6 +430,11 @@ class Inside:
              "wall": wall(p)}
             for k, p in enumerate(procs)
         ]  # fmt: skip
+        for c in self.cmds:  # a host exec's own bash (`set -o pipefail; mkdir ...`) with nothing seen under it: the exec's program
+            if c["depth"] == 0 and c["name"] in WRAPPERS and c["x"] is not None:
+                prog = self.rows[c["x"]]["name"].partition(" ")[2]
+                if prog and prog != "?" and prog not in WRAPPERS:
+                    c["name"] = prog
         for p in self.procs:  # the command that holds the agent process is the agent run, not a tool call
             if p["agent"] and p["cmd"] is not None:
                 self.cmds[p["cmd"]]["run"] = True

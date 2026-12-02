@@ -109,6 +109,13 @@ def test_kit_records_every_tool_call(tmp_path):
     busy = py[3]
     row = next(r for r in kinds(recs, "iproc") if r["pid"] == busy["pid"])
     assert abs(row["t0"] - busy["t0"]) < 0.03 and busy["t1"] - 0.55 < row["t1"] <= busy["t1"] + 0.02 and busy["u"] >= 1.8
+    # read by the builder: each `bash -c` the agent ran is one command row (the agent's), not two
+    from trl_asyncgrpo_profile.build.sandbox import Inside, load
+
+    m = load(str(tmp_path / "cap"))
+    (g,) = m.boxes
+    built = sorted((c["name"], c["rc"], c["src"]) for c in Inside(m, g).cmds if c["name"] == "bash")
+    assert built == [("bash", 0, "py"), ("bash", 1, "py"), ("bash", 7, "py")]
     rows = [r for r in kinds(recs, "tool") if (r.get("a") or {}).get("src") == "sandbox"]
     assert not [r for r in rows if "rec.sh" in r["name"] or "agprof" in r["name"]]  # the kit's execs are not the trial's
     text = " ".join(json.dumps(r) for r in recs)
