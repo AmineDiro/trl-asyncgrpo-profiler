@@ -113,7 +113,7 @@ Without `agprof exec`, everything else still works and the vLLM flames show "not
 
 ### Layers
 
-`auto=True` turns on `threads`, `waits` and `lag`: the layers that have run under TRL (one text-to-SQL run with a custom loop). `http`, `subprocess` and `wrap` have only run in the unit tests, so they are opt-in by name: `auto=["threads", "waits", "lag", "http"]`. `auto=False` turns everything off. An unknown layer name raises.
+`auto=True` turns on `threads`, `waits` and `lag`: the layers that have run under TRL (one text-to-SQL run with a custom loop). `http`, `subprocess` and `wrap` have only run in the unit tests, so they are opt-in by name: `auto=["threads", "waits", "lag", "http"]`. `tasks` has run under TRL once (a multi-agent run) and is opt-in too. `auto=False` turns everything off. An unknown layer name raises.
 
 | Layer | Default | What is patched | What it records |
 |---|---|---|---|
@@ -123,6 +123,7 @@ Without `agprof exec`, everything else still works and the vLLM flames show "not
 | `lag` | on | a heartbeat task started in `setup()` | a `lag` record each time the event loop wakes a task that sleeps 0.1 s more than 50 ms late, covering the time the loop was blocked by code that did not yield |
 | `http` | off | `aiohttp.ClientSession._request`, `httpx.AsyncClient.send` (if httpx is already imported when the loop is built) | one tool record per request to a host other than the vLLM server, named `http METHOD host:port`; the path, with ids replaced by `{id}`, and the status are attributes. With aiohttp the record ends when the response headers arrive. |
 | `subprocess` | off | `asyncio.create_subprocess_exec/shell` (the attributes of the `asyncio` package) | one tool record per subprocess, from just before it is started until it exits, with its return code |
+| `tasks` | off | a sampler task started in `setup()` (Python 3.12 or newer: it reads `Task.get_context`) | one `tasks` record a second: for every asyncio task that belongs to a running rollout, `generating` when it is inside a generation request, else the innermost frame of its coroutine chain that is not library code (standard library, installed packages), as `Board.idle (team.py:207)`. It sees what no patch can: a task parked on a future, an event, a sleep, or the result of another task. It sees nothing shorter than its period and nothing that runs without awaiting. |
 | `wrap` | off | the loop's `reward_funcs` list and `environment_factories` (each environment's `reset` and `get_reward`) | one tool record per call |
 
 The patches are installed at the top of the profiled loop's `__init__`, before TRL builds its own semaphores and sessions, and removed when the loop stops or fails to build. `auto.restore()` puts back every attribute that is still the one it installed; one that another library replaced in the meantime is left alone and counted (`not_restored`). The `wrap` layer changes objects, not attributes: the wrapped reward functions and environment methods stay in place and pass straight through once the capture has ended.
@@ -133,7 +134,7 @@ The wrapped call runs exactly once, with its own arguments, return value and exc
 
 ### Attribution and naming
 
-Records carry the rollout, the group and the number of generation turns done so far, read from context variables in the event-loop thread at the moment of the call. Tasks copy the context when they are created and `asyncio.to_thread` copies it into the thread, so this follows `create_task` and `gather`. `loop.run_in_executor` does not copy the context into the thread; the record is still attributed, because the context is read before the hand-off, but code inside that thread sees no rollout. TRL's own tool pool is such a path: the tool wrapper runs each sync tool inside a copy of the rollout's context, so a `tool_span` inside a tool is attributed.
+Records carry the rollout, the group, the number of generation turns done so far in the rollout, and `sub`, the index of the asyncio task among the rollout's tasks (a team of agents in one rollout gets one index per agent), read from context variables in the event-loop thread at the moment of the call. Tasks copy the context when they are created and `asyncio.to_thread` copies it into the thread, so this follows `create_task` and `gather`. `loop.run_in_executor` does not copy the context into the thread; the record is still attributed, because the context is read before the hand-off, but code inside that thread sees no rollout. TRL's own tool pool is such a path: the tool wrapper runs each sync tool inside a copy of the rollout's context, so a `tool_span` inside a tool is attributed.
 
 Names come from code. A function defined in the training script is named `__mp_main__.get_stock` (the rollout worker is a spawned process, which imports the script under that name); one from a package is `mypkg.grading.grade`. A pool is named after its semaphore: `Semaphore(3) created at train.py:36`.
 
@@ -158,14 +159,15 @@ Cost per call: `tests/test_auto.py::test_overhead_per_call` prints it. On a CPU 
 - Semaphores created on the same line (one per database, one per host) share one label, so they show as one pool of the size of one of them.
 - A permit released by another task than the one that acquired it stays counted as held by the acquirer, whose later thread calls are then shown in that semaphore's pool.
 - Outside the `threads` layer nothing has a waiting phase or a pool: an HTTP request made under a semaphore is recorded with zero waiting, and the wait shows only in the waits table.
-- Awaiting another task or a future (for example a result another rollout is computing), `asyncio.Event`, `asyncio.sleep`: not recorded waits. They show up only as a gap in the rollout's phases.
+- Awaiting another task or a future (for example a result another rollout is computing), `asyncio.Event`, `asyncio.sleep`: not recorded waits. They show up as a gap in the rollout's phases and, with the `tasks` layer, in the table of where rollout tasks wait.
+- A tool that is a plain Python function called on the event loop (no thread, no await) outside TRL's stock tool calling: nothing is patched around it, so it has no record. If it is slow it shows as loop lag; if it is fast it is invisible. Wrap it in `tool_span` to count it.
 - `threading` locks and semaphores, and waits inside worker threads.
 - A C extension or any synchronous code that blocks the event loop without a thread has no record of its own. It shows as loop lag on the timeline and as frames in the rollout worker's CPU stacks.
 - Sync HTTP clients (`requests`, `httpx.Client`), `subprocess.run`, and `asyncio.subprocess.create_subprocess_*` called through the submodule.
 - Details only the code knows: which database, the query text, rows returned. Add them with `tool_span`.
 - An event loop that is not asyncio's own (uvloop): `run_in_executor` cannot be patched there. Not tested.
 
-Planned, not built: sizes of thread pools read from the executors, pools told apart per instance, and an asyncio task sampler (see [ROADMAP.md](ROADMAP.md)).
+Planned, not built: sizes of thread pools read from the executors and pools told apart per instance (see [ROADMAP.md](ROADMAP.md)). The task sampler exists in a first form (the `tasks` layer): counts per place, not yet tied to single rollouts.
 
 ## When TRL changes
 

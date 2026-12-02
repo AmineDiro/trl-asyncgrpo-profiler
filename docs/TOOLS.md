@@ -4,9 +4,9 @@ What a rollout does between generation requests (tool calls, environment steps, 
 
 ## What is recorded without any code
 
-With `profile(...)` the rollout worker records, by itself: every rollout's phases, TRL's stock tool calls, every thread-pool call (`asyncio.to_thread`, `run_in_executor`) named after its function, waits on asyncio semaphores, locks, conditions and queues, and event-loop lag. A semaphore that tasks hold while they run thread calls becomes a pool, with its initial value as the pool size, and a task that holds every permit shows as a call taking the whole pool. HTTP requests, subprocesses, reward functions and environment methods can be recorded too, but those layers are off by default: `profile(..., auto=["threads", "waits", "lag", "http", "subprocess", "wrap"])`. What is patched and its limits are in [HOOKS.md](HOOKS.md#automatic-capture-in-the-rollout-child).
+With `profile(...)` the rollout worker records, by itself: every rollout's phases, TRL's stock tool calls, every thread-pool call (`asyncio.to_thread`, `run_in_executor`) named after its function, waits on asyncio semaphores, locks, conditions and queues, and event-loop lag. A semaphore that tasks hold while they run thread calls becomes a pool, with its initial value as the pool size, and a task that holds every permit shows as a call taking the whole pool. HTTP requests, subprocesses, reward functions and environment methods can be recorded too, but those layers are off by default: `profile(..., auto=["threads", "waits", "lag", "http", "subprocess", "wrap"])`. The `tasks` layer, also off by default, samples once a second where the tasks of running rollouts wait, which is the only automatic view of a wait on a future, an event or a sleep. What is patched and its limits are in [HOOKS.md](HOOKS.md#automatic-capture-in-the-rollout-child).
 
-What has run where: the thread and wait layers ran in one real text-to-SQL training run with a custom loop. The stock tool wrapper, the lag records and the three opt-in layers have only run in the unit tests (`tests/test_auto.py`), not under TRL.
+What has run where: the thread and wait layers ran in one real text-to-SQL training run with a custom loop. The `tasks` layer and the per-task index ran in one multi-agent run (TRL's `async_grpo_s3_aggregation` example). The stock tool wrapper, the lag records and the three opt-in layers have only run in the unit tests (`tests/test_auto.py`), not under TRL.
 
 Automatic records are named from code (`mypkg.grading.grade`) and know nothing about what a call was for.
 
@@ -39,16 +39,16 @@ Attributes are free-form. The viewer gives a meaning to a few of them:
 
 | Attribute | Used for |
 |---|---|
-| `db` | third level of the tool flame, Database column |
+| `db` | third level of the tool flame, Database column (shown when a call has it) |
 | `fp` | call shape (for SQL: the query with its literals removed): last level of the tool flame |
 | `q` | full text shown in the calls table |
-| `rows` | Rows column |
+| `rows` | Rows column (shown when a call has it) |
 | `outcome` | `ok`, `error`, `timeout`, ...; defaults to ok / error from `ok` |
 | `pool` | which pool the call used, when there are several |
 | `slots` | pool slots the call holds while it runs (default 1). 0: the call held no slot (the text-to-SQL runs use it for a call that waited for a result another rollout was computing) |
 | `nested`, `outer`, `inner`, `inner_wait_s` | set by the capture, see [FORMAT.md](FORMAT.md): a record marked `nested` or `outer` is listed but adds to no total |
 
-These names come from the text-to-SQL runs the Tools tab was built on. Neutral names are on the [roadmap](ROADMAP.md).
+Any other attribute is shown as `key=value` in the last column of the Calls table and of the One rollout list. These names come from the text-to-SQL runs the Tools tab was built on. Neutral names are on the [roadmap](ROADMAP.md).
 
 A pool size the capture cannot see can be given with `set_tool_limit(n, pool="name")`; calls name their pool in the `pool` attribute.
 
@@ -64,9 +64,13 @@ Three more records come from the loop hooks: one `rollout` per `generate_one` (i
 
 ## In the bundle
 
-`extra/tools.json`: column arrays `tq` (asked for), `t0` (started running), `t1` (done), `name` (index into `names`), `ok`, `ro` (rollout id), `g` (group), `turn`, `attr` (index + 1 into `attrs`, 0 = none), plus `names`, `attrs` and `limits`.
+`extra/tools.json`: column arrays `tq` (asked for), `t0` (started running), `t1` (done), `name` (index into `names`), `ok`, `ro` (rollout id), `g` (group), `turn`, `sub` (which of the rollout's tasks made the call, -1 = unknown), `attr` (index + 1 into `attrs`, 0 = none), plus `names`, `attrs` and `limits`.
 
-`extra/rollouts.json`: per rollout `id`, `g`, `t0`, `t1`, `gen_s`, `n_req`, `n_tools`, `wait_s`, `run_s`, `gen` (its generation turns as flat `[t0, t1, ...]`) and `split` (per tool: seconds waiting and running).
+`extra/rollouts.json`: per rollout `id`, `g`, `t0`, `t1`, `gen_s`, `req_s`, `n_req`, `n_tools`, `wait_s`, `run_s`, `gen` (its generation turns as flat `[t0, t1, ...]`), `gen_sub` (the task of each turn) and `split` (per tool: call seconds waiting and running).
+
+A rollout may run several requests at once (a team of agents, each in its own asyncio task). Every second of a rollout is counted once: `gen_s` is the time with at least one request in flight, `run_s` the rest of the time with a call running, `wait_s` the rest of the time with a call waiting. `req_s` is the sum of the request durations, so `req_s / gen_s` is the number of requests in flight. For a rollout that does one thing at a time these are the plain sums. Each record carries `sub`: the index of its asyncio task among the tasks of the rollout that made a record, in order of their first one. The One rollout view draws one lane per task when there are several.
+
+`extra/task_samples.json` (with the `tasks` layer): `samples`, `mean_tasks` and `rows` of `where`, `share`, `mean_tasks`.
 
 `series/tools/{waiting,running,slots_held}`: counts on the telemetry time base.
 

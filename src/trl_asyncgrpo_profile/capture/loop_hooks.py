@@ -19,9 +19,9 @@ from .tools import group_of as _group_of
 from .tools import rollout_of as _rollout_of
 from .tools import turn_reqs as _turn_reqs
 
-import contextvars
+from .tools import in_turn as _in_turn
 
-_in_turn: contextvars.ContextVar = contextvars.ContextVar("agprof_in_turn", default=False)
+import contextvars
 
 
 def profiled_class(base_cls, cfg):
@@ -120,14 +120,18 @@ class LoopHooks:
             import asyncio
 
             self._ag_heartbeat = asyncio.ensure_future(auto.heartbeat())
-
-    async def close(self):
-        hb = self.__dict__.get("_ag_heartbeat")
-        if hb is not None:
+        if st is not None and st.status.get("tasks") == "ok":
             import asyncio
 
-            hb.cancel()
-            await asyncio.gather(hb, return_exceptions=True)
+            self._ag_sampler = asyncio.ensure_future(auto.task_sampler())
+
+    async def close(self):
+        for hb in (self.__dict__.get("_ag_heartbeat"), self.__dict__.get("_ag_sampler")):
+            if hb is not None:
+                import asyncio
+
+                hb.cancel()
+                await asyncio.gather(hb, return_exceptions=True)
         await super().close()
 
     async def generate_one(self, *args, **kwargs):
@@ -137,6 +141,7 @@ class LoopHooks:
         token_r = _turn_reqs.set(reqs)
         token_g = _group_of.set(group_id)
         token_o = _rollout_of.set(ro)
+        token_s = tools.subs.set({})
         t0 = time.time()
         ok = False
         try:
@@ -146,6 +151,7 @@ class LoopHooks:
             _turn_reqs.reset(token_r)
             _group_of.reset(token_g)
             _rollout_of.reset(token_o)
+            tools.subs.reset(token_s)
             self._ag.rec("rollout", id=ro, g=group_id, t0=t0, t1=time.time(), reqs=reqs, ok=ok)
         self._ag_by_completion[id(rollout.completion_ids)] = reqs
         return rollout
@@ -159,6 +165,7 @@ class LoopHooks:
         t0 = time.time()
         prompt = payload.get("prompt") if isinstance(payload, dict) else None
         p = len(prompt) if isinstance(prompt, list) else None
+        sub = tools.sub_index()
         self._ag.rec("req0", id=rid, t0=t0, p=p, v=version, g=_group_of.get())
         try:
             out = await super()._post(path, payload, *args, **kwargs)
@@ -172,7 +179,7 @@ class LoopHooks:
                 c = len(out["choices"][0].get("token_ids") or [])
             if p is None:
                 p = (out.get("usage") or {}).get("prompt_tokens")
-            self._ag.rec("req", id=rid, t0=t0, t1=t1, p=p, c=c, v=version, v_end=self.model_version, g=_group_of.get())
+            self._ag.rec("req", id=rid, t0=t0, t1=t1, p=p, c=c, v=version, v_end=self.model_version, g=_group_of.get(), sub=sub)
             reqs = _turn_reqs.get()
             if reqs is not None:
                 reqs.append(rid)
@@ -261,6 +268,7 @@ class LoopHooks:
         rid = next(self._ag_ids)
         version = self.model_version
         t0 = time.time()
+        sub = tools.sub_index()
         self._ag.rec("req0", id=rid, t0=t0, p=len(prompt_ids), v=version, g=_group_of.get())
         token_t = _in_turn.set(True)
         try:
@@ -273,7 +281,7 @@ class LoopHooks:
         t1 = time.time()
         self._ag.rec(
             "req", id=rid, t0=t0, t1=t1, p=len(prompt_ids), c=len(turn.output_ids), v=version,
-            v_end=self.model_version, g=_group_of.get(),
+            v_end=self.model_version, g=_group_of.get(), sub=sub,
         )  # fmt: skip
         reqs = _turn_reqs.get()
         if reqs is not None:

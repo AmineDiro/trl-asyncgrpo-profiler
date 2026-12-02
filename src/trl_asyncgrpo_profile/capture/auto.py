@@ -40,13 +40,14 @@ from urllib.parse import urlparse
 from . import tools as T
 
 
-LAYERS = ("threads", "waits", "lag", "http", "subprocess", "wrap")
+LAYERS = ("threads", "waits", "lag", "http", "subprocess", "wrap", "tasks")
 DEFAULT_LAYERS = ("threads", "waits", "lag")  # what `auto=True` turns on: the layers that have run under TRL
 WAIT_THRESHOLD_S = 0.005
 LAG_THRESHOLD_S = 0.05
 MAX_RECORDS_PER_S = 500  # per record name (function, wait site, host): one hot name cannot crowd out the others
 MAX_RECORDS_PER_S_TOTAL = 2000  # over all automatic records
 MAX_NAMES = 4096  # rate-cap buckets kept; beyond this the table is emptied
+TASK_SAMPLE_PERIOD_S = 1.0
 ENV_METHODS = ("reset", "get_reward")  # the environment methods TRL calls by name; the others are tools
 
 _STATE = None
@@ -79,7 +80,7 @@ class _State:
         self.cost_s = 0.0  # time spent in the hooks' own bookkeeping
         self.counts = {"thread_calls": 0, "acquires": 0, "waits": 0, "http": 0, "subprocess": 0, "wrapped_calls": 0,
                        "records": 0, "dropped_rate_cap": 0, "dropped_global_cap": 0, "skipped_under_manual_span": 0,
-                       "skipped_trl_tool": 0, "hook_errors": 0, "not_restored": 0}  # fmt: skip
+                       "skipped_trl_tool": 0, "hook_errors": 0, "not_restored": 0, "task_samples": 0}  # fmt: skip
         self.buckets = {}  # record name -> [second, count]
         self.total = [0.0, 0]  # [second, count] over all names
         self.pools = {}  # pool label -> size already written as a tool_limit record
@@ -178,7 +179,7 @@ def _cur_task():
 
 def _ctx():
     reqs = T.turn_reqs.get()
-    return T.rollout_of.get(), T.group_of.get(), (len(reqs) if reqs is not None else None)
+    return T.rollout_of.get(), T.group_of.get(), (len(reqs) if reqs is not None else None), T.sub_index()
 
 
 def _sem_label(sem):
@@ -214,7 +215,7 @@ def _emit(st, name, tq, t0, t1, ok, ctx, attrs, cov):
     T.cover_note(cov, attrs, tq, t0)
     if not _allow(st, name):
         return
-    log.rec("tool", name=name, tq=tq, t0=t0, t1=t1, ok=bool(ok), ro=ctx[0], g=ctx[1], turn=ctx[2], a=attrs)
+    log.rec("tool", name=name, tq=tq, t0=t0, t1=t1, ok=bool(ok), ro=ctx[0], g=ctx[1], turn=ctx[2], sub=ctx[3], a=attrs)
 
 
 def _active():
@@ -339,7 +340,7 @@ def _wait_record(st, what, obj, t0, waiters, by_caller=False):
             return
         ctx = _ctx()
         log.rec("wait", what=what, site=site, n=getattr(obj, "_ag_n", None), t0=t0, t1=t1, waiters=waiters,
-                ro=ctx[0], g=ctx[1], turn=ctx[2])  # fmt: skip
+                ro=ctx[0], g=ctx[1], turn=ctx[2], sub=ctx[3])  # fmt: skip
     except Exception:
         _err(st)
 
@@ -742,6 +743,72 @@ async def heartbeat(period=0.1):
             _err(st)
 
 
+# ------------------------------------------------------------------------------------------- task sampler
+_LIB_DIRS = (os.path.dirname(os.path.abspath(os.__file__)), _HERE)
+_IS_LIB = {}  # file name -> whether it is the standard library, an installed package or this package
+
+
+def _is_lib(fn):
+    v = _IS_LIB.get(fn)
+    if v is None:
+        v = _IS_LIB[fn] = "site-packages" in fn or "dist-packages" in fn or fn.startswith(_LIB_DIRS) or fn.startswith("<")
+    return v
+
+
+def task_site(task):
+    """Where a suspended task waits, as the innermost frame of its coroutine chain that is not library code (the
+    standard library, an installed package, this package): `Board.idle (team.py:207)`. '?' when every frame is."""
+    c, best = task.get_coro(), None
+    for _ in range(64):
+        f = getattr(c, "cr_frame", None) or getattr(c, "gi_frame", None) or getattr(c, "ag_frame", None)
+        if f is None:
+            break
+        if not _is_lib(f.f_code.co_filename):
+            best = f
+        c = getattr(c, "cr_await", None) or getattr(c, "gi_yieldfrom", None) or getattr(c, "ag_await", None)
+        if c is None:
+            break
+    if best is None:
+        return "?"
+    code = best.f_code
+    return f"{getattr(code, 'co_qualname', code.co_name)} ({os.path.basename(code.co_filename)}:{best.f_lineno})"
+
+
+def sample_tasks():
+    """{where: tasks} over the tasks that belong to a rollout right now: `generating` for a task inside a generation
+    request, else where it waits (see task_site). Runs in the event-loop thread, so no task moves while it looks."""
+    by = {}
+    me = asyncio.current_task()
+    for task in asyncio.all_tasks():
+        if task is me or task.done():
+            continue
+        ctx = task.get_context()
+        if ctx.get(T.rollout_of) is None:
+            continue
+        where = "generating" if ctx.get(T.in_turn) else task_site(task)
+        by[where] = by.get(where, 0) + 1
+    return by
+
+
+async def task_sampler(period=TASK_SAMPLE_PERIOD_S):
+    """What the tasks of the running rollouts are doing, once per `period`: one `tasks` record with a count per place.
+    This is what shows a wait no patch can see: a future, an event, a sleep, a result another task computes."""
+    st = _STATE
+    while _STATE is st and st is not None:
+        await asyncio.sleep(period)
+        try:
+            c0 = time.perf_counter()
+            log = T._LOG
+            if log is not None:
+                by = sample_tasks()
+                if by:
+                    log.rec("tasks", t=time.time(), by=by)
+            st.cost_s += time.perf_counter() - c0
+            st.counts["task_samples"] += 1
+        except Exception:
+            _err(st)
+
+
 # ----------------------------------------------------------------------------------------- install/restore
 def install(layers, vllm_url=None):
     """Patch the layers named in `layers`. Safe to call before the capture's log exists: wrappers pass straight
@@ -762,6 +829,9 @@ def install(layers, vllm_url=None):
             _STATE.status[layer] = f"off: {e!r}"
     for layer in ("lag", "wrap"):
         _STATE.status[layer] = "ok" if layer in _STATE.layers else "off"
+    # the sampler reads each task's context, which asyncio exposes from Python 3.12
+    has_ctx = hasattr(asyncio.Task, "get_context")
+    _STATE.status["tasks"] = "off" if "tasks" not in _STATE.layers else "ok" if has_ctx else "off: needs Python 3.12 (Task.get_context)"
     return _STATE
 
 

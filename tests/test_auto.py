@@ -80,6 +80,7 @@ def in_rollout(ro=0):
     tools.rollout_of.set(ro)
     tools.group_of.set(0)
     tools.turn_reqs.set([])
+    tools.subs.set({})
 
 
 def work(d=0.01):
@@ -541,6 +542,114 @@ def test_stock_tool_calls_one_counted_record_per_call(cap):
     assert len(table["tq"]) == 6 and summ["calls"] == 4 and rollouts["n_tools"] == [4]
     assert rollouts["wait_s"][0] + rollouts["run_s"][0] <= (t1 - t0) + 0.01
     assert summ["by_tool"]["tool_with_thread_call"]["run_total_s"] >= 0.1 and f"{__name__}.work" not in summ["by_tool"]
+
+
+def test_a_rollout_with_requests_in_flight_at_once_counts_each_second_once():
+    # a team of agents in one rollout: three requests overlap, a fourth comes after a gap in which one agent's call
+    # waits (it idles until a message arrives); a short call runs while requests are in flight
+    reqs = {0: (0, 10, 0), 1: (0, 8, 1), 2: (2, 12, 2), 3: (20, 25, 1)}
+    done = {i: {"t0": a, "t1": b, "sub": s} for i, (a, b, s) in reqs.items()}
+    rollout = [
+        {"k": "rollout", "id": 0, "g": 0, "t0": -1, "t1": 30, "reqs": [0, 1, 2, 3], "ok": True},
+        {"k": "tool", "name": "idle", "tq": 12, "t0": 20, "t1": 20, "ok": True, "ro": 0, "g": 0, "turn": 3, "sub": 1, "a": None},
+        {"k": "tool", "name": "message", "tq": 5, "t0": 5, "t1": 6, "ok": True, "ro": 0, "g": 0, "turn": 0, "sub": 0, "a": None},
+    ]
+    table, ro, _, summ = build_tools(rollout, done, -1, 30, [])
+    assert ro["gen_s"] == [17.0] and ro["req_s"] == [33.0]  # 0-12 and 20-25 covered; 10 + 8 + 10 + 5 request seconds
+    assert (ro["pre_s"], ro["between_s"], ro["post_s"]) == ([1.0], [8.0], [5.0])
+    assert ro["wait_s"] == [8.0] and ro["run_s"] == [0.0]  # the call that ran did so under a request: generating
+    assert ro["gen_sub"] == [[0, 1, 2, 1]] and table["sub"] == [0, 1]  # sorted by the time the call was asked for
+    share = summ["rollout_time_share"]
+    assert abs(share["generate"] + share["tool_wait"] + share["tool_run"] + share["other"] - 1.0) < 1e-3
+    assert round(share["generate"], 3) == round(17 / 31, 3) and summ["requests_in_flight"] == round(33 / 17, 2)
+    assert summ["tasks_per_rollout"] == 3.0
+    # per tool, the seconds are still those of the calls
+    assert summ["by_tool"]["idle"]["wait_total_s"] == 8.0 and summ["by_tool"]["message"]["run_total_s"] == 1.0
+
+
+def test_one_request_at_a_time_gives_the_sums():
+    done = {0: {"t0": 0, "t1": 4}, 1: {"t0": 6, "t1": 9}}  # records written before `sub` existed
+    rollout = [
+        {"k": "rollout", "id": 0, "g": 0, "t0": 0, "t1": 10, "reqs": [0, 1], "ok": True},
+        {"k": "tool", "name": "sql", "tq": 4, "t0": 5, "t1": 6, "ok": True, "ro": 0, "g": 0, "turn": 1, "a": None},
+    ]
+    table, ro, _, summ = build_tools(rollout, done, 0, 10, [])
+    assert (ro["gen_s"], ro["req_s"], ro["wait_s"], ro["run_s"], ro["between_s"]) == ([7.0], [7.0], [1.0], [1.0], [2.0])
+    assert ro["gen_sub"] == [[0, 0]] and table["sub"] == [-1] and summ["requests_in_flight"] == 1.0
+
+
+def test_tasks_of_one_rollout_get_an_index_each(cap):
+    cap.start()
+
+    async def agent(name):
+        with tool_span("turn", agent=name):
+            await asyncio.sleep(0.01)
+        with tool_span("turn", agent=name):
+            await asyncio.to_thread(work, 0.01)
+
+    async def main():
+        in_rollout(5)
+        await asyncio.gather(*(agent(n) for n in "abc"))
+        with tool_span("after"):
+            pass
+
+    asyncio.run(main())
+    recs = cap.tools()
+    by_agent = {}
+    for r in recs:
+        if r["name"] == "turn":
+            by_agent.setdefault(r["a"]["agent"], set()).add(r["sub"])
+    assert sorted(map(sorted, by_agent.values())) == [[0], [1], [2]], "each task keeps one index"
+    assert [r["sub"] for r in recs if r["name"] == "after"] == [3]  # the task that started them, first seen last
+
+
+def test_task_sampler_says_where_rollout_tasks_wait(cap):
+    cap.start(layers=(*auto.DEFAULT_LAYERS, "tasks"))
+    if not hasattr(asyncio.Task, "get_context"):
+        assert cap.state.status["tasks"].startswith("off: needs Python 3.12")
+        return
+    assert cap.state.status["tasks"] == "ok"
+
+    async def wait_for_a_message(fut):
+        return await fut
+
+    async def agent(fut):
+        return await wait_for_a_message(fut)
+
+    async def generating(fut):
+        tools.in_turn.set(True)
+        await fut
+
+    async def not_a_rollout(fut):
+        await fut
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        outside = asyncio.ensure_future(not_a_rollout(fut))  # started before the rollout: no rollout in its context
+        in_rollout(7)
+        tasks = [asyncio.ensure_future(agent(fut)) for _ in range(3)] + [asyncio.ensure_future(generating(fut))]
+        sampler = asyncio.ensure_future(auto.task_sampler(period=0.02))
+        await asyncio.sleep(0.1)
+        by = auto.sample_tasks()
+        fut.set_result(None)
+        await asyncio.gather(outside, *tasks)
+        sampler.cancel()
+        return by
+
+    by = asyncio.run(main())
+    (site,) = [k for k in by if "wait_for_a_message" in k]
+    assert by[site] == 3 and "(test_auto.py:" in site
+    assert by["generating"] == 1
+    # the three agents, the request, and the sampler started inside the rollout here (library code: no place); not the
+    # task from outside the rollout
+    assert sum(by.values()) == 5 and by["?"] == 1
+    samples = cap.records("tasks")
+    assert len(samples) >= 2 and samples[0]["by"][site] == 3 and cap.state.counts["task_samples"] >= 2
+    from trl_asyncgrpo_profile.build.tools import build_task_samples
+
+    table = build_task_samples(samples, 0, time.time() + 1)
+    assert table["rows"][0]["where"] == site and table["rows"][0]["share"] == 0.6 and table["rows"][0]["mean_tasks"] == 3.0
 
 
 def test_rate_caps_drop_and_count(cap):

@@ -11,7 +11,7 @@ let TOOLS = TOOLS_DEFAULT();
 function prepTools() {
   TOOLS = TOOLS_DEFAULT();
   const EMPTY = { tq: [], t0: [], t1: [], name: [], ok: [], ro: [], g: [], turn: [], attr: [], names: [], attrs: [], limits: {} };
-  const T = R.tools && R.tools.tq?.length ? R.tools : R.rollouts?.t0?.length || R.waits ? EMPTY : null;
+  const T = R.tools && R.tools.tq?.length ? R.tools : R.rollouts?.t0?.length || R.waits || R.task_samples ? EMPTY : null;
   if (!T) { R.tl = null; return; }
   const n = T.tq.length, A = (i) => (T.attr[i] ? T.attrs[T.attr[i] - 1] || {} : {});
   // several declared pools (for example one for tool calls and one for grading): calls name theirs in the `pool`
@@ -34,14 +34,14 @@ function toolsIn(w0, w1) { const { T, n } = R.tl, out = []; for (let i = 0; i < 
 // where rollout wall time went in the window: generate, waiting for a tool slot, running tools, other
 function toolShare(w0, w1) {
   const Ro = R.rollouts; if (!Ro?.t0?.length) return null;
-  let wall = 0, gen = 0, wait = 0, run = 0, n = 0, pre = 0, btw = 0, post = 0;
+  let wall = 0, gen = 0, wait = 0, run = 0, n = 0, pre = 0, btw = 0, post = 0, req = 0;
   for (let i = 0; i < Ro.t0.length; i++) {
     if (Ro.t1[i] < w0 || Ro.t0[i] > w1) continue;
-    n++; wall += Ro.t1[i] - Ro.t0[i]; gen += Ro.gen_s[i]; wait += Ro.wait_s[i]; run += Ro.run_s[i];
+    n++; wall += Ro.t1[i] - Ro.t0[i]; gen += Ro.gen_s[i]; req += Ro.req_s?.[i] ?? Ro.gen_s[i]; wait += Ro.wait_s[i]; run += Ro.run_s[i];
     if (Ro.pre_s) { pre += Ro.pre_s[i]; btw += Ro.between_s[i]; post += Ro.post_s[i]; }
   }
   if (!wall) return null;
-  return { n, wall, gen: gen / wall, wait: wait / wall, run: run / wall, other: Math.max(0, wall - gen - wait - run) / wall,
+  return { n, wall, req, genS: gen, gen: gen / wall, wait: wait / wall, run: run / wall, other: Math.max(0, wall - gen - wait - run) / wall,
     phases: Ro.pre_s ? { pre: pre / wall, between: btw / wall, post: post / wall } : null };
 }
 
@@ -125,6 +125,11 @@ function toolOverview(p) {
       <div class="tbar">${seg.map(([l, v, c, hat]) => (v > 0.002 ? `<i style="flex:${v};background:${hat ? hatchCss(c) : c}" data-tip="${esc(l)}: ${pct(v, 1)} of rollout wall time"></i>` : "")).join("")}</div>
       <div class="legend" style="border:0;padding:4px 0 0">${seg.map(([l, v, c, hat]) => `<span><i style="background:${hat ? hatchCss(c) : c}"></i>${l} <b>${pct(v, 1)}</b></span>`).join("")}</div>`;
   }
+  if (sh && sh.req > sh.genS * 1.05) h += `<p class="small" style="margin-top:6px">These rollouts run several requests at once: <b>${(sh.req / sh.genS).toFixed(2)}</b> in flight on average while a rollout generates. "Generating" is the time with at least one request in flight, and each second of a rollout is counted once (generating, else a tool running, else a call waiting).</p>`;
+  const TS = R.task_samples;
+  if (TS?.rows?.length) {
+    h += `<h4 class="th">What the tasks of running rollouts are doing <span class="small">sampled once a second over the whole run: ${fmtN(TS.samples)} samples, ${TS.mean_tasks} tasks on average. A place is the innermost frame of the task that is not library code.</span></h4><table class="ttab"><thead><tr><th>Where</th><th>Share of task time</th><th>Tasks there on average</th></tr></thead><tbody>${TS.rows.slice(0, 10).map((r) => `<tr><td class="mono">${esc(r.where)}</td><td class="mono">${pct(r.share, 1)}</td><td class="mono">${r.mean_tasks}</td></tr>`).join("")}</tbody></table>`;
+  }
   if (sh?.phases) {
     const ph = [["generation requests", sh.gen, stageColor("generating")], ["before the first request", sh.phases.pre, cssv("--c-collate")], ["between requests", sh.phases.between, cssv("--c-opt")], ["after the last request", sh.phases.post, cssv("--c-bwd")]];
     h += `<h4 class="th">Where in a rollout the time sits <span class="small">known for any loop: the gaps around the generation requests, whatever the code does in them</span></h4>
@@ -171,6 +176,9 @@ function slowestRollouts(p) {
 }
 // data-tip holds plain text (tool names come from the bundle). The browser decodes the attribute, and showTip assigns
 // HTML, so the text is escaped again here.
+// attributes of a call the viewer gives no meaning to, as "key=value" text (a tool_span may carry anything)
+const KNOWN_ATTRS = new Set(["db", "fp", "q", "rows", "outcome", "pool", "slots", "nested", "outer", "inner", "inner_wait_s", "src", "tool", "error"]);
+function otherAttrs(a) { return Object.entries(a).filter(([k]) => !KNOWN_ATTRS.has(k)).map(([k, v]) => `${k}=${String(v).slice(0, 80)}`).join(" "); }
 function tipify(root) { $$("[data-tip]", root).forEach((e) => { e.onmousemove = (ev) => showTip(ev, esc(e.dataset.tip)); e.onmouseleave = hideTip; }); }
 function callTip(i) {
   const { T, A } = R.tl, a = A(i), wait = T.t0[i] - T.tq[i], run = T.t1[i] - T.t0[i];
@@ -261,7 +269,9 @@ function toolCalls(p) {
   if (TOOLS.jump != null) { const pos = idx.indexOf(TOOLS.jump); if (pos >= 0) { TOOLS.page = Math.floor(pos / per); TOOLS.focus = TOOLS.jump; } TOOLS.jump = null; }
   TOOLS.page = clamp(TOOLS.page, 0, pages - 1);
   const first = TOOLS.page * per, shown = idx.slice(first, first + per);
-  const cols = [["start", "Asked at"], ["tool", "Tool"], ["db", "Database"], ["wait", "Waited"], ["run", "Ran"], ["out", "Outcome"], ["ro", "Rollout / group"], ["turn", "Turn"], ["rows", "Rows"]];
+  // Database, Rows and the task are shown only when some call carries them
+  const hasDb = all.some((i) => A(i).db != null), hasRows = all.some((i) => A(i).rows != null), hasQ = all.some((i) => A(i).q != null || A(i).fp != null), hasSub = all.some((i) => (T.sub?.[i] ?? -1) > 0);
+  const cols = [["start", "Asked at"], ["tool", "Tool"], ...(hasDb ? [["db", "Database"]] : []), ["wait", "Waited"], ["run", "Ran"], ["out", "Outcome"], ["ro", hasSub ? "Rollout / group / task" : "Rollout / group"], ["turn", "Turn"], ...(hasRows ? [["rows", "Rows"]] : [])];
   const num = (v) => v.toLocaleString("en-US");
   p.innerHTML = `<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:8px">
       <label class="small">Tool <select id="tc-name"><option value="">all</option>${T.names.map((n, k) => `<option value="${k}" ${String(k) === TOOLS.fName ? "selected" : ""}>${esc(n)}</option>`).join("")}</select></label>
@@ -269,9 +279,9 @@ function toolCalls(p) {
       <span class="seg"><button data-pg="first" ${TOOLS.page ? "" : "disabled"} title="First page">«</button><button data-pg="prev" ${TOOLS.page ? "" : "disabled"}>‹ previous</button><button data-pg="next" ${TOOLS.page < pages - 1 ? "" : "disabled"}>next ›</button><button data-pg="last" ${TOOLS.page < pages - 1 ? "" : "disabled"} title="Last page">»</button></span>
       <span class="small mono" id="tc-range">${idx.length ? `rows ${num(first + 1)}–${num(first + shown.length)} of ${num(idx.length)}` : "no rows"}${idx.length !== all.length ? ` (filtered from ${num(all.length)})` : ""} · page ${TOOLS.page + 1} of ${num(pages)}</span>
       <label class="small">Rows per page <select id="tc-per">${[50, 100, 200].map((n) => `<option ${n === per ? "selected" : ""}>${n}</option>`).join("")}</select></label></div>
-    <div class="small" style="margin-bottom:6px">Calls in the drilldown window. Click a column to sort, a row to show the call on the timeline, the query to read it in full.</div>
-    <div style="overflow-x:auto"><table class="ttab calls"><thead><tr>${cols.map(([k, l]) => `<th data-k="${k}" class="sortable">${l}${TOOLS.sort === k ? (TOOLS.desc ? " ↓" : " ↑") : ""}</th>`).join("")}<th>Query</th></tr></thead><tbody>
-    ${shown.map((i) => { const a = A(i), o = R.tl.outcome(i), q = a.q ?? a.fp ?? ""; return `<tr data-i="${i}" class="${i === TOOLS.focus ? "cur" : ""}"><td class="mono">${fmtS(T.tq[i])}</td><td>${SW(toolColor(T.name[i]))}${esc(T.names[T.name[i]])}</td><td>${esc(String(a.db ?? "–"))}</td><td class="mono">${fmtS(T.t0[i] - T.tq[i])}</td><td class="mono">${fmtS(T.t1[i] - T.t0[i])}</td><td>${o === "ok" ? "ok" : `<b class="r">${esc(o)}</b>`}</td><td class="mono">${T.ro[i] >= 0 ? T.ro[i] : "–"} / ${T.g[i] >= 0 ? T.g[i] : "–"}</td><td class="mono">${T.turn[i] >= 0 ? T.turn[i] : "–"}</td><td class="mono">${a.rows != null ? fmtI(a.rows) : "–"}</td><td class="q mono${TOOLS.open.has(i) ? " open" : ""}" title="${esc(String(q))}">${esc(String(q))}${a.error ? `<br><span class="r">${esc(String(a.error))}</span>` : ""}</td></tr>`; }).join("")}
+    <div class="small" style="margin-bottom:6px">Calls in the drilldown window. Click a column to sort, a row to show the call on the timeline, the last column to read it in full.</div>
+    <div style="overflow-x:auto"><table class="ttab calls"><thead><tr>${cols.map(([k, l]) => `<th data-k="${k}" class="sortable">${l}${TOOLS.sort === k ? (TOOLS.desc ? " ↓" : " ↑") : ""}</th>`).join("")}<th>${hasQ ? "Query" : "Detail"}</th></tr></thead><tbody>
+    ${shown.map((i) => { const a = A(i), o = R.tl.outcome(i), q = a.q ?? a.fp ?? otherAttrs(a); return `<tr data-i="${i}" class="${i === TOOLS.focus ? "cur" : ""}"><td class="mono">${fmtS(T.tq[i])}</td><td>${SW(toolColor(T.name[i]))}${esc(T.names[T.name[i]])}</td>${hasDb ? `<td>${esc(String(a.db ?? "–"))}</td>` : ""}<td class="mono">${fmtS(T.t0[i] - T.tq[i])}</td><td class="mono">${fmtS(T.t1[i] - T.t0[i])}</td><td>${o === "ok" ? "ok" : `<b class="r">${esc(o)}</b>`}</td><td class="mono">${T.ro[i] >= 0 ? T.ro[i] : "–"} / ${T.g[i] >= 0 ? T.g[i] : "–"}${hasSub ? ` / ${(T.sub?.[i] ?? -1) >= 0 ? T.sub[i] + 1 : "–"}` : ""}</td><td class="mono">${T.turn[i] >= 0 ? T.turn[i] : "–"}</td>${hasRows ? `<td class="mono">${a.rows != null ? fmtI(a.rows) : "–"}</td>` : ""}<td class="q mono${TOOLS.open.has(i) ? " open" : ""}" title="${esc(String(q))}">${esc(String(q))}${a.error ? `<br><span class="r">${esc(String(a.error))}</span>` : ""}</td></tr>`; }).join("")}
     </tbody></table></div>`;
   $("#tc-name", p).onchange = (e) => { TOOLS.fName = e.target.value; toolCalls(p); };
   $("#tc-out", p).onchange = (e) => { TOOLS.fOut = e.target.value; toolCalls(p); };
@@ -297,20 +307,28 @@ function toolRollout(p) {
   let k = Ro.id.indexOf(TOOLS.ro);
   if (k < 0) { let best = -1; for (let i = 0; i < Ro.t0.length; i++) if (Ro.t1[i] >= S.w0 && Ro.t0[i] <= S.w1 && (best < 0 || Ro.t1[i] - Ro.t0[i] > Ro.t1[best] - Ro.t0[best])) best = i; k = Math.max(0, best); TOOLS.ro = Ro.id[k]; }
   const a = Ro.t0[k], b = Ro.t1[k], gen = Ro.gen?.[k] || [], calls = (R.tl.byRo.get(Ro.id[k]) || []).slice().sort((x, y) => T.tq[x] - T.tq[y]);
-  const lanes = [["generate", cssv("--c-gen")], ...[...new Set(calls.map((i) => T.name[i]))].map((n) => [T.names[n], toolColor(n), n])];
+  // A rollout that runs several tasks at once (a team of agents): one lane per task, with its generation turns and its
+  // calls on it. Otherwise one lane for generation and one per tool.
+  const gsub = Ro.gen_sub?.[k] || [], subs = [...new Set(gsub)].sort((x, y) => x - y), multi = subs.length > 1;
+  const subOf = (i) => T.sub?.[i] ?? -1, used = [...new Set(calls.map((i) => T.name[i]))];
+  const lanes = multi
+    ? [...subs.map((s) => [`task ${s + 1}`, cssv("--c-gen"), "s" + s]), ...(calls.some((i) => !subs.includes(subOf(i))) ? [["other calls", cssv("--c-other"), "s-1"]] : [])]
+    : [["generate", cssv("--c-gen")], ...used.map((n) => [T.names[n], toolColor(n), n])];
+  const genRow = (j) => (multi ? subs.indexOf(gsub[j / 2]) : 0);
+  const callRow = (i) => { const r = lanes.findIndex((l) => l[2] === (multi ? "s" + subOf(i) : T.name[i])); return r < 0 ? lanes.length - 1 : r; };
   p.innerHTML = `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:6px"><label class="small">Rollout <input id="ro-id" type="number" value="${Ro.id[k]}" style="width:90px"></label><button id="ro-prev">‹ previous</button><button id="ro-next">next ›</button><button id="ro-show">Show on the timeline</button>
-    <span class="small">group ${Ro.g[k]} · ${fmtS(a)} → ${fmtS(b)} (${fmtS(b - a)}) · ${gen.length / 2} generation turn${gen.length === 2 ? "" : "s"} (${fmtS(Ro.gen_s[k])}) · ${calls.length} tool calls (waited ${fmtS(Ro.wait_s[k])}, ran ${fmtS(Ro.run_s[k])})</span></div>
+    <span class="small">group ${Ro.g[k]} · ${fmtS(a)} → ${fmtS(b)} (${fmtS(b - a)}) · ${gen.length / 2} generation turn${gen.length === 2 ? "" : "s"} (${fmtS(Ro.gen_s[k])}${multi ? ` with a request in flight, ${subs.length} tasks` : ""}) · ${calls.length} tool calls (waited ${fmtS(Ro.wait_s[k])}, ran ${fmtS(Ro.run_s[k])})</span></div>
     <canvas id="ro-gantt" style="width:100%"></canvas>
-    <div class="legend" style="border:0;padding:4px 0"><span><i style="background:${cssv("--c-gen")}"></i>generating</span><span><i style="background:${hatchCss(cssv("--c-wait"))}"></i>hatched: waiting for a slot</span><span><i style="background:${cssv("--c-score")}"></i>solid: tool running</span></div>
+    <div class="legend" style="border:0;padding:4px 0"><span><i style="background:${cssv("--c-gen")}"></i>generating</span><span><i style="background:${hatchCss(cssv("--c-wait"))}"></i>hatched: waiting for a slot</span><span><i style="background:${cssv("--c-score")}"></i>solid: tool running</span>${multi ? used.map((n) => `<span><i style="background:${toolColor(n)}"></i>${esc(T.names[n])}</span>`).join("") : ""}</div>
     <table class="ttab"><thead><tr><th>At</th><th>What</th><th>Waited</th><th>Took</th><th>Detail</th></tr></thead><tbody id="ro-list"></tbody></table>`;
   const c = $("#ro-gantt", p), RH = 24, [ctx, w] = setupCanvas(c, lanes.length * RH + 20), L = 170;
   const X = (t) => L + ((t - a) / Math.max(1e-9, b - a)) * (w - L - 6);
   ctx.font = `11.5px ${cssv("--font-mono")}`; ctx.textBaseline = "middle";
   lanes.forEach(([name], j) => { ctx.fillStyle = cssv("--soft"); ctx.fillRect(L, j * RH + 3, w - L - 6, RH - 6); ctx.fillStyle = cssv("--ink"); ctx.fillText(name.length > 24 ? name.slice(0, 23) + "…" : name, 2, j * RH + RH / 2); });
   const hits = [];
-  for (let j = 0; j < gen.length; j += 2) { ctx.fillStyle = cssv("--c-gen"); const x = X(gen[j]), ww = Math.max(1, X(gen[j + 1]) - x); ctx.fillRect(x, 4, ww, RH - 8); hits.push([x, 0, ww, `${SW(cssv("--c-gen"))}<b>generation turn ${j / 2 + 1}</b><br>${fmtS(gen[j + 1] - gen[j])} waiting for vLLM<br><span class="mono">${fmtS(gen[j])} → ${fmtS(gen[j + 1])}</span>`]); }
+  for (let j = 0; j < gen.length; j += 2) { ctx.fillStyle = cssv("--c-gen"); const x = X(gen[j]), ww = Math.max(1, X(gen[j + 1]) - x), gr = genRow(j); ctx.fillRect(x, gr * RH + 4, ww, RH - 8); hits.push([x, gr, ww, `${SW(cssv("--c-gen"))}<b>generation turn ${j / 2 + 1}</b><br>${fmtS(gen[j + 1] - gen[j])} waiting for vLLM<br><span class="mono">${fmtS(gen[j])} → ${fmtS(gen[j + 1])}</span>`]); }
   for (const i of calls) {
-    const row = lanes.findIndex((l) => l[2] === T.name[i]), col = toolColor(T.name[i]), y = row * RH + 4;
+    const row = callRow(i), col = toolColor(T.name[i]), y = row * RH + (multi ? 8 : 4);
     if (T.t0[i] > T.tq[i]) { ctx.fillStyle = hatch(ctx, col); ctx.fillRect(X(T.tq[i]), y, Math.max(1, X(T.t0[i]) - X(T.tq[i])), RH - 8); }
     ctx.fillStyle = col; ctx.fillRect(X(T.t0[i]), y, Math.max(1.5, X(T.t1[i]) - X(T.t0[i])), RH - 8);
     hits.push([X(T.tq[i]), row, Math.max(2, X(T.t1[i]) - X(T.tq[i])), callTip(i)]);
@@ -319,8 +337,8 @@ function toolRollout(p) {
   c.onmousemove = (ev) => { const bb = c.getBoundingClientRect(), x = ev.clientX - bb.left, row = Math.floor((ev.clientY - bb.top) / RH); const h = hits.find((q) => q[1] === row && x >= q[0] - 1 && x <= q[0] + q[2] + 1); h ? showTip(ev, h[3]) : hideTip(); };
   c.onmouseleave = hideTip;
   const ev = [];
-  for (let j = 0; j < gen.length; j += 2) ev.push([gen[j], `<tr><td class="mono">${fmtS(gen[j])}</td><td>${SW(cssv("--c-gen"))}generation turn ${j / 2 + 1}</td><td>–</td><td class="mono">${fmtS(gen[j + 1] - gen[j])}</td><td></td></tr>`]);
-  for (const i of calls) { const at = A(i); ev.push([T.tq[i], `<tr><td class="mono">${fmtS(T.tq[i])}</td><td>${SW(toolColor(T.name[i]))}${esc(T.names[T.name[i]])}</td><td class="mono">${fmtS(T.t0[i] - T.tq[i])}</td><td class="mono">${fmtS(T.t1[i] - T.t0[i])}</td><td class="q mono" title="${esc(String(at.q ?? at.fp ?? ""))}">${at.db ? esc(String(at.db)) + " · " : ""}${esc(R.tl.outcome(i))}${at.rows != null ? ` · ${fmtI(at.rows)} rows` : ""}${at.fp ? " · " + esc(String(at.fp)) : ""}</td></tr>`]); }
+  for (let j = 0; j < gen.length; j += 2) ev.push([gen[j], `<tr><td class="mono">${fmtS(gen[j])}</td><td>${SW(cssv("--c-gen"))}generation turn ${j / 2 + 1}${multi ? ` · task ${gsub[j / 2] + 1}` : ""}</td><td>–</td><td class="mono">${fmtS(gen[j + 1] - gen[j])}</td><td></td></tr>`]);
+  for (const i of calls) { const at = A(i); ev.push([T.tq[i], `<tr><td class="mono">${fmtS(T.tq[i])}</td><td>${SW(toolColor(T.name[i]))}${esc(T.names[T.name[i]])}${multi && subOf(i) >= 0 ? ` · task ${subOf(i) + 1}` : ""}</td><td class="mono">${fmtS(T.t0[i] - T.tq[i])}</td><td class="mono">${fmtS(T.t1[i] - T.t0[i])}</td><td class="q mono" title="${esc(String(at.q ?? at.fp ?? ""))}">${at.db ? esc(String(at.db)) + " · " : ""}${esc(R.tl.outcome(i))}${at.rows != null ? ` · ${fmtI(at.rows)} rows` : ""}${at.fp ? " · " + esc(String(at.fp)) : ""}${otherAttrs(at) ? " · " + esc(otherAttrs(at)) : ""}</td></tr>`]); }
   $("#ro-list", p).innerHTML = ev.sort((x, y) => x[0] - y[0]).map((x) => x[1]).join("");
   const go = (id) => { if (Ro.id.includes(id)) { TOOLS.ro = id; toolRollout(p); } };
   $("#ro-id", p).onchange = (e2) => go(+e2.target.value);

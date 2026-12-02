@@ -25,6 +25,12 @@ _LOG = None  # the rollout child's SpanLog while a capture is active
 rollout_of: contextvars.ContextVar = contextvars.ContextVar("agprof_rollout", default=None)
 group_of: contextvars.ContextVar = contextvars.ContextVar("agprof_group", default=None)
 turn_reqs: contextvars.ContextVar = contextvars.ContextVar("agprof_turn_reqs", default=None)
+# The tasks of the current rollout that made a record, in order of their first one: {task: index}. A rollout that
+# runs several things at once (a team of agents, each in its own task) gets one index per task, so its requests and
+# calls can be told apart. A single-task rollout only ever has index 0.
+subs: contextvars.ContextVar = contextvars.ContextVar("agprof_subs", default=None)
+# True while the task is inside a generation request (set by the loop hook on generate_one_turn)
+in_turn: contextvars.ContextVar = contextvars.ContextVar("agprof_in_turn", default=False)
 # The innermost manual tool_span entered in this context. Automatic capture skips what an open span already covers.
 # The span object is kept, not a depth: a task created inside a span copies the context, and must stop being
 # "under the span" when the span closes.
@@ -33,6 +39,25 @@ manual: contextvars.ContextVar = contextvars.ContextVar("agprof_manual", default
 # [automatic records made inside, their waiting seconds, the call's name, manual records made inside].
 # The wrapper always writes its own record; the marker says how the records inside relate to it (see cover_note).
 cover: contextvars.ContextVar = contextvars.ContextVar("agprof_cover", default=None)
+
+
+def sub_index():
+    """Index of the current task among the tasks of its rollout that made a record; None outside a rollout or a task."""
+    seen = subs.get()
+    if seen is None:
+        return None
+    try:
+        import asyncio
+
+        task = asyncio.current_task()
+    except RuntimeError:  # a worker thread: the context was copied, but no task runs here
+        return None
+    if task is None:
+        return None
+    i = seen.get(task)
+    if i is None:
+        i = seen[task] = len(seen)
+    return i
 
 
 def new_cover(name):
@@ -98,7 +123,7 @@ def _write(name, t_queued, t_start, t_end, ok, attrs, manual_record):
         if manual_record:
             cover_note(cover.get(), attrs, t_queued, t_start, manual_record=True)
         log.rec("tool", name=str(name), tq=t_queued, t0=t_start, t1=t_end, ok=bool(ok), ro=rollout_of.get(),
-                g=group_of.get(), turn=len(reqs) if reqs is not None else None, a=attrs or None)  # fmt: skip
+                g=group_of.get(), turn=len(reqs) if reqs is not None else None, sub=sub_index(), a=attrs or None)  # fmt: skip
     except Exception:
         log.errors += 1
 
