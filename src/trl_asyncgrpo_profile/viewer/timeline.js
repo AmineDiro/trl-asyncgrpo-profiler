@@ -39,6 +39,7 @@ function setupCanvas(c, h) {
   return [ctx, w, h];
 }
 function drawOverview() {
+  if (document.body.classList.contains("v-sbx")) return;   // the Sandboxes tab is open: the timeline is hidden, it is drawn when its tab opens
   const c = $("#overview");
   const [ctx, w, h] = setupCanvas(c, 76);
   const x = (t) => TL.lab + (t / R.T) * (w - TL.lab - 8);
@@ -102,6 +103,7 @@ function stepPartsText(s) {
 }
 function niceStep(x) { const p = Math.pow(10, Math.floor(Math.log10(x))); const m = x / p; return (m < 1.5 ? 1 : m < 3.5 ? 2 : m < 7.5 ? 5 : 10) * p; }
 function drawLanes() {
+  if (document.body.classList.contains("v-sbx")) return;   // the Sandboxes tab is open: the timeline is hidden, it is drawn when its tab opens
   tlRows();
   const c = $("#lanes");
   const [ctx, w, h] = setupCanvas(c, TL.h);
@@ -193,8 +195,7 @@ function drawLanes() {
     + (roLane ? `<span class="sep">rollouts running:</span><span><i style="background:${stageColor("generating")}"></i>requests generating</span><span><i class="hat"></i>new rollouts on hold (could run, not started)</span>` : "")
     + (R.tl ? `<span class="sep">tool calls:</span><span><i style="background:${cssv("--c-score")}"></i>calls running</span><span><i style="background:${cssv("--c-wait")}"></i>calls ${R.tl.waitWord}</span>${R.tl.limit ? `<span><i style="background:${cssv("--c-pause")}"></i>one call takes every slot</span>` : ""}${R.tl.tw ? `<span><i style="background:${cssv("--c-other")}"></i>tasks parked (not calls)</span>` : ""}`
       + `<div class="tl-note" style="border-left-color:var(--c-wait)"><b>Tool calls lane.</b> ${R.tl.limit ? "Calls running, up to the pool size (dashed line), and calls waiting for a slot on their own scale; each label gives the largest number. The strip along the top marks a call that takes every slot: hatched while it collects them, solid while it runs. While it is there no other call can start, so the waiting band grows." : "No limit was declared or found for the calls of this run, so there is no pool and no slot: the bands are how many calls run and how many have not started yet, each on its own scale."}${R.tl.tw ? " <b>Tasks parked</b> are tasks of a rollout waiting for something that is not a call (a teammate's message, an event, a future). They are not tool calls and hold nothing." : ""}</div>` : "")
-    + (R.sbx ? `<span class="sep">sandboxes:</span><span><i style="background:${cssv("--c-score")}"></i>busy (a call running)</span><span><i style="background:color-mix(in srgb, ${cssv("--c-score")} 30%, transparent)"></i>idle</span><span><i style="background:${hatchCss(cssv("--c-collate"))}"></i>starting</span>${sbCap().envs || sbCap().starts ? `<span><i style="background:${hatchCss(cssv("--c-wait"))}"></i>waiting for a start slot</span>` : ""}<span><i style="background:${cssv("--c-other")}"></i>stopping</span>`
-      + `<div class="tl-note" style="border-left-color:var(--c-score)"><b>Sandboxes lane.</b> How many sandboxes are alive, stacked by state: busy while the env server runs a call in them (setup, the agent run, grading), idle while up with no call, starting from the moment one is asked for until it is up, stopping until it is gone. ${sbCap().envs ? `The dashed line is the env server's MAX_CONCURRENT_ENVS = ${sbCap().envs}; red hatching is sandboxes asked for and waiting for a start slot.` : sbCap().starts ? `The env server allows ${sbCap().starts} sandbox starts at once; red hatching is sandboxes waiting for a start slot.` : "No cap was set on the env server, so there is no line and nothing to wait for."}</div>` : "")
+    + (R.sbx ? sbLaneLegend() : "")
     + (!roLane ? "" : `<div class="tl-note"><b>Rollouts running lane.</b> Its height is how many rollouts may run at once. Orange is how many are running. Hatching is room for more that the worker is not using: it puts new rollouts on hold once queued and running rollouts already cover <code>max_staleness</code> training steps. Running rollouts keep generating, so orange and hatching show together. <b>Waiting because</b> is coloured only while the trainer waits for data. Hover any lane for what its colour means at that moment.</div>`);
 }
 // concurrent rollout slots: the worker's cap (max_concurrent_rollouts, lowered by the KV-cache controller)
