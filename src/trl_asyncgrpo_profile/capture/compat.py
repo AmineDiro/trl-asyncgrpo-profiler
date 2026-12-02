@@ -27,6 +27,34 @@ LOOP_ATTRS = {
                "_produced_tokens", "_token_allowance", "_tokens_per_rollout", "model_version"],  # fmt: skip
     "stop": ["_stop_event"],
 }
+# The sandbox layer (capture/sandbox.py): module -> {component: attribute paths in that module}. Each module is
+# probed when it is imported (a post-import hook); a missing name turns that one component off with a status line.
+# Checked against Harbor 0.25.0, OpenEnv 0.15.0 (and `harbor_env` from its v0.15.0 tag), huggingface_hub 2.5.0.
+SANDBOX_MODULES = {
+    "harbor.environments.factory": {"factory": ["EnvironmentFactory.create_environment_from_config"]},
+    "harbor.trial.trial": {"trial": ["Trial.run", "Trial.add_hook"]},
+    "harbor.trial.hooks": {"trial_events": ["TrialEvent.AGENT_START", "TrialEvent.AGENT_END", "TrialEvent.ENVIRONMENT_START",
+                                            "TrialEvent.VERIFICATION_START", "TrialEvent.END"]},  # fmt: skip
+    "huggingface_hub._sandbox": {"hub": ["Sandbox.run"]},
+    # model calls: the capture proxy's incoming request (an ASGI app: the bearer token is the capture session id)
+    # and its outgoing call to the engine (httpx)
+    "starlette.applications": {"proxy_in": ["Starlette.__call__"]},
+    "httpx": {"model_http": ["AsyncClient.send"]},
+    "harbor_env.harness": {"session": ["HarborSession.wait_for_completion"]},
+}
+# The proxy's routes that are model calls (the incoming path ends with one of these)
+MODEL_ROUTES = ("/chat/completions", "/completions", "/messages", "/responses")
+# Read on objects at run time, never replaced: the environment methods the wrapper times (a missing one is left
+# alone), the names the trial and session records are made from.
+SANDBOX_ENV_METHODS = ("start", "stop", "exec", "upload_file", "upload_dir", "download_file", "download_dir")
+SANDBOX_READS = {
+    "environment": ["session_id", "type", "task_env_config.docker_image"],
+    "trial": ["config.trial_name", "config.agent.name", "config.agent.env", "config.agent.kwargs", "task.name"],
+    "session result": ["trial_name", "session_id", "ok", "exception_type"],
+    "hub result": ["duration_ms"],
+    "ASGI scope": ["type", "path", "headers"],
+    "httpx response": ["status_code", "headers", "content"],
+}
 
 
 def resolves(obj, path: str) -> bool:

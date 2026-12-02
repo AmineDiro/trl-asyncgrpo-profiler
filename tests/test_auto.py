@@ -935,7 +935,7 @@ def test_subprocess_records_and_odd_commands(cap):
 
 
 def test_auto_argument():
-    assert auto.resolve_layers(True) == ("threads", "waits", "lag") == auto.DEFAULT_LAYERS
+    assert auto.resolve_layers(True) == ("threads", "waits", "lag", "sandbox") == auto.DEFAULT_LAYERS
     assert auto.resolve_layers(False) == auto.resolve_layers(None) == auto.resolve_layers([]) == ()
     assert auto.resolve_layers(["http", "threads"]) == ("threads", "http")
     for bad in ("threads", ["thread"], {"http": True}, ["threads", "nope"]):

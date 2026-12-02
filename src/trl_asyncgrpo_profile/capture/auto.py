@@ -17,6 +17,7 @@ While a capture is active these are patched in the rollout child (and only there
   other than the vLLM server.
 - `subprocess` (opt-in): `asyncio.create_subprocess_exec/shell`, one record per subprocess, until it exits.
 - `wrap` (opt-in): the reward functions and the environments' `reset` / `get_reward` handed to the trainer.
+- `sandbox`: Harbor sandboxes and trials, OpenEnv sessions (capture/sandbox.py), once those are imported.
 
 Rules every hook follows: the wrapped call runs exactly once, with its own arguments, return value and exceptions;
 the bookkeeping around it sits in `try/except` and can only add to an error counter; with no capture active the
@@ -40,8 +41,10 @@ from urllib.parse import urlparse
 from . import tools as T
 
 
-LAYERS = ("threads", "waits", "lag", "http", "subprocess", "wrap", "tasks")
-DEFAULT_LAYERS = ("threads", "waits", "lag")  # what `auto=True` turns on: the layers that have run under TRL
+LAYERS = ("threads", "waits", "lag", "http", "subprocess", "wrap", "tasks", "sandbox")
+# what `auto=True` turns on: the layers that have run under TRL, and `sandbox`, which does nothing unless Harbor,
+# OpenEnv or harbor_env is imported (capture/sandbox.py)
+DEFAULT_LAYERS = ("threads", "waits", "lag", "sandbox")
 WAIT_THRESHOLD_S = 0.005
 LAG_THRESHOLD_S = 0.05
 MAX_RECORDS_PER_S = 500  # per record name (function, wait site, host): one hot name cannot crowd out the others
@@ -52,7 +55,9 @@ ENV_METHODS = ("reset", "get_reward")  # the environment methods TRL calls by na
 
 _STATE = None
 _HERE = os.path.dirname(os.path.abspath(__file__))
-_TL = threading.local()  # .covered: the call running in this thread is already being recorded by the thread layer
+# .covered: the call running in this thread is already being recorded by the thread layer
+# .call: name of the thread call running in this thread (a record made inside it is a detail of that call)
+_TL = threading.local()
 
 
 def resolve_layers(auto):
@@ -314,14 +319,17 @@ def _install_threads():
         if executor is None or isinstance(executor, TPE):
             box = [None, None]
             covered = plan[5]
+            ctx = contextvars.copy_context()  # the caller's context, so code in the thread sees its rollout
 
             def timed(*a):
                 box[0] = time.time()
                 if covered:
                     _TL.covered = True
+                _TL.call = plan[0]
                 try:
-                    return func(*a)
+                    return ctx.run(func, *a)
                 finally:
+                    _TL.call = None
                     if covered:
                         _TL.covered = False
                     box[1] = time.time()
@@ -898,6 +906,16 @@ def install(layers, vllm_url=None):
             _STATE.status[layer] = f"off: {e!r}"
     for layer in ("lag", "wrap"):
         _STATE.status[layer] = "ok" if layer in _STATE.layers else "off"
+    if "sandbox" in _STATE.layers:
+        try:
+            from . import sandbox
+
+            sandbox.install()
+            _STATE.status["sandbox"] = "ok"
+        except Exception as e:  # noqa: BLE001
+            _STATE.status["sandbox"] = f"off: {e!r}"
+    else:
+        _STATE.status["sandbox"] = "off"
     # the sampler reads each task's context, which asyncio exposes from Python 3.12
     has_ctx = hasattr(asyncio.Task, "get_context")
     _STATE.status["tasks"] = "off" if "tasks" not in _STATE.layers else "ok" if has_ctx else "off: needs Python 3.12 (Task.get_context)"
@@ -908,7 +926,10 @@ def summary():
     st = _STATE
     if st is None:
         return None
+    from . import sandbox
+
     return {"layers": dict(st.status), "counts": dict(st.counts), "cost_s": round(st.cost_s, 4), "lag_max_s": round(st.lag_max, 4),
+            "sandbox": sandbox.summary(),
             "wait_threshold_s": WAIT_THRESHOLD_S, "max_records_per_s": MAX_RECORDS_PER_S,
             "max_records_per_s_total": MAX_RECORDS_PER_S_TOTAL, "t": time.time()}  # fmt: skip
 
@@ -921,6 +942,9 @@ def restore():
     if st is None:
         return None
     _STATE = None
+    from . import sandbox
+
+    sandbox.restore()
     for obj, attr, old, new in reversed(st.undo):
         try:
             if vars(obj).get(attr) is new:
