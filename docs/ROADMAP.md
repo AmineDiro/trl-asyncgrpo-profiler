@@ -64,6 +64,17 @@ Done already: every weight sync is recorded, not only the first (the per-step sy
 | 22 | Capture options as arguments; environment variables only for paths | Options are split between arguments and five environment variables | S | |
 | 23 | Sidecar finds vLLM by the process tree of the URL's listening pid | Wrong attribution when one user runs two jobs on a node | M | |
 
+### Item 19 after the multi-agent run (2026-12-02)
+
+TRL's `async_grpo_s3_aggregation` example (a team of four agents per rollout, tools that are plain Python methods called on the event loop) was profiled on the branch `tools-s3`. With the default layers the capture wrote no tool record and no wait: nothing it patches is used there. What that run adds to item 19:
+
+- Done on the branch: each second of a rollout counted once when requests overlap; a per-rollout task index (`sub`) on requests and calls, with one lane per task in the One rollout view; a first task sampler (`tasks` layer, opt-in, Python 3.12) that says where rollout tasks wait.
+- Tool calls in a custom loop: the loop hooks only see TRL's `_execute_tool_calls`. A custom `generate_one` that parses and runs tools itself needs a declaration-free signal. Candidate: time the gap between a task's request ending and its next request starting and name it after the task sampler's innermost user frame, so the gap is a "call" even when nothing was patched.
+- The task sampler should carry the rollout id and task index per sampled task (it writes counts per place today), so the One rollout view can draw waits it sampled and a wait can be tied to a turn.
+- Shares for multi-task rollouts need a second denominator: task-seconds (an agent that idles while its teammates generate is invisible in wall-time shares, 21% of agent time in that run).
+- Viewer wording that assumes a pool: "waiting for a tool slot", the slot view and "calls held the slots during the wait" are shown for waits that have no pool (an agent waiting for a message). `kind` on a call (tool, wait, grade) would let the viewer pick the words; `turn` should count the turns of the task, not of the rollout.
+- Builder memory: the kernel trace of two steps (41 MB gzipped, 212k kernels) needed more than 25 GB to build; a rebuild on a 24 GB CPU node was killed after 12 minutes.
+
 ## Later
 
 | # | Item | Why | Size |

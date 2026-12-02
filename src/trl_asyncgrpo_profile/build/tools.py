@@ -79,6 +79,7 @@ def build_tools(rollout, req_done, T0, END, ts):
     if not recs and not ro_recs:
         return None, None, None, None
     rel = lambda t: round(t - T0, 4)  # noqa: E731
+    rel6 = lambda t: round(t - T0, 6)  # noqa: E731  (a tool that is a plain function call runs for microseconds)
 
     # A record marked `nested` (made automatically inside a wrapped call) or `outer` (a wrapper whose call a manual
     # span describes) is listed with the calls but its time is already in another record: it adds to no total.
@@ -98,9 +99,9 @@ def build_tools(rollout, req_done, T0, END, ts):
     ni = {n: i for i, n in enumerate(names)}
     attrs, tools = [], {k: [] for k in ("tq", "t0", "t1", "name", "ok", "ro", "g", "turn", "sub", "attr")}
     for r in recs:
-        tools["tq"].append(rel(r["tq"]))
-        tools["t0"].append(rel(r["t0"]))
-        tools["t1"].append(rel(r["t1"]))
+        tools["tq"].append(rel6(r["tq"]))
+        tools["t0"].append(rel6(r["t0"]))
+        tools["t1"].append(rel6(r["t1"]))
         tools["name"].append(ni[r["name"]])
         tools["ok"].append(1 if r["ok"] else 0)
         tools["ro"].append(-1 if r.get("ro") is None else r["ro"])
