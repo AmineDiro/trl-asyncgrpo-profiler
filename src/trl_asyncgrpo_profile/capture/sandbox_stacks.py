@@ -356,6 +356,7 @@ run)
           t0=$(date +%s.%N)
           "$S/py-spy" record --pid "$p" --rate "$rate" --duration "$chunk" --format raw --idle --nonblocking -o "$S/c.$p.$k" > "$S/e.$p" 2>&1 &
           printf '%s\n' "$!" > "$S/sp.$p"
+          [ -e "$S/stop" ] && kill -INT "$!" 2>/dev/null  # the final pull may have read the previous chunk's pid
           wait $!
           rc=$?
           t1=$(date +%s.%N)
