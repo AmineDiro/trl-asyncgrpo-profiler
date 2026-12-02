@@ -4,7 +4,7 @@
 #     its own row counts the CPU of the cat and sleep it runs each tick
 #       c <up> <epoch> <up>                                            once: the box clock between two uptime reads
 #       n <up> <pid> <ppid> <starttime> <comm>                         first seen at tick <up>
-#       x <up> <pid> <starttime> <last up> <utime> <stime> <max rss>   gone at tick <up>, last seen at <last up>
+#       x <up> <pid> <starttime> <last up> <utime> <stime> <max rss>   gone by <up> (the end of a tick's walk), last seen at <last up>
 #       g <up> <usage_usec> <throttled_usec> <nr_throttled> <mem.current> <mem.peak> <oom_kill>   1 Hz, cg=1 only
 #       t <up> <up after>                                              end of each tick: a process not listed by now is gone
 #     and rewrites `live` (l <pid> <starttime> <last up> <utime> <stime> <max rss>) for the processes still running.
@@ -97,14 +97,14 @@ run)
     done
     IFS=$sp
     set +f
+    read -r ue _ < /proc/uptime  # the walk is over: what it did not list was gone by now
     for pid in $prev; do
       case "$cur " in *" $pid "*) continue ;; esac
-      eval "printf 'x %s %s %s\n' \"\$up\" $pid \"\$P_$pid\"" >> "$D/proc.log"
+      eval "printf 'x %s %s %s\n' \"\$ue\" $pid \"\$P_$pid\"" >> "$D/proc.log"
       unset "P_$pid"
     done
     prev=$cur
     printf '%s' "$live" > "$D/live"
-    read -r ue _ < /proc/uptime
     printf 't %s %s\n' "$up" "$ue" >> "$D/proc.log"
     if [ "$cg" = 1 ] && [ $((tick % 2)) = 0 ]; then
       u=- t=- n=- m=- p=- o=-
