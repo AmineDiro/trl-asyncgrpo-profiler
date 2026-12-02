@@ -78,7 +78,7 @@ Every lane shares one time axis. The strip at the top is the whole run with the 
 
 **steps.** One box per optimizer step, numbered. Hover: step duration, samples trained on, samples dropped as stale.
 
-**trainer r0, r1, ...** One lane per trainer rank, coloured by stage:
+**trainer r0, r1, ...** One lane per trainer rank, coloured by stage. A step is not one block: it is a wait for data, then one forward and one backward per micro-batch, and with a large `gradient_accumulation_steps` those are thinner than a pixel. Each pixel column takes the colour of the stage that covers most of its time and stays empty when stages cover less than half of it, so a step that mostly waited reads as waiting. Hovering the lane or the steps lane gives the step's time waiting for data, its number of micro-batches, and its forward and backward time. Stages:
 
 | Colour label | Meaning |
 |---|---|

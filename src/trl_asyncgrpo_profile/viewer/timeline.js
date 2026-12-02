@@ -61,6 +61,44 @@ function drawOverview() {
   if (playT != null) { ctx.fillStyle = cssv("--heat3"); ctx.fillRect(x(playT) - 1, 0, 2, h); }
   TL.ox = x; TL.ow = w;
 }
+// The trainer lane. A step is many micro-batches (forward, backward) with waits for data before and between them, so
+// its spans are often thinner than a pixel. Drawing each at a minimum width smears them and the last one drawn wins:
+// a step that waited most of its time then looks computed. Here every pixel column takes the colour of the stage that
+// covers most of the time it stands for, and stays empty when the stages cover less than half of it.
+function drawTrainerLane(ctx, X, r, v0, v1, clipL, w) {
+  const sp = R.leaf[r.id] || [], pxS = (v1 - v0) / Math.max(1, w - clipL - 8);
+  const n = Math.ceil(w - clipL - 8) + 1, names = [], cover = [];
+  for (let k = 0; k < sp.length; k++) {
+    const s = sp[k]; if (s.t0 > v1) break; if (s.t1 < v0) continue;
+    const x0 = (Math.max(s.t0, v0) - v0) / pxS, x1 = (Math.min(s.t1, v1) - v0) / pxS;
+    if (x1 - x0 >= 2) { ctx.fillStyle = stageColor(s.name); ctx.fillRect(clipL + x0, r.y, x1 - x0, r.h); continue; }
+    let j = names.indexOf(s.name); if (j < 0) { j = names.length; names.push(s.name); cover.push(new Float32Array(n)); }
+    for (let x = Math.max(0, Math.floor(x0)); x <= Math.min(n - 1, Math.floor(x1)); x++) cover[j][x] += Math.max(0, Math.min(x1, x + 1) - Math.max(x0, x));
+  }
+  for (let x = 0; x < n; x++) {
+    let best = -1, bv = 0, tot = 0;
+    for (let j = 0; j < names.length; j++) { const v = cover[j][x]; tot += v; if (v > bv) { bv = v; best = j; } }
+    if (best >= 0 && tot > 0.5) { ctx.fillStyle = stageColor(names[best]); ctx.fillRect(clipL + x, r.y, 1, r.h); }
+  }
+}
+// per step, from rank 0's spans: time waiting for data, micro-batches, forward and backward time
+function stepParts(step) {
+  if (!R._stepParts) {
+    R._stepParts = new Map();
+    for (const s of R.leaf[R.trainers[0]] || []) {
+      if (s.step == null) continue;
+      let p = R._stepParts.get(s.step); if (!p) R._stepParts.set(s.step, (p = { wait: 0, fwd: 0, bwd: 0, mb: 0, first: null }));
+      const d = s.t1 - s.t0;
+      if (s.name === "wait_data") p.wait += d; else if (s.name === "forward") { p.fwd += d; p.mb++; if (p.first == null) p.first = s.t0; } else if (s.name === "backward") p.bwd += d;
+    }
+  }
+  return R._stepParts.get(step);
+}
+function stepPartsText(s) {
+  const p = stepParts(s.step); if (!p) return "";
+  const dur = s.t1 - s.t0;
+  return `Waiting for data <b>${fmtS(p.wait)}</b> (${pct(p.wait / Math.max(1e-9, dur))} of the step), then computing: <b>${fmtN(p.mb)}</b> micro-batch${p.mb === 1 ? "" : "es"}, forward <b>${fmtS(p.fwd)}</b>, backward <b>${fmtS(p.bwd)}</b>.${p.first != null ? ` The first forward starts ${fmtS(p.first - s.t0)} into the step.` : ""}`;
+}
 function niceStep(x) { const p = Math.pow(10, Math.floor(Math.log10(x))); const m = x / p; return (m < 1.5 ? 1 : m < 3.5 ? 2 : m < 7.5 ? 5 : 10) * p; }
 function drawLanes() {
   tlRows();
@@ -88,8 +126,8 @@ function drawLanes() {
       });
     } else if (r.kind === "cause") {
       for (const [a, b, k] of R.causeSeg) { if (b < v0 || a > v1) continue; ctx.fillStyle = cssv(CAUSES[k].c); ctx.fillRect(X(a), r.y + 2, Math.max(0.6, X(b) - X(a)), r.h - 4); }
-    } else if (r.kind === "trainer") {
-      for (const s of R.leaf[r.id]) { if (s.t1 < v0 || s.t0 > v1) continue; ctx.fillStyle = stageColor(s.name); ctx.fillRect(X(s.t0), r.y, Math.max(0.6, X(s.t1) - X(s.t0)), r.h); }
+    } else if (r.kind === "trainer") drawTrainerLane(ctx, X, r, v0, v1, clipL, w);
+    else if (false) {
     } else if (r.kind === "vllm") {
       const arr = R.series.vllm?.[r.id.slice(5)]?.running;
       if (arr) drawArea(ctx, X, arr, r, v0, v1, stageColor("generating"));
@@ -234,8 +272,8 @@ function laneTip(hv) {
   const t = hv.t, k = idxAt(t), tel = t <= (R.st[R.st.length - 1] ?? 0) + 3;
   const sw = (c) => `<i style="display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;background:${c}"></i>`;
   const card = (c, title, body, extra) => `<span class="mono">${esc(r.label.replace("↳ ", ""))} · ${fmtS(t)}</span><br>${sw(c)}<b>${title}</b>${body ? `<br>${body}` : ""}${extra ? `<br><span class="mono">${extra}</span>` : ""}`;
-  if (r.id === "steps") { const s = R.steps.find((s) => s.t0 <= t && s.t1 >= t); return s ? card(cssv("--line"), `Step ${s.step}`, `Took ${fmtS(s.t1 - s.t0)}.${s.samples != null ? ` Trained on ${fmtN(s.samples)} samples, dropped ${fmtN(s.dropped_stale)} as stale.` : ""}`) : ""; }
-  if (r.kind === "trainer") { const s = hv.span; return s ? card(stageColor(s.name), esc(stageLabel(s.name)), WHAT[s.name] || "", `${fmtS(t - s.t0)} into ${fmtS(s.t1 - s.t0)}${s.step != null ? ` · step ${s.step}` : ""}`) : card(cssv("--c-other"), "untracked", "Time between the instrumented stages."); }
+  if (r.id === "steps") { const s = R.steps.find((s) => s.t0 <= t && s.t1 >= t); return s ? card(cssv("--line"), `Step ${s.step}`, `Took ${fmtS(s.t1 - s.t0)}.${s.samples != null ? ` Trained on ${fmtN(s.samples)} samples, dropped ${fmtN(s.dropped_stale)} as stale.` : ""}<br>${stepPartsText(s)}`) : ""; }
+  if (r.kind === "trainer") { const s = hv.span; return s ? card(stageColor(s.name), esc(stageLabel(s.name)), WHAT[s.name] || "", `${fmtS(t - s.t0)} into ${fmtS(s.t1 - s.t0)}${s.step != null ? ` · step ${s.step}` : ""}`) + (r.id === R.trainers[0] && s.step != null && R.steps.find((q) => q.step === s.step) ? `<br><span class="small">Step ${s.step}: ${stepPartsText(R.steps.find((q) => q.step === s.step))}</span>` : "") : card(cssv("--c-other"), "untracked", "Time between the instrumented stages."); }
   if (r.kind === "cause") {
     const cs = (R.causeSeg || []).find((c) => c[0] <= t && c[1] >= t);
     return cs ? card(cssv(CAUSES[cs[2]].c), `Trainer waits because ${CAUSES[cs[2]].label}`, CAUSES[cs[2]].why) : card(cssv("--soft"), "Trainer is not waiting here", "This strip is only coloured while trainer rank 0 waits for data. The colour says what the rest of the system was doing.");
