@@ -845,7 +845,9 @@ def timeline_text(raw, which=None):
         b, (level, why), I = m.boxes[g], m.level(g), Inside(m, g)
         clock = {"host": "same clock", "sb": f"clock aligned to +-{I.unc * 1000:.0f} ms from {I.n} pulls", "dur": "durations only"}[I.clk]
         lines.append(f"  sandbox {g} ({b.get('backend') or '?'}, {b.get('role')}): level {level}" + (f" ({why})" if why else "")
-                     + (f", {clock}, {len(I.cmds)} commands inside" if I.cmds else ""))
+                     + (f", {clock}, {len(I.cmds)} commands inside" if I.cmds else "")
+                     + ("" if not I.stk else f", stacks off: {I.stk.get('why')}" if not I.stk.get("on")
+                        else f", stacks: {sum(c.get('n') or 0 for c in I.chunks)} samples in {len(I.chunks)} chunks at {I.stk.get('rate')} Hz"))
     rows = []
     for t, ev in m.tevs.get(th, ()):
         rows.append((t, None, "event", ev, ""))
