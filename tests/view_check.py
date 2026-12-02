@@ -18,7 +18,7 @@ paths = sys.argv[2:]
 local = [str(p) for a in paths if not a.startswith("--") and os.path.exists(a) for p in ([Path(a)] if a.endswith(".agprof") else sorted(Path(a).rglob("*.agprof")))]
 first = os.environ.get("ADD_FILE") or (local[0] if local else None)
 expect = json.loads(os.environ.get("EXPECT", "{}"))
-PORT = 8765
+PORT = 40000 + int(os.environ.get("SLURM_JOB_ID") or 0) % 20000  # jobs sharing a node do not collide
 srv = subprocess.Popen([sys.executable, "-m", "trl_asyncgrpo_profile.cli", "view", *paths, "--port", str(PORT), "--no-browser"])
 import socket
 for _ in range(240):

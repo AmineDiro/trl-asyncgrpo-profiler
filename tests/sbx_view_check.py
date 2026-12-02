@@ -9,7 +9,7 @@ light and dark.
 draw (0 for a bundle with no inside records); --calls: names the Calls table must list; --stacks: the rollout has
 stacks: check its flame, the flame of its `python3` tool call (a click on that command's row) and the stacks note.
 """
-import argparse, socket, subprocess, sys, time
+import argparse, os, socket, subprocess, sys, time
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 
@@ -20,9 +20,11 @@ ap.add_argument("--stacks", action="store_true")
 ap.add_argument("--cmd-frame", default="fib (solve.py", help="with --stacks: a frame every stack of the python3 tool call holds")
 ap.add_argument("--stacks-off", type=int, default=1, help="with --stacks: 1 when a sandbox's stacks went off (ptrace denied)")
 ap.add_argument("--cap", type=int, default=0, help="the MAX_CONCURRENT_ENVS the lane must draw (0: none, no dashed line)")
+ap.add_argument("--port", type=int, default=20000 + int(os.environ.get("SLURM_JOB_ID") or 0) % 20000,
+                help="the viewer's port (default from SLURM_JOB_ID, so jobs sharing a node do not collide)")
 args = ap.parse_args()
 out = Path(args.shots); out.mkdir(parents=True, exist_ok=True)
-PORT = 8769
+PORT = args.port
 srv = subprocess.Popen([sys.executable, "-m", "trl_asyncgrpo_profile.cli", "view", args.bundle, "--port", str(PORT), "--no-browser"])
 for _ in range(240):
     try: socket.create_connection(("127.0.0.1", PORT), timeout=1).close(); break
