@@ -112,7 +112,8 @@ try:
                     page.locator('#tool-pane button[data-pg="last"]').click(); page.wait_for_timeout(300); print("last:", page.locator("#tc-range").inner_text())
                     page.locator('#tool-pane th[data-k="wait"]').click(); page.wait_for_timeout(400)
                     print("after sort by wait:", page.locator("#tc-range").inner_text(), "| sort ms:", page.evaluate("window.__toolSortMs"))
-                    page.locator('#tool-pane th[data-k="db"]').click(); page.wait_for_timeout(400); print("sort by database ms:", page.evaluate("window.__toolSortMs"))
+                    if page.locator('#tool-pane th[data-k="db"]').count():  # the Database column is shown only when a call names one
+                        page.locator('#tool-pane th[data-k="db"]').click(); page.wait_for_timeout(400); print("sort by database ms:", page.evaluate("window.__toolSortMs"))
                     page.select_option("#tc-out", index=1); page.wait_for_timeout(300); print("filtered:", page.locator("#tc-range").inner_text())
                     page.locator('#tool-pane button[data-pg="next"]').click(); page.wait_for_timeout(300); kept = page.locator("#tc-range").inner_text()
                     page.click('#tool-sub button[data-k="flame"]'); page.wait_for_timeout(300); page.click('#tool-sub button[data-k="calls"]'); page.wait_for_timeout(300)
