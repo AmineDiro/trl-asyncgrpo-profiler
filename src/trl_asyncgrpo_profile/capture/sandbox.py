@@ -1,0 +1,725 @@
+"""
+The sandbox layer: what a rollout's sandbox does, seen from the host. Standard library only.
+
+It runs in TRL's rollout child (the `sandbox` automatic-capture layer) and in an env server started under
+`agprof exec --out OUT` (the injected sitecustomize calls `install(out=OUT)`). It does nothing until Harbor, OpenEnv
+or `harbor_env` is imported: a post-import hook patches each of these when its module loads, after probing the names
+in `compat.SANDBOX_MODULES` (a missing name turns that one component off, with a status line):
+
+- `EnvironmentFactory.create_environment_from_config`: every environment a trial builds gets a sandbox number `sb`
+  (per process, in order of creation; the builder renumbers across files) and its `start`, `stop`, `exec`,
+  `upload_*`, `download_*` wrapped as instance attributes. Each call is one `tool` record with
+  `a = {src: "sandbox", phase, sb, rc, in_ms}`; the sandbox's life is `sbx0` (created) and `sbx` (stopped).
+- `Trial.run`: one `trial` record (hashed names, and the hashes of the agent's env and kwarg strings, which carry the
+  capture session id), the rollout context set to the trial when no TRL rollout is running (the env server), and a
+  hook on every `TrialEvent` that writes a `tev` record and moves the sandbox to its next phase.
+- `huggingface_hub` `Sandbox.run`: the server-side `duration_ms` that Harbor drops, as `in_ms` on the exec.
+- Model calls, through public interfaces only: the capture proxy is an ASGI app, so `Starlette.__call__` notes the
+  hash of the bearer token of an incoming model call (OpenEnv makes the capture session id the agent's API key), and
+  `httpx.AsyncClient.send` writes one `preq` per POST that task sends to the engine (one per attempt).
+- `harbor_env.harness.HarborSession.wait_for_completion` (rollout child): one `ext` record joining the TRL rollout to
+  the trial (`trial` is null and `err` is "transport" when the server call failed) and one `session` phase record.
+
+Privacy (bundles get published): trial, task and image names and session ids are 8-hex hashes; programs are the
+base name of a command's first word; no command text, arguments, output, environment or provider id is recorded.
+
+Every wrapper runs the wrapped call exactly once with its own arguments, return value and exceptions; the
+bookkeeping sits in try/except and only bumps a counter.
+
+Seams for the in-box kit (WP2b fills them; here they install nothing): `kit_install` (one exec right after a
+successful `start`), `kit_env` (extra env for an exec), `kit_pull` (a pull before the original `stop`).
+"""
+
+import asyncio
+import atexit
+import contextvars
+import functools
+import hashlib
+import importlib.util
+import itertools
+import json
+import os
+import re
+import shlex
+import sys
+import threading
+import time
+
+from . import auto
+from . import tools as T
+from .compat import MODEL_ROUTES, SANDBOX_ENV_METHODS, SANDBOX_MODULES, resolves
+
+
+# the phase a trial's calls get after each of its events (start and stop are always "start" and "teardown")
+EVENT_PHASE = {"environment-start": "setup", "agent-start": "agent", "agent-end": "download", "verification-start": "grade",
+               "end": "teardown"}  # fmt: skip
+PY_AGENTS = ("mini-swe-agent",)  # for WP2b: agents verified to be Python and to start their tools with subprocess
+COUNT_PERIOD_S = 2.0
+
+# True during a trial's agent phase (set by the AGENT_START hook in the trial's own task): kit_env reads it
+agent_phase: contextvars.ContextVar = contextvars.ContextVar("agprof_sbx_agent_phase", default=False)
+_hub_ms: contextvars.ContextVar = contextvars.ContextVar("agprof_sbx_hub_ms", default=None)  # [duration_ms] of an exec
+# hash of the capture session (the bearer token) of the model call the capture proxy is serving in this task
+_cap: contextvars.ContextVar = contextvars.ContextVar("agprof_sbx_cap", default=None)
+
+_STATE = None
+_SB = itertools.count()
+
+
+def h8(v):
+    """8-hex hash of a name or id; None for none."""
+    if v is None or v == "":
+        return None
+    return hashlib.sha256(str(v).encode()).hexdigest()[:8]
+
+
+class _State:
+    def __init__(self, out):
+        self.out = out  # env server: the capture directory its log goes into (OUT/ext/envsrv-<pid>.jsonl)
+        self.status = {}
+        self.counts = {"sandboxes": 0, "calls": 0, "trials": 0, "events": 0, "preq": 0, "sessions": 0, "hook_errors": 0}
+        self.undo = []  # (class, attribute, original, ours)
+        self.boxes = {}  # trial hash -> its sandboxes
+        self.trials = {}  # trial hash -> {"agent": name, "installed": bool} (WP2b decides on env injection with it)
+        self.loops = set()  # event loops with a lag heartbeat (env server)
+        self.finder = None
+        self.lock = threading.Lock()
+
+
+def _active():
+    return _STATE is not None and T._LOG is not None
+
+
+def _err():
+    try:
+        _STATE.counts["hook_errors"] += 1
+        T._LOG.errors += 1
+    except Exception:
+        pass
+
+
+def _rec(kind, **fields):
+    log = T._LOG
+    if log is not None:
+        log.rec(kind, **fields)
+
+
+# ------------------------------------------------------------------------------------------------- names
+_SEP = re.compile(r"^[;&|()\n]+$")
+_REDIRECT = re.compile(r"^\d*[<>]+&?$|^&>+$")
+_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_KEYWORDS = {"if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "!", "{", "}", "time"}
+# Commands that set up for the one that matters. The first command that is none of these names the exec; else the
+# first small utility; else the first shell builtin.
+_UTILS = {"[", "[[", "test", "echo", "printf", "mkdir", "chmod", "chown", "sleep", "command", "env", "exec", "timeout", "nohup"}
+_BUILTINS = {"set", "cd", "export", "source", ".", "true", "false", ":", "eval", "unset", "ulimit", "umask", "trap", "local",
+             "exit", "return", "shopt", "alias", "type", "hash"}  # fmt: skip
+_PROGRAM = re.compile(r"[A-Za-z0-9._+-]{1,32}")
+
+
+def program(command):
+    """The program a command string runs, as a base name: the first word of the first simple command that is not
+    setup (`set -o pipefail`, `cd`, `export`, an `if [ ... ]` test, an assignment), else the first word at all.
+    Never the arguments. A name that is not a plain file name (a variable, a quoted string) is '?'."""
+    try:
+        lex = shlex.shlex(str(command), posix=True, punctuation_chars=";&|()<>")
+        lex.whitespace_split = True
+        toks = list(lex)
+    except ValueError:  # unbalanced quotes
+        toks = str(command).split()
+    found, at_start, skip_next = {}, True, False
+    for tok in toks:
+        if skip_next:
+            skip_next = False
+            continue
+        if _SEP.match(tok):
+            at_start = True
+            continue
+        if _REDIRECT.match(tok):
+            skip_next = True
+            continue
+        if not at_start or tok in _KEYWORDS or _ASSIGN.match(tok) or tok.startswith("-"):
+            continue
+        word = os.path.basename(tok.rstrip("/")) or tok
+        at_start = False
+        tier = 1 if word in _UTILS else 2 if word in _BUILTINS else 0
+        if tier == 0:
+            return word if _PROGRAM.fullmatch(word) else "?"
+        found.setdefault(tier, word)
+    word = found.get(1) or found.get(2)
+    return "sh" if word is None else word if _PROGRAM.fullmatch(word) else "?"
+
+
+def _label(v, limit=80):
+    """A code name (agent, backend) kept as text when it looks like one."""
+    s = str(getattr(v, "value", v) or "")[:limit]
+    return s if re.fullmatch(r"[A-Za-z0-9._:+/-]{1,80}", s) else None
+
+
+# --------------------------------------------------------------------------------------- post-import hooks
+class _Loader:
+    """The module's own loader; runs the patches for the module once it has executed."""
+
+    def __init__(self, loader, name):
+        self._loader, self._name = loader, name
+
+    def create_module(self, spec):
+        return self._loader.create_module(spec)
+
+    def exec_module(self, module):
+        self._loader.exec_module(module)
+        _on_import(self._name, module)
+
+    def __getattr__(self, attr):  # get_source, get_resource_reader, is_package, ...
+        return getattr(self._loader, attr)
+
+
+class _Finder:
+    def __init__(self):
+        self.busy = set()
+
+    def find_spec(self, name, path=None, target=None):
+        if name not in SANDBOX_MODULES or name in self.busy:
+            return None
+        self.busy.add(name)
+        try:
+            spec = importlib.util.find_spec(name)
+        except Exception:
+            spec = None
+        finally:
+            self.busy.discard(name)
+        if spec is None or spec.loader is None or not hasattr(spec.loader, "exec_module"):
+            return None
+        spec.loader = _Loader(spec.loader, name)
+        return spec
+
+
+def _on_import(name, module):
+    st = _STATE
+    if st is None:
+        return
+    for comp, paths in SANDBOX_MODULES[name].items():
+        try:
+            missing = [p for p in paths if not resolves(module, p)]
+            if missing:
+                st.status[comp] = "off: missing " + ", ".join(missing)
+                continue
+            _PATCH[comp](module)
+            st.status[comp] = "ok"
+        except Exception as e:  # noqa: BLE001
+            st.status[comp] = f"off: {e!r}"
+    if st.out is not None and name.startswith(("harbor", "openenv")):
+        try:
+            _open_server_log(st)
+        except Exception as e:  # noqa: BLE001
+            st.status["server_log"] = f"off: {e!r}"
+
+
+def _replace(cls, attr, new):
+    old = vars(cls)[attr]
+    setattr(cls, attr, new)
+    _STATE.undo.append((cls, attr, old, new))
+    return old
+
+
+def install(out=None):
+    """Arm the post-import hooks (and patch what is already imported). `out`: the env server's capture directory;
+    its log `OUT/ext/envsrv-<pid>.jsonl` is opened when Harbor or OpenEnv is first imported, so a Python process of
+    the wrapped command that never imports them writes nothing."""
+    global _STATE
+    if _STATE is not None:
+        return _STATE
+    _STATE = st = _State(out)
+    st.finder = _Finder()
+    sys.meta_path.insert(0, st.finder)
+    for name in SANDBOX_MODULES:
+        mod = sys.modules.get(name)
+        if mod is not None:
+            _on_import(name, mod)
+    return st
+
+
+def restore():
+    """Take the hooks out and put back every class attribute that is still ours. Wrapped environment objects keep
+    their wrappers, which pass straight through from now on."""
+    global _STATE
+    st = _STATE
+    if st is None:
+        return None
+    _STATE = None
+    try:
+        sys.meta_path.remove(st.finder)
+    except ValueError:
+        pass
+    for cls, attr, old, new in reversed(st.undo):
+        try:
+            if vars(cls).get(attr) is new:
+                setattr(cls, attr, old)
+        except Exception:
+            pass
+    return st
+
+
+def summary():
+    st = _STATE
+    if st is None:
+        return None
+    return {"status": dict(st.status), "counts": dict(st.counts)}
+
+
+# ---------------------------------------------------------------------------------------------- env server
+def _open_server_log(st):
+    if T._LOG is not None:
+        return
+    from .spanlog import SpanLog
+
+    log = SpanLog(os.path.join(st.out, "ext"), f"envsrv-{os.getpid()}")
+    T._activate(log)
+    auto.install(("threads", "waits", "lag", "sandbox"))
+    caps = {}
+    for var in ("MAX_CONCURRENT_ENVS", "OPENENV_HARBOR_MAX_SANDBOX_STARTS"):
+        v = os.environ.get(var, "")
+        if v.isdigit():
+            caps[var] = int(v)
+    log.rec("sbsrv", t=time.time(), caps=caps)
+
+    def counts():
+        while T._LOG is log and not log._closed:
+            time.sleep(COUNT_PERIOD_S)
+            summ = auto.summary()
+            if summ is not None:
+                log.rec("auto", **summ)
+
+    def close():
+        summ = auto.summary()
+        if summ is not None:
+            log.rec("auto", **summ)
+        log.close()
+
+    threading.Thread(target=counts, daemon=True, name="agprof-sbx-counts").start()
+    atexit.register(close)
+
+
+def _heartbeat(st):
+    """The env server's event-loop lag (the rollout child starts its own heartbeat in the loop's setup)."""
+    if st.out is None:
+        return
+    loop = asyncio.get_running_loop()
+    with st.lock:
+        if loop in st.loops:
+            return
+        st.loops.add(loop)
+    contextvars.Context().run(asyncio.ensure_future, auto.heartbeat())  # in an empty context: it belongs to no trial
+
+
+# ------------------------------------------------------------------------------------------------ sandboxes
+class Box:
+    """One sandbox (one environment object)."""
+
+    __slots__ = ("sb", "trial", "role", "phase", "t_ask", "t_up", "t_ready", "t_down0", "n_exec", "in_state", "in_bytes",
+                 "closed", "kit")  # fmt: skip
+
+    def __init__(self, sb, trial, role):
+        self.sb, self.trial, self.role = sb, trial, role
+        self.phase = "grade" if role.startswith("verifier") else "setup" if trial else "exec"
+        self.t_ask = self.t_up = self.t_ready = self.t_down0 = None
+        self.n_exec = self.in_bytes = 0
+        self.in_state = "not-installed:no kit"
+        self.closed = False
+        self.kit = None  # WP2b: the in-box kit's state ($D, offsets, puller task)
+
+
+async def kit_install(env, box):
+    """Seam (WP2b): one install exec as root right after `start` returned, which writes the in-box kit and starts its
+    poller, then the puller task. WP1 installs nothing: the sandbox keeps `in_state = "not-installed:no kit"`."""
+
+
+def kit_env(box):
+    """Seam (WP2b): extra environment variables for an exec (`BASH_ENV`, `AGPROF_D`, `PYTHONPATH`), or None. Only
+    while `agent_phase` is set and the trial's agent runs inside the sandbox; never on setup or verifier execs."""
+    return None
+
+
+async def kit_pull(env, box, final):
+    """Seam (WP2b): one pull exec of the kit's new bytes; `final` before the original `stop`."""
+
+
+def adopt(env):
+    """Number an environment and wrap its methods. Its `session_id` is `<trial name>__env` (or
+    `<trial name>__verifier__<step>` for a separate verifier), which ties the sandbox to its trial."""
+    st = _STATE
+    if st is None or vars(env).get("_agprof_box") is not None:
+        return None
+    sid = str(getattr(env, "session_id", "") or "")
+    trial_name, sep, role = sid.partition("__")
+    box = Box(next(_SB), h8(trial_name) if sep else None, role or "env")
+    env.__dict__["_agprof_box"] = box
+    for meth in SANDBOX_ENV_METHODS:
+        orig = getattr(env, meth, None)
+        if callable(orig):
+            setattr(env, meth, _WRAP.get(meth, _wrap_call)(env, box, meth, orig))
+    if box.trial is not None:
+        with st.lock:
+            st.boxes.setdefault(box.trial, []).append(box)
+    st.counts["sandboxes"] += 1
+    try:
+        backend = _label(env.type())
+    except Exception:
+        backend = None
+    image = getattr(getattr(env, "task_env_config", None), "docker_image", None)
+    _rec("sbx0", sb=box.sb, trial=box.trial, role=_label(box.role, 40), backend=backend, image=h8(image), t=time.time())
+    return box
+
+
+def _write(name, tq, t0, t1, ok, attrs, box):
+    ctx = auto._ctx()
+    ro = ctx[0] if ctx[0] is not None else box.trial
+    _rec("tool", name=name, tq=tq, t0=t0, t1=t1, ok=bool(ok), ro=ro, g=ctx[1], turn=ctx[2], sub=ctx[3], a=attrs)
+
+
+async def _timed(box, name, phase, orig, a, kw, tq=None):
+    """Run one environment call and write its record."""
+    t0 = time.time()
+    cell = [None]
+    marker = T.new_cover(name)
+    tok_ms, tok_cov = _hub_ms.set(cell), T.cover.set(marker)  # thread-layer records inside are details of this call
+    ok, rc, err = False, None, None
+    try:
+        out = await orig(*a, **kw)
+        rc = getattr(out, "return_code", None)
+        ok = rc is None or rc == 0
+        return out
+    except BaseException as e:
+        err = type(e).__name__
+        raise
+    finally:
+        try:
+            T.cover.reset(tok_cov)
+            _hub_ms.reset(tok_ms)
+            t1 = time.time()
+            attrs = {"src": "sandbox", "phase": phase, "sb": box.sb}
+            if rc is not None:
+                attrs["rc"] = rc
+            if cell[0] is not None:
+                attrs["in_ms"] = cell[0]
+            if err is not None:
+                attrs["error"] = err
+            if phase not in ("start", "teardown") and box.t_up is not None and box.t_ready is None and err is None:
+                box.t_ready = t1  # the first call that answered after the start
+            _STATE.counts["calls"] += 1
+            _write(name, tq if tq is not None else t0, t0, t1, ok, T.cover_attrs(marker, attrs), box)
+        except Exception:
+            _err()
+
+
+def _wrap_call(env, box, meth, orig):
+    async def call(*a, **kw):
+        if not _active():
+            return await orig(*a, **kw)
+        return await _timed(box, meth, box.phase, orig, a, kw)
+
+    return functools.update_wrapper(call, orig)
+
+
+def _wrap_exec(env, box, meth, orig):
+    async def exec(*a, **kw):
+        if not _active():
+            return await orig(*a, **kw)
+        name = "exec ?"
+        try:
+            box.n_exec += 1
+            name = "exec " + program(a[0] if a else kw.get("command", ""))
+            extra = kit_env(box)
+            if extra:  # WP2b: merged over the caller's own env for this exec
+                if len(a) >= 3:
+                    a = (a[0], a[1], {**(a[2] or {}), **extra}, *a[3:])
+                else:
+                    kw["env"] = {**(kw.get("env") or {}), **extra}
+        except Exception:
+            _err()
+        return await _timed(box, name, box.phase, orig, a, kw)
+
+    return functools.update_wrapper(exec, orig)
+
+
+def _wrap_start(env, box, meth, orig):
+    async def start(*a, **kw):
+        if not _active():
+            return await orig(*a, **kw)
+        t0 = time.time()
+        # asked when the trial said ENVIRONMENT_START: a start-slot wait (OpenEnv's supervisor) is waiting time
+        tq = box.t_ask if box.t_ask is not None and box.t_ask <= t0 else t0
+        if box.t_ask is None:
+            box.t_ask = t0
+        out = await _timed(box, "start", "start", orig, a, kw, tq=tq)
+        box.t_up = time.time()
+        try:
+            await kit_install(env, box)
+        except Exception:
+            _err()
+        return out
+
+    return functools.update_wrapper(start, orig)
+
+
+def _wrap_stop(env, box, meth, orig):
+    async def stop(*a, **kw):
+        if not _active():
+            return await orig(*a, **kw)
+        box.t_down0 = time.time()
+        try:
+            await kit_pull(env, box, True)
+        except Exception:
+            _err()
+        ok, err = False, None
+        try:
+            out = await _timed(box, "stop", "teardown", orig, a, kw, tq=box.t_down0)
+            ok = True
+            return out
+        except BaseException as e:
+            err = type(e).__name__
+            raise
+        finally:
+            try:
+                if not box.closed:
+                    box.closed = True
+                    _rec("sbx", sb=box.sb, trial=box.trial, t_ask=box.t_ask, t_up=box.t_up, t_ready=box.t_ready,
+                         t_down0=box.t_down0, t_down1=time.time(), ok=ok, err=err, n_exec=box.n_exec,
+                         in_state=box.in_state, in_bytes=box.in_bytes)  # fmt: skip
+            except Exception:
+                _err()
+
+    return functools.update_wrapper(stop, orig)
+
+
+_WRAP = {"exec": _wrap_exec, "start": _wrap_start, "stop": _wrap_stop}
+
+
+# ----------------------------------------------------------------------------------------------- patches
+def _patch_factory(mod):
+    cls = mod.EnvironmentFactory
+    func = vars(cls)["create_environment_from_config"].__func__
+
+    def create_environment_from_config(klass, *a, **kw):
+        env = func(klass, *a, **kw)
+        if _STATE is not None:
+            try:
+                adopt(env)
+            except Exception:
+                _err()
+        return env
+
+    functools.update_wrapper(create_environment_from_config, func)
+    _replace(cls, "create_environment_from_config", classmethod(create_environment_from_config))
+
+
+async def _on_event(th, ev, trial, event):
+    st = _STATE
+    if st is None:
+        return
+    try:
+        t = time.time()
+        if ev == "environment-start":
+            # the public route to the environment, for one the factory hook did not see (adopt is idempotent)
+            env = getattr(trial, "agent_environment", None)
+            if env is not None:
+                adopt(env)
+        st.counts["events"] += 1
+        _rec("tev", ev=ev, t=t, ro=th)
+        phase = EVENT_PHASE.get(ev)
+        for box in st.boxes.get(th, ()):
+            if box.role != "env":
+                continue
+            if ev == "environment-start":
+                box.t_ask = t
+            if phase is not None:
+                box.phase = phase
+        if ev == "agent-start":
+            agent_phase.set(True)
+        elif ev == "agent-end":
+            agent_phase.set(False)
+        if ev in ("end", "cancel"):
+            with st.lock:
+                st.boxes.pop(th, None)
+                st.trials.pop(th, None)
+    except Exception:
+        _err()
+
+
+def _trial_begin(st, trial):
+    from harbor.trial.hooks import TrialEvent
+
+    th = h8(trial.config.trial_name)
+    for ev in TrialEvent:
+        trial.add_hook(ev, functools.partial(_on_event, th, ev.value, trial))
+    agent = trial.config.agent
+    values = [*(agent.env or {}).values(), *(agent.kwargs or {}).values()]
+    keys = sorted({h8(v) for v in values if isinstance(v, str) and v})
+    installed = False
+    try:
+        from harbor.agents.installed.base import BaseInstalledAgent
+
+        installed = isinstance(getattr(trial, "agent", None), BaseInstalledAgent)
+    except Exception:
+        pass
+    ro = T.rollout_of.get()
+    st.trials[th] = {"agent": _label(agent.name), "installed": installed}
+    st.counts["trials"] += 1
+    _rec("trial", trial=th, task=h8(trial.task.name), agent=_label(agent.name), installed=installed, keys=keys, ro=ro, t=time.time())
+    _heartbeat(st)
+    # the env server: records of this trial's task (its environment calls, thread calls) carry the trial
+    return T.rollout_of.set(th) if ro is None else None
+
+
+def _patch_trial(mod):
+    cls = mod.Trial
+    orig = vars(cls)["run"]
+
+    async def run(self, *a, **kw):
+        st = _STATE
+        if st is None or T._LOG is None:
+            return await orig(self, *a, **kw)
+        tok = None
+        try:
+            tok = _trial_begin(st, self)
+        except Exception:
+            _err()
+        try:
+            return await orig(self, *a, **kw)
+        finally:
+            if tok is not None:
+                try:
+                    T.rollout_of.reset(tok)
+                except Exception:
+                    _err()
+
+    _replace(cls, "run", functools.update_wrapper(run, orig))
+
+
+def _patch_hub(mod):
+    cls = mod.Sandbox
+    orig = vars(cls)["run"]
+
+    def run(self, *a, **kw):
+        out = orig(self, *a, **kw)
+        cell = _hub_ms.get()
+        if cell is not None:
+            try:
+                ms = getattr(out, "duration_ms", None)
+                if isinstance(ms, (int, float)):
+                    cell[0] = ms
+            except Exception:
+                _err()
+        return out
+
+    _replace(cls, "run", functools.update_wrapper(run, orig))
+
+
+def _bearer(headers):
+    """The API key a request carries (`Authorization: Bearer`, `x-api-key`, `x-goog-api-key`): every agent SDK
+    sends its key in one of these, and the capture proxy hands each rollout its session id as that key."""
+    for k, v in headers:
+        k = k.lower()
+        if k == b"authorization" and v[:7].lower() == b"bearer ":
+            return v[7:].strip().decode("latin-1")
+        if k in (b"x-api-key", b"x-goog-api-key"):
+            return v.strip().decode("latin-1")
+    return None
+
+
+def _patch_asgi(mod):
+    cls = mod.Starlette
+    orig = vars(cls)["__call__"]
+
+    async def __call__(self, scope, receive, send):
+        # an incoming model call to the capture proxy: the engine call it makes in this task is that session's
+        if _STATE is not None and scope.get("type") == "http" and str(scope.get("path", "")).endswith(MODEL_ROUTES):
+            try:
+                _cap.set(h8(_bearer(scope.get("headers") or ())))
+            except Exception:
+                _err()
+        return await orig(self, scope, receive, send)
+
+    _replace(cls, "__call__", functools.update_wrapper(__call__, orig))
+
+
+def _usage(resp):
+    try:
+        if "json" not in resp.headers.get("content-type", ""):
+            return {}
+        return json.loads(resp.content).get("usage") or {}
+    except Exception:
+        return {}
+
+
+def _patch_httpx(mod):
+    cls = mod.AsyncClient
+    orig = vars(cls)["send"]
+
+    async def send(self, request, *a, **kw):
+        cap = _cap.get()
+        if cap is None or not _active() or request.method != "POST":
+            return await orig(self, request, *a, **kw)
+        t0, resp, status = time.time(), None, None
+        try:
+            resp = await orig(self, request, *a, **kw)
+            status = resp.status_code
+            return resp
+        except BaseException as e:
+            status = type(e).__name__
+            raise
+        finally:
+            try:
+                usage = _usage(resp) if resp is not None and status == 200 else {}
+                _STATE.counts["preq"] += 1
+                _rec("preq", cap=cap, t0=t0, t1=time.time(), p=usage.get("prompt_tokens", usage.get("input_tokens")),
+                     c=usage.get("completion_tokens", usage.get("output_tokens")), st=status, ro=T.rollout_of.get())  # fmt: skip
+            except Exception:
+                _err()
+
+    _replace(cls, "send", functools.update_wrapper(send, orig))
+
+
+def _patch_session(mod):
+    cls = mod.HarborSession
+    orig = vars(cls)["wait_for_completion"]
+
+    def wait_for_completion(self, *a, **kw):
+        if not _active():
+            return orig(self, *a, **kw)
+        t0, err, ctx = time.time(), None, (None, None, None, None)
+        try:
+            ctx = auto._ctx()
+        except Exception:
+            _err()
+        try:
+            return orig(self, *a, **kw)
+        except BaseException as e:
+            err = type(e).__name__
+            raise
+        finally:
+            try:
+                t1, res = time.time(), getattr(self, "result", None)
+                if res is None:  # the server call failed: no trial name, no session id
+                    trial = cap = None
+                    ok, err = False, err or "transport"
+                else:
+                    trial, cap, ok = h8(res.trial_name), h8(res.session_id), bool(res.ok)
+                    err = err or (None if ok else _label(res.exception_type, 60) or "not ok")
+                _STATE.counts["sessions"] += 1
+                _rec("ext", ro=ctx[0], trial=trial, cap=cap, ok=ok, err=err, t0=t0, t1=t1)
+                attrs = {"src": "sandbox", "phase": "session"}
+                if err is not None:
+                    attrs["error"] = err
+                outer = getattr(auto._TL, "call", None)
+                if outer:  # TRL runs the session in a thread call, whose record already counts this time
+                    attrs["nested"], attrs["tool"] = 1, outer
+                _rec("tool", name="openenv session", tq=t0, t0=t0, t1=t1, ok=ok, ro=ctx[0], g=ctx[1], turn=ctx[2], sub=ctx[3], a=attrs)
+            except Exception:
+                _err()
+
+    _replace(cls, "wait_for_completion", functools.update_wrapper(wait_for_completion, orig))
+
+
+_PATCH = {"factory": _patch_factory, "trial": _patch_trial, "trial_events": lambda mod: None, "hub": _patch_hub,
+          "proxy_in": _patch_asgi, "model_http": _patch_httpx, "session": _patch_session}  # fmt: skip

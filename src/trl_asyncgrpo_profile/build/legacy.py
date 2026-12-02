@@ -148,16 +148,19 @@ def build_run(RAW, NAME, warmup_steps=5):
     spans_raw += [r for r in rollout if r["k"] == "span"]
     r0 = trainer.get("trainer_r0", [])
     r0_spans = [r for r in r0 if r["k"] == "span"]
-    if not r0_spans:
+    from .sandbox import build_sandbox, ext_window
+
+    ext_only = ext_window(RAW) if not r0_spans else None  # an env server profiled alone: its records are the run
+    if not r0_spans and ext_only is None:
         raise BuildError(f"{RAW}: no span from trainer rank 0 (trainer_r0.jsonl is missing or empty), so there is no run to build. "
                          "The capture was probably interrupted before the first training step.")  # fmt: skip
     # a part of the build that fails is left out of the bundle and named here (it ends up in the manifest's
     # capture.build_problems); the rest of the run is still built
     problems = {}
     step_spans = sorted((r for r in r0_spans if r["name"] == "step"), key=lambda r: r["step"])
-    first = min(r["t0"] for r in r0_spans)
+    first = min(r["t0"] for r in r0_spans) if r0_spans else ext_only[0]
     T0 = first - 1.0
-    last_step_end = step_spans[-1]["t1"] if step_spans else max(r["t1"] for r in r0_spans)
+    last_step_end = step_spans[-1]["t1"] if step_spans else max(r["t1"] for r in r0_spans) if r0_spans else ext_only[1]
     END = last_step_end + 1.0
     DUR = END - T0
 
@@ -555,14 +558,32 @@ def build_run(RAW, NAME, warmup_steps=5):
     auto_summ = next((r for r in reversed(rollout) if r["k"] == "auto"), None)
     waits, http_errors, http_summ, tools, rollouts, tool_series, tool_summ, task_samples = [None] * 8
     task_waits, park_series, task_wait_summ = None, None, None
+    # sandboxes, trials and model calls (rollout.jsonl and ext/*.jsonl): their rows join the tool tables
+    sbx, tool_rollout, tool_done = None, rollout, done
+    try:
+        sbx = build_sandbox(RAW, rollout, done, T0, END, ts)
+        if sbx is not None:
+            tool_rollout, tool_done = sbx["rollout"], sbx["req_done"]
+            if sbx["series"]:
+                series["sandbox"] = sbx["series"]
+    except Exception as e:  # noqa: BLE001
+        problems["sandbox"] = repr(e)
+        sbx = None
     try:
         task_samples = build_task_samples(rollout, T0, END)
         task_waits, park_series, task_wait_summ = build_task_waits(rollout, done, T0, END, ts)
         waits = build_waits(rollout, T0, END)
         http_errors, http_summ = build_http_errors(rollout, T0, END)
-        tools, rollouts, tool_series, tool_summ = build_tools(rollout, done, T0, END, ts)
+        tools, rollouts, tool_series, tool_summ = build_tools(tool_rollout, tool_done, T0, END, ts)
     except Exception as e:  # noqa: BLE001
         problems["tools"] = repr(e)
+    sandboxes = None
+    if sbx is not None:
+        try:
+            sbx["annotate"](rollouts)
+            sandboxes = sbx["sandboxes"]
+        except Exception as e:  # noqa: BLE001
+            problems["sandbox"] = repr(e)
     if tool_series:
         series["tools"] = tool_series
     if park_series:
@@ -974,7 +995,7 @@ def build_run(RAW, NAME, warmup_steps=5):
     meta["host"] = {k: job.get(k) for k in ("cpus", "mem_mb", "ngpu", "api_servers")}
 
     meta["tool_frames"] = tool_frames
-    run = {"build_problems": problems, "task_samples": task_samples, "task_waits": task_waits, "waits": waits, "http_errors": http_errors, "tools": tools, "rollouts": rollouts, "meta": meta, "health_probes": health_probes, "health_probes_keepalive": health_probes_keepalive, "spans": spans, "requests": requests, "steps": steps, "series": series, "flames": flames, "kernels": kernels}
+    run = {"build_problems": problems, "sandboxes": sandboxes, "task_samples": task_samples, "task_waits": task_waits, "waits": waits, "http_errors": http_errors, "tools": tools, "rollouts": rollouts, "meta": meta, "health_probes": health_probes, "health_probes_keepalive": health_probes_keepalive, "spans": spans, "requests": requests, "steps": steps, "series": series, "flames": flames, "kernels": kernels}
 
     # ---------------------------------------------------------------------------------------------------------------------
     # Summary
@@ -1056,6 +1077,8 @@ def build_run(RAW, NAME, warmup_steps=5):
         summ["loop_lag_s"] = {"max": max(lags, default=None), "p99": sorted(lags)[int(0.99 * (len(lags) - 1))] if lags else None}
     if tool_summ:
         summ["tools"] = tool_summ
+    if sbx is not None:
+        summ["sandbox"] = sbx["summary"]
     meta["summary"] = summ
 
     if cap:

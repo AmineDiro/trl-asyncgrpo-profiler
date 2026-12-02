@@ -100,6 +100,7 @@ The figures are generated in the viewer's dark theme from a real bundle by `sbat
 | [docs/GUIDE.md](docs/GUIDE.md) | How to read a profile, section by section, with a glossary |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | What has to be fixed before wider use, what comes next, a map of the code |
 | [docs/DESIGN.md](docs/DESIGN.md) | Goals, the three parts (capture, bundle, viewer), what is measured, milestones |
+| [docs/SANDBOX.md](docs/SANDBOX.md) | Sandboxed rollouts (Harbor, OpenEnv, HF Sandboxes): `agprof exec --out` on the env server, `agprof sandbox`, what is recorded, the hook points |
 | [docs/TOOLS.md](docs/TOOLS.md) | Tool calls: what is recorded automatically in the rollout worker (stock tool calls, thread-pool calls, waits on asyncio primitives, event-loop lag, by default), `tool_span` for detail, what the profile shows |
 | [docs/HOOKS.md](docs/HOOKS.md) | How the context attaches to a trainer, every hook point in TRL, what happens when TRL changes |
 | [docs/FORMAT.md](docs/FORMAT.md) | The capture directory and the `.agprof` bundle |

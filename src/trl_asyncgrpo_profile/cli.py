@@ -36,6 +36,10 @@ Share and annotate
 Capture (in the training environment)
   agprof exec -- COMMAND                 start vLLM so its CPU stacks can be sampled
                                            agprof exec -- vllm serve MODEL --port 8000
+  agprof exec --out DIR -- COMMAND       also record an env server's sandboxes into the capture DIR
+                                           agprof exec --out profiles/my-run -- openenv harbor serve ...
+  agprof sandbox CAPTURE_DIR [TRIAL]     a trial's sandbox timeline: phases, commands, model calls
+                                           agprof sandbox profiles/my-run
   agprof build CAPTURE_DIR               capture directory -> .agprof (profile() does this itself)
                                            agprof build profiles/my-run
 
@@ -71,10 +75,24 @@ def cmd_exec(args):
     if not cmd:
         _fail("usage: agprof exec -- COMMAND [ARGS...]   e.g. agprof exec -- vllm serve MODEL --port 8000")
     os.environ["PYTHONPATH"] = INJECT + (os.pathsep + os.environ["PYTHONPATH"] if os.environ.get("PYTHONPATH") else "")
+    if args.out:
+        os.makedirs(os.path.join(args.out, "ext"), exist_ok=True)
+        os.environ["AGPROF_OUT"] = os.path.abspath(args.out)
     try:
         os.execvp(cmd[0], cmd)
     except FileNotFoundError:
         _fail(f"{cmd[0]}: command not found")
+
+
+# -------------------------------------------------------------------------------------------------------------- sandbox
+def cmd_sandbox(args):
+    from .build.sandbox import timeline_text
+
+    if not os.path.isdir(args.capture_dir):
+        _fail(f"{args.capture_dir}: not a capture directory")
+    text, ok = timeline_text(args.capture_dir, args.trial)
+    print(text)
+    return 0 if ok else 2
 
 
 # ---------------------------------------------------------------------------------------------------------------- build
@@ -409,9 +427,20 @@ def parser():
     p.add_argument("--show", action="store_true", help="print the bundle's findings and change nothing")
 
     p = add("exec", cmd_exec, "run a command so py-spy can attach to its Python processes",
-            "example:\n  agprof exec -- vllm serve MODEL --port 8000\n\nOnly adds a directory to PYTHONPATH and runs the command. "
-            "Use it to start vLLM when you\nprofile with pyspy=Steps(...); without it everything else is still captured.")  # fmt: skip
+            "examples:\n  agprof exec -- vllm serve MODEL --port 8000\n"
+            "  agprof exec --out profiles/my-run -- openenv harbor serve --dataset D --port 8200 ...\n\n"
+            "Adds a directory to PYTHONPATH and runs the command. Use it to start vLLM when you\nprofile with pyspy=Steps(...); "
+            "without it everything else is still captured.\nWith --out, a Harbor/OpenEnv env server also records its sandboxes, trials and model calls\n"
+            "into DIR/ext/ (give it the directory profile() writes to, so one build has both).")  # fmt: skip
+    p.add_argument("--out", metavar="DIR", help="capture directory to record an env server's sandboxes into")
     p.add_argument("cmd", nargs=argparse.REMAINDER, metavar="-- COMMAND")
+
+    p = add("sandbox", cmd_sandbox, "print the sandbox timeline of one trial from a capture directory",
+            "examples:\n  agprof sandbox profiles/my-run            the trials, then the first one in detail\n"
+            "  agprof sandbox profiles/my-run 1a2b      the trial whose hash starts with 1a2b (or its number)\n\n"
+            "Phases, every command with its wall time and exit code, model calls, and the level\nreached for each sandbox.")  # fmt: skip
+    p.add_argument("capture_dir", metavar="CAPTURE_DIR")
+    p.add_argument("trial", nargs="?", metavar="TRIAL", help="trial hash (a prefix is enough) or its number in the list")
 
     p = add("build", cmd_build, "turn a capture directory into a .agprof bundle",
             "example:\n  agprof build profiles/my-run\n\nprofile() runs this when training ends. Run it by hand on a capture "
