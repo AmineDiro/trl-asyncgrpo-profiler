@@ -113,7 +113,7 @@ Without `agprof exec`, everything else still works and the vLLM flames show "not
 
 ### Layers
 
-`auto=True` turns on `threads`, `waits` and `lag`: the layers that have run under TRL (one text-to-SQL run with a custom loop). `http`, `subprocess` and `wrap` have only run in the unit tests, so they are opt-in by name: `auto=["threads", "waits", "lag", "http"]`. `tasks` has run under TRL once (a multi-agent run) and is opt-in too. `auto=False` turns everything off. An unknown layer name raises.
+`auto=True` turns on `threads`, `waits` and `lag`: the layers that have run under TRL (one text-to-SQL run with a custom loop), and `sandbox`, which does nothing unless Harbor, OpenEnv or `harbor_env` is imported ([SANDBOX.md](SANDBOX.md)). `http`, `subprocess` and `wrap` have only run in the unit tests, so they are opt-in by name: `auto=["threads", "waits", "lag", "http"]`. `tasks` has run under TRL once (a multi-agent run) and is opt-in too. `auto=False` turns everything off. An unknown layer name raises.
 
 | Layer | Default | What is patched | What it records |
 |---|---|---|---|
@@ -125,6 +125,7 @@ Without `agprof exec`, everything else still works and the vLLM flames show "not
 | `subprocess` | off | `asyncio.create_subprocess_exec/shell` (the attributes of the `asyncio` package) | one tool record per subprocess, from just before it is started until it exits, with its return code |
 | `tasks` | off | a sampler task started in `setup()` (Python 3.12 or newer: it reads `Task.get_context`) | one `tasks` record a second: for every asyncio task that belongs to a running rollout, `generating` when it is inside a generation request, else the innermost frame of its coroutine chain that is not library code (standard library, installed packages), as `Board.idle (team.py:207)`. It sees what no patch can: a task parked on a future, an event, a sleep, or the result of another task. It sees nothing shorter than its period and nothing that runs without awaiting. |
 | `wrap` | off | the loop's `reward_funcs` list and `environment_factories` (each environment's `reset` and `get_reward`) | one tool record per call |
+| `sandbox` | on | when imported: Harbor's environment factory and `Trial.run`, `huggingface_hub.Sandbox.run`, `HarborSession.wait_for_completion`; in an env server under `agprof exec --out`, also the capture proxy's model calls | sandbox phases, sandbox life, trial events, model calls, the rollout-to-trial join ([SANDBOX.md](SANDBOX.md)) |
 
 The patches are installed at the top of the profiled loop's `__init__`, before TRL builds its own semaphores and sessions, and removed when the loop stops or fails to build. `auto.restore()` puts back every attribute that is still the one it installed; one that another library replaced in the meantime is left alone and counted (`not_restored`). The `wrap` layer changes objects, not attributes: the wrapped reward functions and environment methods stay in place and pass straight through once the capture has ended.
 
@@ -134,7 +135,7 @@ The wrapped call runs exactly once, with its own arguments, return value and exc
 
 ### Attribution and naming
 
-Records carry the rollout, the group, the number of generation turns done so far in the rollout, and `sub`, the index of the asyncio task among the rollout's tasks (a team of agents in one rollout gets one index per agent), read from context variables in the event-loop thread at the moment of the call. Tasks copy the context when they are created and `asyncio.to_thread` copies it into the thread, so this follows `create_task` and `gather`. `loop.run_in_executor` does not copy the context into the thread; the record is still attributed, because the context is read before the hand-off, but code inside that thread sees no rollout. TRL's own tool pool is such a path: the tool wrapper runs each sync tool inside a copy of the rollout's context, so a `tool_span` inside a tool is attributed.
+Records carry the rollout, the group, the number of generation turns done so far in the rollout, and `sub`, the index of the asyncio task among the rollout's tasks (a team of agents in one rollout gets one index per agent), read from context variables in the event-loop thread at the moment of the call. Tasks copy the context when they are created and `asyncio.to_thread` copies it into the thread, so this follows `create_task` and `gather`. The `threads` layer runs each thread-pool call inside a copy of the caller's context, so code inside a `run_in_executor` thread (TRL's `harness-session` pool, for one) sees its rollout too. A call the layer does not record (no capture, or TRL's own tool pool) gets no copy. TRL's tool pool: the tool wrapper runs each sync tool inside a copy of the rollout's context, so a `tool_span` inside a tool is attributed.
 
 Names come from code. A function defined in the training script is named `__mp_main__.get_stock` (the rollout worker is a spawned process, which imports the script under that name); one from a package is `mypkg.grading.grade`. A pool is named after its semaphore: `Semaphore(3) created at train.py:36`.
 
