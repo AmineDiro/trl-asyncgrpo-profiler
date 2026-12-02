@@ -26,8 +26,10 @@ base name of a command's first word; no command text, arguments, output, environ
 Every wrapper runs the wrapped call exactly once with its own arguments, return value and exceptions; the
 bookkeeping sits in try/except and only bumps a counter.
 
-Seams for the in-box kit (WP2b fills them; here they install nothing): `kit_install` (one exec right after a
-successful `start`), `kit_env` (extra env for an exec), `kit_pull` (a pull before the original `stop`).
+The in-box kit (`sandbox_kit/`, read by `sandbox_parse`): `kit_install` runs one exec right after a successful `start`
+that writes the kit and starts its poller, then a puller task; `kit_env` adds `BASH_ENV` (and `PYTHONPATH` for a
+Python agent) to the agent-run exec only; `kit_pull` reads the new bytes every 30 s and once before the original
+`stop`. The kit's own execs go through the environment class's public `exec` and are not `tool` records.
 """
 
 import asyncio
@@ -45,7 +47,7 @@ import sys
 import threading
 import time
 
-from . import auto
+from . import auto, sandbox_parse
 from . import tools as T
 from .compat import MODEL_ROUTES, SANDBOX_ENV_METHODS, SANDBOX_MODULES, resolves
 
@@ -53,7 +55,7 @@ from .compat import MODEL_ROUTES, SANDBOX_ENV_METHODS, SANDBOX_MODULES, resolves
 # the phase a trial's calls get after each of its events (start and stop are always "start" and "teardown")
 EVENT_PHASE = {"environment-start": "setup", "agent-start": "agent", "agent-end": "download", "verification-start": "grade",
                "end": "teardown"}  # fmt: skip
-PY_AGENTS = ("mini-swe-agent",)  # for WP2b: agents verified to be Python and to start their tools with subprocess
+PY_AGENTS = ("mini-swe-agent",)  # agents verified to be Python and to start their tools with subprocess
 COUNT_PERIOD_S = 2.0
 
 # True during a trial's agent phase (set by the AGENT_START hook in the trial's own task): kit_env reads it
@@ -326,22 +328,123 @@ class Box:
         self.n_exec = self.in_bytes = 0
         self.in_state = "not-installed:no kit"
         self.closed = False
-        self.kit = None  # WP2b: the in-box kit's state ($D, offsets, puller task)
+        self.kit = None  # the in-box kit: install facts, parser state, pull lock and counters, puller task
+
+
+KIT_INSTALL_S = 5.0  # bound on the install exec (it returns in well under a second)
+KIT_PULL_S = 10.0  # bound on a pull exec; the final one must never hold up `stop` for longer
+KIT_FAILS = 3  # the puller gives up after this many failed pulls in a row (the box is gone)
+
+
+def _box_exec(env, command, timeout, **kw):
+    """The environment class's own public `exec`, not the instance wrapper: the kit's execs are not the trial's."""
+    return asyncio.wait_for(type(env).exec(env, command, timeout_sec=int(timeout), **kw), timeout)
 
 
 async def kit_install(env, box):
-    """Seam (WP2b): one install exec as root right after `start` returned, which writes the in-box kit and starts its
-    poller, then the puller task. WP1 installs nothing: the sandbox keeps `in_state = "not-installed:no kit"`."""
+    """One install exec as root right after `start` returned: writes the in-box kit and starts its poller, then the
+    puller task (a pull every `AGPROF_SANDBOX_PULL_S` seconds, default 30). Sets `box.in_state`: `full` (with the
+    sandbox's own cgroup counters), `no-cgroup`, or `not-installed:<why>`; writes one `sbkit` record."""
+    if box.role != "env" or box.trial is None:  # a separate verifier environment: nothing of the agent's runs there
+        return
+    t0, info, why = time.time(), None, None
+    try:
+        out = await _box_exec(env, sandbox_parse.install_command(tag=h8(f"{os.getpid()}-{box.sb}-{t0}")), KIT_INSTALL_S, user="root")
+        info = sandbox_parse.parse_install(out.stdout or "")
+        if info is None:
+            why = "no writable dir" if "agprof no-dir" in (out.stdout or "") else f"install exec rc={out.return_code}"
+    except asyncio.TimeoutError:
+        why = "install timed out"
+    except Exception as e:  # noqa: BLE001
+        why = f"install failed: {type(e).__name__}"
+    box.in_state = ("full" if info["cg_own"] else "no-cgroup") if info else f"not-installed:{why}"
+    facts = {k: info[k] for k in ("pidns", "in_pid1", "btime", "cg_own", "in_clk")} if info else {}
+    _rec("sbkit", sb=box.sb, trial=box.trial, t0=t0, t1=time.time(), ok=info is not None, in_state=box.in_state, **facts)
+    if info is None:
+        return
+    box.kit = {"info": info, "state": sandbox_parse.new_state(info, args=os.environ.get("AGPROF_SANDBOX_ARGS") == "1"),
+               "lock": asyncio.Lock(), "pulls": 0, "fails": 0, "done": False, "task": None}  # fmt: skip
+    box.kit["task"] = contextvars.Context().run(asyncio.ensure_future, _puller(env, box))  # belongs to no trial
+
+
+async def _puller(env, box):
+    period = float(os.environ.get("AGPROF_SANDBOX_PULL_S") or 30)
+    while not box.kit["done"] and box.kit["fails"] < KIT_FAILS:
+        await asyncio.sleep(period)
+        try:
+            await kit_pull(env, box, False)
+        except Exception:
+            _err()
 
 
 def kit_env(box):
-    """Seam (WP2b): extra environment variables for an exec (`BASH_ENV`, `AGPROF_D`, `PYTHONPATH`), or None. Only
-    while `agent_phase` is set and the trial's agent runs inside the sandbox; never on setup or verifier execs."""
-    return None
+    """Extra environment variables for an exec (`BASH_ENV`, and `PYTHONPATH` for a Python agent), or None. Only
+    while `agent_phase` is set and the trial's agent runs inside the sandbox (an installed agent, or the oracle, which
+    runs the task's solution there); never on setup or verifier execs."""
+    kit = box.kit
+    if kit is None or box.role != "env" or not agent_phase.get():
+        return None
+    tr = _STATE.trials.get(box.trial) or {}
+    if not (tr.get("installed") or tr.get("agent") == "oracle"):
+        return None
+    return sandbox_parse.agent_env(kit["info"], python=tr.get("agent") in PY_AGENTS, args=kit["state"]["args"])
+
+
+def _with_kit_env(base, extra):
+    """The exec's env with the kit's on top. The caller's own `PYTHONPATH` stays after the kit's directory (the
+    hook puts it back at once); a caller that sets its own `BASH_ENV` keeps it, and the bash hook is off."""
+    base = dict(base or {})
+    out = {**base, **extra}
+    if "PYTHONPATH" in extra and base.get("PYTHONPATH"):
+        out["PYTHONPATH"] = extra["PYTHONPATH"].split(os.pathsep, 1)[0] + os.pathsep + base["PYTHONPATH"]
+    if base.get("BASH_ENV"):
+        out["BASH_ENV"] = base["BASH_ENV"]
+    return out
 
 
 async def kit_pull(env, box, final):
-    """Seam (WP2b): one pull exec of the kit's new bytes; `final` before the original `stop`."""
+    """One pull exec of the kit's new bytes: `icmd`, `iproc`, `ires` records at once and one `sbpull`. `final` (before
+    the original `stop`) also reads the processes still running and stops the poller; it waits at most `KIT_PULL_S`.
+    A failed pull leaves the records already written and moves `in_state` to `partial:<why>` or `lost:<why>`."""
+    kit = box.kit
+    if kit is None:
+        return
+    if final and kit["task"] is not None:
+        kit["task"].cancel()
+    async with kit["lock"]:
+        if kit["done"]:
+            return
+        state, t0, recs, pull, why = kit["state"], time.time(), [], {}, None
+        try:
+            out = await _box_exec(env, sandbox_parse.pull_command(state, final), KIT_PULL_S)
+            recs, pull = sandbox_parse.parse_pull(state, out.stdout or "", final)
+            if not pull["ok"]:
+                why = f"pull cut (rc={out.return_code})"
+        except asyncio.TimeoutError:
+            why = "pull timed out"
+        except Exception as e:  # noqa: BLE001
+            why = f"pull failed: {type(e).__name__}"
+        t1 = time.time()
+        for r in recs:
+            _rec(r.pop("kind"), sb=box.sb, **r)
+        box.in_bytes += pull.get("bytes", 0)
+        _rec("sbpull", sb=box.sb, t0=t0, t1=t1, in_clk=pull.get("in_clk"), bytes=pull.get("bytes", 0), ok=why is None,
+             final=final, rec=pull.get("rec"), bad=pull.get("bad"), n=len(recs), err=why)  # fmt: skip
+        if why is None:
+            kit["pulls"] += 1
+            kit["fails"] = 0
+            if final and pull.get("rec") is False:
+                box.in_state = "partial:poller died"
+            elif final and box.in_state.startswith("partial:pull"):
+                box.in_state = "full" if kit["info"]["cg_own"] else "no-cgroup"  # every byte read in the end
+        else:
+            kit["fails"] += 1
+            if final:
+                box.in_state = f"partial:final {why}" if kit["pulls"] else f"lost:{why}"
+            elif not box.in_state.startswith(("partial:", "lost:")):
+                box.in_state = f"partial:{why}"
+        if final:
+            kit["done"] = True
 
 
 def adopt(env):
@@ -430,11 +533,11 @@ def _wrap_exec(env, box, meth, orig):
             box.n_exec += 1
             name = "exec " + program(a[0] if a else kw.get("command", ""))
             extra = kit_env(box)
-            if extra:  # WP2b: merged over the caller's own env for this exec
+            if extra:  # merged over the caller's own env for this exec
                 if len(a) >= 3:
-                    a = (a[0], a[1], {**(a[2] or {}), **extra}, *a[3:])
+                    a = (a[0], a[1], _with_kit_env(a[2], extra), *a[3:])
                 else:
-                    kw["env"] = {**(kw.get("env") or {}), **extra}
+                    kw["env"] = _with_kit_env(kw.get("env"), extra)
         except Exception:
             _err()
         return await _timed(box, name, box.phase, orig, a, kw)
@@ -563,9 +666,15 @@ def _trial_begin(st, trial):
     except Exception:
         pass
     ro = T.rollout_of.get()
-    st.trials[th] = {"agent": _label(agent.name), "installed": installed}
+    name = _label(agent.name)
+    if name is None:  # an agent given by import path: its class's own name
+        try:
+            name = _label(trial.agent.name())
+        except Exception:
+            pass
+    st.trials[th] = {"agent": name, "installed": installed}
     st.counts["trials"] += 1
-    _rec("trial", trial=th, task=h8(trial.task.name), agent=_label(agent.name), installed=installed, keys=keys, ro=ro, t=time.time())
+    _rec("trial", trial=th, task=h8(trial.task.name), agent=name, installed=installed, keys=keys, ro=ro, t=time.time())
     _heartbeat(st)
     # the env server: records of this trial's task (its environment calls, thread calls) carry the trial
     return T.rollout_of.set(th) if ro is None else None
