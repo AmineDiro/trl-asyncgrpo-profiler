@@ -22,6 +22,10 @@ run)
   read -r st < /proc/self/stat
   set -- $st
   nf=$#
+  nl='
+'
+  sp=' 	
+'
   read -r u1 _ < /proc/uptime
   ep=$(date +%s.%N 2>/dev/null)
   read -r u2 _ < /proc/uptime
@@ -46,21 +50,28 @@ run)
     read -r up _ < /proc/uptime
     cur=
     live=
+    files=
     for d in /proc/[0-9]*; do
-      [ "$uid" = 0 ] || [ -O "$d" ] || continue
-      pid=${d#/proc/}
-      case $pid in *[!0-9]*) continue ;; esac
-      [ "$pid" = "$me" ] && continue
-      st=
-      read -r st 2>/dev/null < "$d/stat" || continue
+      [ "$uid" = 0 ] || [ -O "$d" ] && files="$files $d/stat"
+    done
+    # one cat for all stat files: read(1) in dash and busybox takes one syscall per byte, $(...) reads in blocks
+    all=
+    [ -n "$files" ] && all=$(cat $files 2>/dev/null)
+    set -f
+    IFS=$nl
+    for st in $all; do
+      IFS=$sp
       set -- $st
       case $# in "$nf") case $2 in *")") ;; *) set -- ;; esac ;; *) set -- ;; esac
       if [ $# = 0 ]; then  # a comm with spaces: split after its last ") "
         rest=${st##*) }
         [ "$rest" = "$st" ] && continue
-        set -- p c $rest
+        set -- "${st%% *}" c $rest
         [ $# = "$nf" ] || continue
       fi
+      pid=$1
+      case $pid in '' | *[!0-9]*) continue ;; esac
+      [ "$pid" = "$me" ] && continue
       [ "$4" = "$me" ] && continue
       eval "o=\${P_$pid-}"
       if [ "${o%% *}" != "${22}" ]; then
@@ -79,6 +90,8 @@ run)
       live="${live}l $pid $o
 "
     done
+    IFS=$sp
+    set +f
     for pid in $prev; do
       case "$cur " in *" $pid "*) continue ;; esac
       eval "printf 'x %s %s %s\n' \"\$up\" $pid \"\$P_$pid\"" >> "$D/proc.log"
