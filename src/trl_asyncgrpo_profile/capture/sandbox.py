@@ -47,7 +47,7 @@ import sys
 import threading
 import time
 
-from . import auto, sandbox_parse
+from . import auto, sandbox_parse, sandbox_stacks
 from . import tools as T
 from .compat import MODEL_ROUTES, SANDBOX_ENV_METHODS, SANDBOX_MODULES, resolves
 
@@ -562,6 +562,11 @@ def _wrap_start(env, box, meth, orig):
             await kit_install(env, box)
         except Exception:
             _err()
+        try:
+            if sandbox_stacks.stacks_wanted(box):
+                await sandbox_stacks.start(env, box, box.kit["info"] if box.kit else None)
+        except Exception:
+            _err()
         return out
 
     return functools.update_wrapper(start, orig)
@@ -572,6 +577,10 @@ def _wrap_stop(env, box, meth, orig):
         if not _active():
             return await orig(*a, **kw)
         box.t_down0 = time.time()
+        try:
+            await sandbox_stacks.stop(env, box)
+        except Exception:
+            _err()
         try:
             await kit_pull(env, box, True)
         except Exception:
