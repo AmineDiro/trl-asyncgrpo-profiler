@@ -446,7 +446,12 @@ def test_poller_cpu(tmp_path, n):
         time.sleep(20)
         f1 = open(f"/proc/{rp}/stat").read().rsplit(") ", 1)[1].split()
         ticks = sum(int(f1[i]) - int(f0[i]) for i in (11, 12, 13, 14))  # utime stime cutime cstime: incl. sleep children
-        own = sum(1 for d in os.listdir("/proc") if d.isdigit() and os.stat(f"/proc/{d}").st_uid == os.getuid())
+        own = 0
+        for d in os.listdir("/proc"):
+            try:
+                own += d.isdigit() and os.stat(f"/proc/{d}").st_uid == os.getuid()
+            except FileNotFoundError:  # a process that exited while we listed them
+                pass
         pct = ticks / os.sysconf("SC_CLK_TCK") / 20 * 100
         print(f"rec.sh at 0.5 s: {pct:.2f} % of one core with {n} sleepers ({own} processes of this uid visible)")
         assert pct <= 5
