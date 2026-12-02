@@ -57,13 +57,15 @@ _INSTALL = {
 }
 
 
-def install_command(d=None):
+def install_command(d=None, tag=None):
     """
-    One `sh` script for one exec, as root, right after the sandbox starts: writes the kit into `d` (default `/tmp/.agprof`,
-    or `$HOME/.agprof` when `/tmp` is not writable), appends the image's own `BASH_ENV` to `hook.sh` so it still runs,
+    One `sh` script for one exec, as root, right after the sandbox starts: writes the kit into `d` (default
+    `/tmp/.agprof-<tag>`, or `$HOME/.agprof-<tag>` when `/tmp` is not writable; the tag keeps two boxes that share a
+    `/tmp` apart), appends the image's own `BASH_ENV` to `hook.sh` so it still runs,
     starts the poller in its own session, and prints the facts [`parse_install`] reads. Returns in well under a second.
     """
-    dirs = shlex.quote(d) if d else '/tmp/.agprof "${HOME:-/root}/.agprof"'
+    sfx = f"-{tag}" if tag and re.fullmatch(r"[A-Za-z0-9]{1,16}", tag) else ""
+    dirs = shlex.quote(d) if d else f'/tmp/.agprof{sfx} "${{HOME:-/root}}/.agprof{sfx}"'
     files = []
     for name, dest in (("hook.sh", "hook.sh"), ("sitecustomize.py", "py/sitecustomize.py"), ("rec.sh", "rec.sh")):
         text = (KIT / name).read_text()
