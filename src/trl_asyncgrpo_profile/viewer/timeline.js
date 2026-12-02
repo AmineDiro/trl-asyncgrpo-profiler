@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------- timeline
 const TL = { rows: [], lab: 130 };
 function tlRows() {
-  const rows = [{ id: "steps", label: "steps", h: 24 }];
+  const rows = R.trainers.length ? [{ id: "steps", label: "steps", h: 24 }] : [];   // no trainer (an env server profiled on its own): no steps
   for (const t of R.trainers) {
     rows.push({ id: t, label: `trainer r${t.slice(9)}`, h: 52, kind: "trainer" });
     if (t === R.trainers[0] && R.causeSeg?.length) rows.push({ id: "cause", label: "↳ waiting because", h: 16, kind: "cause" });
@@ -44,8 +44,8 @@ function drawOverview() {
   const x = (t) => TL.lab + (t / R.T) * (w - TL.lab - 8);
   ctx.fillStyle = cssv("--panel"); ctx.fillRect(0, 0, w, h);
   ctx.fillStyle = cssv("--muted"); ctx.font = `13px ${cssv("--font-sans")}`;
-  ctx.fillText("trainer r0", 8, 22);
-  ctx.fillText("vLLM paused", 8, 47);
+  ctx.fillText(R.trainers.length ? "trainer r0" : "whole run", 8, 22);
+  if (R.vllms.length) ctx.fillText("vLLM paused", 8, 47);
   const ln = R.trainers[0];
   for (const s of R.leaf[ln] || []) { ctx.fillStyle = stageColor(s.name); ctx.fillRect(x(s.t0), 8, Math.max(0.5, x(s.t1) - x(s.t0)), 22); }
   for (const v of R.vllms) for (const s of R.lanes[v] || []) if (s.name === "paused") { ctx.fillStyle = stageColor("paused"); ctx.fillRect(x(s.t0), 36, Math.max(0.8, x(s.t1) - x(s.t0)), 16); }
@@ -187,14 +187,15 @@ function drawLanes() {
   // ruler strip: drag here to zoom to a clip
   ctx.fillStyle = cssv("--ink"); ctx.globalAlpha = 0.04; ctx.fillRect(clipL, 0, w - clipL - 8, 19); ctx.globalAlpha = 1;
   const lg = [["wait_data"], ["collate"], ["forward"], ["backward"], ["optimizer"], ["sync_pause"], ["sync_transfer"], ["sync_resume"], ["generating"], ["paused"], ["score"]];
-  $("#tl-legend").innerHTML = lg.map(([n]) => `<span><i style="background:${stageColor(n)}"></i>${stageLabel(n)}</span>`).join("")
+  const roLane = R.trainers.length || R.series.queue;   // the lanes a capture with no trainer does not have
+  $("#tl-legend").innerHTML = (R.trainers.length ? lg.map(([n]) => `<span><i style="background:${stageColor(n)}"></i>${stageLabel(n)}</span>`).join("") : "")
     + (R.causeSeg?.length ? `<span class="sep">trainer waits because:</span>` + Object.values(CAUSES).map((c) => `<span><i style="background:var(${c.c})"></i>${c.label}</span>`).join("") : "")
-    + `<span class="sep">rollouts running:</span><span><i style="background:${stageColor("generating")}"></i>requests generating</span><span><i class="hat"></i>new rollouts on hold (could run, not started)</span>`
+    + (roLane ? `<span class="sep">rollouts running:</span><span><i style="background:${stageColor("generating")}"></i>requests generating</span><span><i class="hat"></i>new rollouts on hold (could run, not started)</span>` : "")
     + (R.tl ? `<span class="sep">tool calls:</span><span><i style="background:${cssv("--c-score")}"></i>calls running</span><span><i style="background:${cssv("--c-wait")}"></i>calls ${R.tl.waitWord}</span>${R.tl.limit ? `<span><i style="background:${cssv("--c-pause")}"></i>one call takes every slot</span>` : ""}${R.tl.tw ? `<span><i style="background:${cssv("--c-other")}"></i>tasks parked (not calls)</span>` : ""}`
       + `<div class="tl-note" style="border-left-color:var(--c-wait)"><b>Tool calls lane.</b> ${R.tl.limit ? "Calls running, up to the pool size (dashed line), and calls waiting for a slot on their own scale; each label gives the largest number. The strip along the top marks a call that takes every slot: hatched while it collects them, solid while it runs. While it is there no other call can start, so the waiting band grows." : "No limit was declared or found for the calls of this run, so there is no pool and no slot: the bands are how many calls run and how many have not started yet, each on its own scale."}${R.tl.tw ? " <b>Tasks parked</b> are tasks of a rollout waiting for something that is not a call (a teammate's message, an event, a future). They are not tool calls and hold nothing." : ""}</div>` : "")
     + (R.sbx ? `<span class="sep">sandboxes:</span><span><i style="background:${cssv("--c-score")}"></i>busy (a call running)</span><span><i style="background:color-mix(in srgb, ${cssv("--c-score")} 30%, transparent)"></i>idle</span><span><i style="background:${hatchCss(cssv("--c-collate"))}"></i>starting</span>${sbCap().envs || sbCap().starts ? `<span><i style="background:${hatchCss(cssv("--c-wait"))}"></i>waiting for a start slot</span>` : ""}<span><i style="background:${cssv("--c-other")}"></i>stopping</span>`
       + `<div class="tl-note" style="border-left-color:var(--c-score)"><b>Sandboxes lane.</b> How many sandboxes are alive, stacked by state: busy while the env server runs a call in them (setup, the agent run, grading), idle while up with no call, starting from the moment one is asked for until it is up, stopping until it is gone. ${sbCap().envs ? `The dashed line is the env server's MAX_CONCURRENT_ENVS = ${sbCap().envs}; red hatching is sandboxes asked for and waiting for a start slot.` : sbCap().starts ? `The env server allows ${sbCap().starts} sandbox starts at once; red hatching is sandboxes waiting for a start slot.` : "No cap was set on the env server, so there is no line and nothing to wait for."}</div>` : "")
-    + `<div class="tl-note"><b>Rollouts running lane.</b> Its height is how many rollouts may run at once. Orange is how many are running. Hatching is room for more that the worker is not using: it puts new rollouts on hold once queued and running rollouts already cover <code>max_staleness</code> training steps. Running rollouts keep generating, so orange and hatching show together. <b>Waiting because</b> is coloured only while the trainer waits for data. Hover any lane for what its colour means at that moment.</div>`;
+    + (!roLane ? "" : `<div class="tl-note"><b>Rollouts running lane.</b> Its height is how many rollouts may run at once. Orange is how many are running. Hatching is room for more that the worker is not using: it puts new rollouts on hold once queued and running rollouts already cover <code>max_staleness</code> training steps. Running rollouts keep generating, so orange and hatching show together. <b>Waiting because</b> is coloured only while the trainer waits for data. Hover any lane for what its colour means at that moment.</div>`);
 }
 // concurrent rollout slots: the worker's cap (max_concurrent_rollouts, lowered by the KV-cache controller)
 function slotCap() {

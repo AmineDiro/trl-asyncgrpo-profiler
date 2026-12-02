@@ -1,4 +1,11 @@
 // ---------------------------------------------------------------- tool calls: lane, drilldown tab, finding
+// One rollout's header for a capture with no trainer (an env server profiled on its own): its trial, model calls,
+// sandboxes and what ran inside; no group, no tool calls (the host's calls to the sandbox are not the agent's tools).
+function sbHead(k, a, b, gen, sbSet, nHost, sbRows) {
+  const Ro = R.rollouts, n = gen.length / 2, nCmd = sbRows.filter((r) => r.kind === "cmd").length, nBox = sbSet.size;
+  return `trial ${esc(Ro.trial?.[k] || "?")} · ${fmtS(a)} → ${fmtS(b)} (${fmtS(b - a)}) · ${n} model call${n === 1 ? "" : "s"} (${fmtS(Ro.gen_s[k])})`
+    + ` · ${nBox} sandbox${nBox > 1 ? "es" : ""}, ${nHost} calls to ${nBox > 1 ? "them" : "it"} · ${nCmd} command${nCmd === 1 ? "" : "s"} inside`;
+}
 // R.tools: column arrays (tq = asked for, t0 = started running, t1 = done, name index, ok, ro = rollout id, g = group,
 // turn, attr index) + names, attrs, limits. R.rollouts: one row per rollout with its generation turns.
 const TOOLCOL = ["--c-score", "--c-fwd", "--c-bwd", "--c-opt", "--c-xfer", "--c-collate", "--c-pause", "--c-gen"];
@@ -388,7 +395,7 @@ function toolRollout(p) {
   const genRow = (j) => (multi ? subs.indexOf(gsub[j / 2]) : 0);
   const callRow = (i) => { const r = lanes.findIndex((l) => l[2] === (multi ? "s" + subOf(i) : T.name[i])); return r < 0 ? lanes.length - 1 : r; };
   p.innerHTML = `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:6px"><label class="small">Rollout <input id="ro-id" type="number" value="${Ro.id[k]}" style="width:90px"></label><button id="ro-prev">‹ previous</button><button id="ro-next">next ›</button><button id="ro-show">Show on the timeline</button>
-    <span class="small">group ${Ro.g[k]} · ${fmtS(a)} → ${fmtS(b)} (${fmtS(b - a)}) · ${gen.length / 2} ${sbSet.size ? "model call" : "generation turn"}${gen.length === 2 ? "" : "s"} (${fmtS(Ro.gen_s[k])}${multi ? ` with a request in flight, ${subs.length} tasks` : ""}) · ${calls.length} tool calls (waited ${fmtS(Ro.wait_s[k])}, ran ${fmtS(Ro.run_s[k])})${tws.length ? ` · ${tws.length} task waits` : ""}${sbSet.size ? ` · ${sbSet.size} sandbox${sbSet.size > 1 ? "es" : ""}, ${allCalls.length - calls.length} calls to ${sbSet.size > 1 ? "them" : "it"}${Ro.join?.[k] === "time" ? " · <b>joined to its trial by time</b> (its result was lost)" : ""}` : ""}</span></div>
+    <span class="small">${!R.trainers.length && sbSet.size ? sbHead(k, a, b, gen, sbSet, allCalls.length - calls.length, sbRows) : `group ${Ro.g[k]} · ${fmtS(a)} → ${fmtS(b)} (${fmtS(b - a)}) · ${gen.length / 2} ${sbSet.size ? "model call" : "generation turn"}${gen.length === 2 ? "" : "s"} (${fmtS(Ro.gen_s[k])}${multi ? ` with a request in flight, ${subs.length} tasks` : ""}) · ${calls.length} tool calls (waited ${fmtS(Ro.wait_s[k])}, ran ${fmtS(Ro.run_s[k])})${tws.length ? ` · ${tws.length} task waits` : ""}${sbSet.size ? ` · ${sbSet.size} sandbox${sbSet.size > 1 ? "es" : ""}, ${allCalls.length - calls.length} calls to ${sbSet.size > 1 ? "them" : "it"}${Ro.join?.[k] === "time" ? " · <b>joined to its trial by time</b> (its result was lost)" : ""}` : ""}`}</span></div>
     <canvas id="ro-gantt" style="width:100%"></canvas>
     <div class="legend" style="border:0;padding:4px 0"><span><i style="background:${cssv("--c-gen")}"></i>generating</span><span><i style="background:${hatchCss(cssv("--c-wait"))}"></i>hatched: call ${R.tl.waitWord}</span><span><i style="background:${cssv("--c-score")}"></i>solid: call running</span>${tws.length ? `<span><i style="background:${hatchCss(cssv("--c-other"))}"></i>task parked, waiting for something that is not a call</span>` : ""}${multi ? used.map((n) => `<span><i style="background:${toolColor(n)}"></i>${esc(T.names[n])}</span>`).join("") : ""}</div>
     ${sbRows.length ? `<canvas id="ro-sbx" style="width:100%;margin-top:4px"></canvas>
