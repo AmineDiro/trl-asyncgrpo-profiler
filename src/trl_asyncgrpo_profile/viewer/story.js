@@ -120,12 +120,15 @@ function goTo(g) {
 // ---------------------------------------------------------------- run index
 const RUNS = { page: 0, per: 6 };
 function renderRuns(runs, cur) {
-  if (!runs?.length || runs[0].step_mean == null) return;
+  if (!runs?.length) return;
   $("#runscard").hidden = false;
+  // trainer columns when a run has steps, sandbox columns when a run has sandboxes (an env server profiled on its own)
   const cols = [
+    ...(runs.some((r) => r.step_mean != null) ? [
     ["step_mean", "Mean step", (v) => fmtS(v), true], ["busy", "Trainer computing", (v) => pct(v), false], ["wait", "Starved for rollouts", (v) => pct(v), true],
     ["pause_wait", "Stuck in /pause", (v) => pct(v, v < 0.1 ? 1 : 0), true], ["pause_max", "Worst /pause", (v) => fmtS(v), true], ["stale_tok", "Tokens dropped stale", (v) => pct(v), true],
-    ["tok_s", "Generated tok/s", (v) => fmtN(v), false], ["samples_min", "Trained samples/min", (v) => fmtN(v), false],
+    ["tok_s", "Generated tok/s", (v) => fmtN(v), false], ["samples_min", "Trained samples/min", (v) => fmtN(v), false]] : []),
+    ...(runs.some((r) => r.sandboxes != null) ? [["sandboxes", "Sandboxes", String, false], ["rollouts", "Rollouts", String, false], ["commands", "Commands inside", String, false]] : []),
   ];
   const max = Object.fromEntries(cols.map(([k]) => [k, Math.max(1e-9, ...runs.map((r) => r[k] || 0))]));
   const pages = Math.ceil(runs.length / RUNS.per);
@@ -136,7 +139,7 @@ function renderRuns(runs, cur) {
   $("#runs-prev").onclick = () => { RUNS.page--; renderRuns(runs, cur); };
   $("#runs-next").onclick = () => { RUNS.page++; renderRuns(runs, cur); };
   $("#runs").innerHTML = `<thead><tr><th>Run</th>${cols.map((c) => `<th>${c[1]}</th>`).join("")}</tr></thead><tbody>` + rows.map((r) =>
-    `<tr data-f="${esc(r.file)}" class="${r.file === cur ? "cur" : ""}"><td class="rn"><b>${esc(r.label)}${r.local ? `<span class="tag">${r.kept ? "local" : "local, this session only"}</span><button class="forget" data-n="${esc(r.file.slice(6))}" title="Take this file off the list (and out of the browser's storage)">forget</button>` : ""}${r.tag ? `<span class="tag ${r.tag === "fix" ? "fix" : ""}">${esc(r.tag)}</span>` : ""}</b><span>${esc(r.date)} UTC · trl ${esc(r.trl)} · ${r.steps} steps in ${fmtS(r.wall_s)}</span></td>` +
+    `<tr data-f="${esc(r.file)}" class="${r.file === cur ? "cur" : ""}"><td class="rn"><b>${esc(r.label)}${r.local ? `<span class="tag">${r.kept ? "local" : "local, this session only"}</span><button class="forget" data-n="${esc(r.file.slice(6))}" title="Take this file off the list (and out of the browser's storage)">forget</button>` : ""}${r.tag ? `<span class="tag ${r.tag === "fix" ? "fix" : ""}">${esc(r.tag)}</span>` : ""}</b><span>${esc(r.date)} UTC${r.trl ? ` · trl ${esc(r.trl)}` : ""} · ${r.steps ? `${r.steps} steps in ` : ""}${fmtS(r.wall_s)}</span></td>` +
     cols.map(([k, , f, bad]) => `<td><div class="mv${bad ? " bad" : ""}"><span>${r[k] == null ? "–" : f(r[k])}</span><i style="width:${r[k] == null ? 0 : Math.max(2, (100 * r[k]) / max[k])}%"></i></div></td>`).join("") + `</tr>`).join("") + `</tbody>`;
   $$("#runs .forget").forEach((b) => (b.onclick = (e) => { e.stopPropagation(); forget(b.dataset.n).catch(fail); }));
   $$("#runs tbody tr").forEach((tr) => (tr.onclick = () => { if (tr.dataset.f !== cur) showRun(tr.dataset.f).catch(fail); }));
@@ -263,7 +266,8 @@ function renderCapture(c, problems) {
   if (c?.complete === false) out.push("This run was interrupted: the capture ends where the data ends.");
   for (const [k, v] of Object.entries(c?.hooks || {})) if (!String(v).startsWith("off")) out.push(`Hook <code>${esc(k)}</code> did not attach (${esc(v)}), so what depends on it is missing.`);
   if (c?.hook_errors) out.push(`${c.hook_errors} record(s) were lost to errors inside the hooks.`);
-  for (const [k, v] of Object.entries(c?.collectors?.flames || {})) if (v && v.ok === false) out.push(`CPU stacks for <code>${esc(k)}</code> not captured: ${esc(String(v.log || "no output from py-spy")).slice(-200)}`);
+  const procs = R.trainers.length || R.vllms.length || R.lanes.rollout;   // no trainer, rollout worker or vLLM (an env server profiled on its own): no stacks to miss
+  for (const [k, v] of Object.entries(c?.collectors?.flames || {})) if (procs && v && v.ok === false) out.push(`CPU stacks for <code>${esc(k)}</code> not captured: ${esc(String(v.log || "no output from py-spy")).slice(-200)}`);
   for (const [k, v] of Object.entries(c?.build_problems || {})) out.push(`Section <code>${esc(k)}</code> failed to build: ${esc(v)}`);
   for (const p of problems || []) out.push(`Could not load ${esc(p)}`);
   const el = $("#capnote");

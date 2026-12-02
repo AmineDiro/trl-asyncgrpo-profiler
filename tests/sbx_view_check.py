@@ -73,6 +73,7 @@ try:
             need(page.locator("#sb-ready").count() == 1, "Overview draws the asked -> ready histogram")
             page.evaluate("document.querySelector('#drill').scrollIntoView({block:'start'})"); page.wait_for_timeout(200)
             page.locator("#drill").screenshot(path=str(out / f"overview{sfx}.png"))
+            page.wait_for_timeout(400)   # an element screenshot resizes the page, and the drilldown redraws 120 ms after
             h = page.locator("#tool-pane h4", has_text="Becoming ready")
             if h.count():
                 h.first.scroll_into_view_if_needed(); page.wait_for_timeout(100)

@@ -41,8 +41,13 @@ def read_findings(path):
 
 
 def index_row(path, file=None):
-    """The bundle's row in a run index: the manifest's summary plus where the file is."""
-    row = dict(read_manifest(path)["summary"])
+    """The bundle's row in a run index: the manifest's summary, what ran in sandboxes if any, and where the file is."""
+    with open_bundle(path) as z:
+        m = json.loads(z.read("manifest.json"))
+        row, ex = dict(m["summary"]), m.get("extras") or {}
+        if "sandboxes" in ex:  # the run table counts sandboxes, rollouts and commands run inside them
+            n = lambda k, col: len(json.loads(z.read(ex[k]))[col]) if k in ex else 0  # noqa: E731
+            row.update(sandboxes=n("sandboxes", "sb"), rollouts=n("rollouts", "id"), commands=n("sbcmds", "sb"))
     row["file"] = file or os.path.basename(path)
     return row
 
