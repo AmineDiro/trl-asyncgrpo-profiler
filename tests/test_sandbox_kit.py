@@ -1,0 +1,511 @@
+"""
+The in-box kit (`capture/sandbox_kit/`) and its parser (`capture/sandbox_parse.py`), in a local subprocess "box": a
+temporary directory the kit is installed into with its real install command, real bash, dash and busybox sh, the real
+mini-swe-agent `LocalEnvironment`, and every assertion made on what the parser reads back through the real pull command.
+
+    uv run --no-project --with pytest --with mini-swe-agent==2.4.6 env PYTHONPATH=src pytest -q -rA tests/test_sandbox_kit.py
+    (or: sbatch tests/kit.sbatch)
+
+Measured overheads are printed (`-rA` shows them).
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import textwrap
+import time
+
+import pytest
+
+from trl_asyncgrpo_profile.capture import sandbox_parse as sp
+
+BASH = shutil.which("bash")
+DASH = shutil.which("dash")
+BUSYBOX = shutil.which("busybox")
+
+
+def sh(cmd, env=None, **kw):
+    return subprocess.run(["sh", "-c", cmd], env=env, capture_output=True, **kw)
+
+
+@pytest.fixture
+def kit(tmp_path):
+    d = str(tmp_path / "box" / ".agprof")
+    out = sh(sp.install_command(d), timeout=10)
+    info = sp.parse_install(out.stdout)
+    assert info is not None, out
+    yield info
+    open(os.path.join(d, "stop"), "w").close()
+    time.sleep(0.6)
+
+
+def pull(state, final=False, shell=("sh",)):
+    cmd = sp.pull_command(state, final)
+    assert cmd.startswith("sh ")
+    out = subprocess.run([*shell, "-c", " ".join(shell) + cmd[2:]], capture_output=True)
+    return sp.parse_pull(state, out.stdout, final)
+
+
+def env_with(info, python=False, args=False, **extra):
+    env = dict(os.environ)
+    env.pop("BASH_ENV", None)
+    env.pop("PYTHONPATH", None)
+    env.update(sp.agent_env(info, python=python, args=args))
+    env.update(extra)
+    return env
+
+
+def by_kind(records, kind, src=None):
+    return [r for r in records if r["kind"] == kind and (src is None or r.get("src") == src)]
+
+
+BUSY = "python3 -c 'import time\nt=time.time()\nwhile time.time()-t<0.3: pass'"
+
+
+# ---------------------------------------------------------------- install
+
+
+def test_install_reports_the_box(kit):
+    assert kit["d"].endswith("/.agprof") and os.path.isfile(kit["d"] + "/hook.sh")
+    assert os.path.isfile(kit["d"] + "/py/sitecustomize.py") and os.path.isfile(kit["d"] + "/rec.sh")
+    assert kit["uid"] == os.getuid() and kit["pidns"].startswith("pid:[")
+    assert kit["clk_tck"] == os.sysconf("SC_CLK_TCK") and kit["pagesize"] == os.sysconf("SC_PAGE_SIZE")
+    assert abs(kit["in_clk"] - time.time()) < 5 and kit["in_pid1"] < time.time()
+    assert kit["rec"] > 0 and kit["bash"]
+    assert oct(os.stat(kit["d"]).st_mode)[-4:] == "1777"
+
+
+def test_install_fails_closed(tmp_path):
+    ro = tmp_path / "ro"
+    ro.mkdir()
+    ro.chmod(0o555)
+    out = sh(sp.install_command(str(ro / "x")), timeout=10)
+    assert out.returncode == 0 and sp.parse_install(out.stdout) is None
+    assert sp.parse_install("") is None and sp.parse_install(b"\xff\x00garbage") is None
+    assert sp.parse_install("agprof ok\nd=/tmp/'; rm -rf /\n") is None
+
+
+# ---------------------------------------------------------------- hook.sh
+
+
+@pytest.mark.skipif(BASH is None, reason="no bash")
+@pytest.mark.parametrize("epoch", [True, False], ids=["epochrealtime", "no-epochrealtime"])
+def test_hook_exit_codes_and_children_cpu(kit, tmp_path, epoch):
+    env = env_with(kit)
+    if not epoch:  # bash before 5.0 has no EPOCHREALTIME: the hook falls back to /proc/uptime
+        pre = tmp_path / "pre.sh"
+        pre.write_text(f"unset EPOCHREALTIME\n. {kit['d']}/hook.sh\n")
+        env["BASH_ENV"] = str(pre)
+    t = time.time()
+    rcs = [subprocess.run(["bash", "-c", c], env=env).returncode for c in ["/bin/true", "sleep 0.2", "echo hi >/dev/null; exit 3", BUSY]]
+    assert rcs == [0, 0, 3, 0]
+    state = sp.new_state(kit)
+    recs, p = pull(state)
+    cmds = by_kind(recs, "icmd", "sh")
+    assert p["ok"] and p["bad"] == 0
+    assert [(r["name"], r["rc"]) for r in cmds] == [("true", 0), ("sleep", 0), ("echo", 3), ("python3", 0)]
+    assert all(t - 1 < r["t0"] <= r["t1"] < time.time() + 1 for r in cmds)
+    assert 0.19 < cmds[1]["t1"] - cmds[1]["t0"] < 0.4
+    assert cmds[3]["cu"] >= 0.25 and cmds[0]["cu"] < 0.05
+    assert all(r["ppid"] == os.getpid() for r in cmds)
+
+
+@pytest.mark.skipif(BASH is None, reason="no bash")
+def test_hook_nested_bash_logs_each_once(kit):
+    env = env_with(kit)
+    subprocess.run(["bash", "-c", 'bash -c "ls / >/dev/null"; . "$BASH_ENV"; . "$BASH_ENV"; true'], env=env, check=True)
+    cmds = by_kind(pull(sp.new_state(kit))[0], "icmd")
+    assert sorted(r["name"] for r in cmds) == ["bash", "ls"]
+    outer = next(r for r in cmds if r["name"] == "bash")
+    inner = next(r for r in cmds if r["name"] == "ls")
+    assert inner["ppid"] == outer["pid"] and outer["t0"] < inner["t0"] < inner["t1"] < outer["t1"]
+
+
+@pytest.mark.skipif(BASH is None, reason="no bash")
+def test_hook_chains_the_images_bash_env(tmp_path):
+    img = tmp_path / "image_env.sh"
+    marker = tmp_path / "marker"
+    img.write_text(f"echo sourced >> {marker}\nIMAGE_VAR=from-image\n")
+    out = sh(sp.install_command(str(tmp_path / "k")), env={**os.environ, "BASH_ENV": str(img)}, timeout=10)
+    info = sp.parse_install(out.stdout)
+    try:
+        assert info["bash_env"] == str(img)
+        r = subprocess.run(["bash", "-c", 'echo "$IMAGE_VAR"'], env=env_with(info), capture_output=True)
+        assert r.stdout == b"from-image\n" and marker.read_text() == "sourced\n"
+        assert [c["name"] for c in by_kind(pull(sp.new_state(info))[0], "icmd")] == ["echo"]
+    finally:
+        open(tmp_path / "k" / "stop", "w").close()
+
+
+@pytest.mark.skipif(BASH is None, reason="no bash")
+def test_hook_command_with_its_own_exit_trap_has_no_end(kit):
+    env = env_with(kit)
+    r = subprocess.run(["bash", "-c", "trap 'echo bye' EXIT; exit 2"], env=env, capture_output=True)
+    assert r.stdout == b"bye\n" and r.returncode == 2
+    subprocess.run(["bash", "-c", "exec /bin/true"], env=env, check=True)
+    state = sp.new_state(kit)
+    assert by_kind(pull(state)[0], "icmd") == []  # still waiting for an end
+    cmds = by_kind(pull(state, final=True)[0], "icmd")
+    assert sorted(r["name"] for r in cmds) == ["exec", "trap"]
+    assert all(r["noend"] and r["t1"] is None and r["rc"] is None and r["t0"] for r in cmds)
+
+
+@pytest.mark.skipif(BASH is None or DASH is None, reason="needs bash and dash")
+def test_dash_and_bash_as_sh_ignore_it(kit, tmp_path):
+    env = env_with(kit)
+    (tmp_path / "bin").mkdir()
+    os.symlink(BASH, tmp_path / "bin" / "sh")
+    subprocess.run([DASH, "-c", "/bin/true; true"], env=env, check=True)
+    subprocess.run([str(tmp_path / "bin" / "sh"), "-c", "/bin/true; true"], env=env, check=True)
+    assert os.path.getsize(kit["d"] + "/cmd.log") == 0
+
+
+@pytest.mark.skipif(BASH is None, reason="no bash")
+def test_hook_is_byte_identical(kit, tmp_path):
+    ro = tmp_path / "ro"  # the hook cannot write its log: still silent
+    ro.mkdir()
+    shutil.copy(kit["d"] + "/hook.sh", ro / "hook.sh")
+    ro.chmod(0o555)
+    cases = [
+        (["bash", "-c", "echo out; echo err >&2; true"], None),
+        (["bash", "-c", "echo out; echo err >&2; exit 5"], None),
+        (["bash", "-euo", "pipefail", "-c", "echo out; false | true; printf 'x%s' \"$UNSET_VAR\""], None),
+        (["bash", "-c", "IFS=,; printf() { echo fake; }; read() { :; }; echo out; exit 7"], None),
+        (["timeout", "0.5", "bash", "-c", "echo out; sleep 5"], None),
+        (["bash", "-c", "echo out; sleep 5"], 0.5),
+    ]
+    for argv, timeout in cases:
+        outs = []
+        for be in (None, kit["d"] + "/hook.sh", str(ro / "hook.sh")):
+            env = env_with(kit)
+            if be is None:
+                env.pop("BASH_ENV")
+            else:
+                env["BASH_ENV"] = be
+            p = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                o, e = p.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                o, e = p.communicate()
+            outs.append((o, e, p.returncode))
+        assert outs[0] == outs[1] == outs[2], (argv, outs)
+    assert {r["rc"] for r in by_kind(pull(sp.new_state(kit), final=True)[0], "icmd") if not r.get("noend")} >= {0, 5, 7}
+
+
+@pytest.mark.skipif(BASH is None, reason="no bash")
+def test_hook_overhead_per_bash_c(kit):
+    n = 300
+    env_on, env_off = env_with(kit), env_with(kit)
+    env_off.pop("BASH_ENV")
+    loop = f"for i in $(seq {n}); do bash -c /bin/true; done"
+    best = {}
+    for _ in range(3):
+        for name, env in (("off", env_off), ("on", env_on)):
+            t = time.perf_counter()
+            subprocess.run(["bash", "-c", loop], env=env, check=True)
+            best[name] = min(best.get(name, 1e9), (time.perf_counter() - t) / n * 1e3)
+    extra = best["on"] - best["off"]
+    print(f"hook.sh: bash -c /bin/true {best['off']:.3f} ms plain, {best['on']:.3f} ms hooked, +{extra:.3f} ms per call")
+    assert extra <= 2.0
+
+
+@pytest.mark.skipif(BASH is None, reason="no bash")
+def test_hook_command_text_only_on_opt_in(kit):
+    secret = "echo TOKEN=hf_abc123 /home/u/private" + "x" * 200
+    subprocess.run(["bash", "-c", secret + " >/dev/null"], env=env_with(kit), check=True)
+    raw = open(kit["d"] + "/cmd.log").read()
+    assert "TOKEN" not in raw and "private" not in raw
+    subprocess.run(["bash", "-c", secret + " >/dev/null"], env=env_with(kit, args=True), check=True)
+    off, on = by_kind(pull(sp.new_state(kit, args=True))[0], "icmd")
+    assert "args" not in off and on["args"] == secret[:120]
+    assert "args" not in by_kind(pull(sp.new_state(kit))[0], "icmd")[1]  # the host did not opt in: dropped
+
+
+# ---------------------------------------------------------------- Python hook
+
+
+AGENT = """
+import json, os, subprocess, sys, threading, time
+from subprocess import Popen, run, PIPE
+calls = []
+def note(rc): calls.append(rc)
+note(run("ls / >/dev/null", shell=True).returncode)
+note(run(["true"]).returncode)
+note(run("exit 3", shell=True).returncode)
+note(run([sys.executable, "-c", "import time\\nt=time.time()\\nwhile time.time()-t<0.4: pass"]).returncode)
+p = Popen(["sleep", "0.2"])
+while p.poll() is None: time.sleep(0.01)
+note(p.returncode)
+with Popen(["sh", "-c", "exit 4"]) as p: pass
+note(p.returncode)
+try: run(["sleep", "5"], timeout=0.3)
+except subprocess.TimeoutExpired: note(-9)
+try: Popen(["/nonexistent/prog"])
+except FileNotFoundError: note("fnf")
+child = run([sys.executable, "-c", "import os,sys; print(os.environ.get('PYTHONPATH')); print(getattr(sys.modules.get('sitecustomize'), '__file__', None))"], stdout=PIPE, text=True).stdout.split()
+note(0)
+ts = [threading.Thread(target=lambda: run(["sleep", "0.1"])) for _ in range(3)]
+[t.start() for t in ts]; [t.join() for t in ts]
+pid = os.fork()
+if pid == 0:
+    run(["true"]); os._exit(0)
+os.waitpid(pid, 0)
+print(json.dumps({"calls": calls, "child": child, "hooked": "agprof" in open(sys.modules["sitecustomize"].__file__).read()}))
+"""
+
+
+def test_python_hook_logs_every_subprocess(kit, tmp_path):
+    image = tmp_path / "image_site"  # the image's own sitecustomize, on the image's PYTHONPATH
+    image.mkdir()
+    (image / "sitecustomize.py").write_text(f"open({str(tmp_path / 'chained')!r}, 'a').write('x')\n")
+    info = dict(kit, pythonpath=str(image))
+    (tmp_path / "agent.py").write_text(AGENT)
+    r = subprocess.run([sys.executable, str(tmp_path / "agent.py")], env=env_with(info, python=True), capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout.splitlines()[-1])
+    assert out["hooked"] and out["calls"] == [0, 0, 3, 0, 0, 4, -9, "fnf", 0]
+    assert out["child"] == [str(image), str(image / "sitecustomize.py")]  # child: the image's value and module only
+    assert (tmp_path / "chained").read_text() == "xxx"  # the agent and its two Python children each ran the image's own
+    cmds = by_kind(pull(sp.new_state(kit))[0], "icmd", "py")
+    assert [(c["name"], c["rc"]) for c in cmds[:7]] == [
+        ("ls", 0), ("true", 0), ("exit", 3), (os.path.basename(sys.executable), 0), ("sleep", 0), ("sh", 4), ("sleep", -9),
+    ]  # fmt: skip
+    assert len(cmds) == 7 + 1 + 3  # no line for the failed Popen, none from the forked copy
+    busy = cmds[3]
+    assert busy["u"] >= 0.35 and 0.38 < busy["t1"] - busy["t0"] < 0.8
+    assert 0.29 < cmds[6]["t1"] - cmds[6]["t0"] < 0.6
+    threaded = cmds[-3:]
+    assert all(c["name"] == "sleep" and c["rc"] == 0 for c in threaded)
+    assert sum(c["u"] is None for c in threaded) >= 1  # CPU left to the poller when children overlapped
+    assert len({c["ppid"] for c in cmds}) == 1
+
+
+def test_python_hook_fails_closed(kit, tmp_path):
+    ro = tmp_path / "ro"
+    (ro / "py").mkdir(parents=True)
+    shutil.copy(kit["d"] + "/py/sitecustomize.py", ro / "py" / "sitecustomize.py")
+    ro.chmod(0o555)
+    code = "import subprocess,sys; r=subprocess.run(['sh','-c','echo out; echo err >&2; exit 6'],capture_output=True); print(r)"
+    outs = [
+        subprocess.run([sys.executable, "-c", code], env=env_with(dict(kit, d=d), python=True), capture_output=True)
+        for d in (kit["d"], str(ro))
+    ]
+    plain = subprocess.run([sys.executable, "-c", code], env=env_with(kit), capture_output=True)
+    assert outs[0].stdout == outs[1].stdout == plain.stdout and outs[0].stderr == outs[1].stderr == plain.stderr == b""
+
+
+def test_python_hook_in_mini_swe_agent(kit, tmp_path):
+    pytest.importorskip("minisweagent")
+    image = tmp_path / "image_site"
+    image.mkdir()
+    (image / "sitecustomize.py").write_text(f"open({str(tmp_path / 'chained')!r}, 'a').write('x')\n")
+    script = textwrap.dedent(f"""
+        import json, sys, time
+        from minisweagent.environments.local import LocalEnvironment
+        env = LocalEnvironment()
+        cmds = ["ls /", "cat /etc/hostname", "exit 3", "{sys.executable} -c 'import time\\nt=time.time()\\nwhile time.time()-t<0.4: pass'",
+                "{sys.executable} -c 'import os,sys; print(os.environ.get(\\"PYTHONPATH\\"), sys.modules[\\"sitecustomize\\"].__file__)'"]
+        res = [env.execute({{"command": c}}) for c in cmds]
+        n = 200; t = time.perf_counter()
+        for _ in range(n): env.execute({{"command": "true"}})
+        print(json.dumps({{"rc": [r["returncode"] for r in res], "child": res[-1]["output"].split(), "ms": (time.perf_counter() - t) / n * 1e3}}))
+    """)
+    runs = {}
+    for name, env in (("off", env_with(dict(kit, pythonpath=str(image)))), ("on", env_with(dict(kit, pythonpath=str(image)), python=True))):
+        if name == "off":
+            env["PYTHONPATH"] = str(image)
+        r = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, cwd=tmp_path)
+        assert r.returncode == 0, r.stderr
+        runs[name] = json.loads(r.stdout.splitlines()[-1])
+    on = runs["on"]
+    assert on["rc"] == [0, 0, 3, 0, 0] and on["child"] == [str(image), str(image / "sitecustomize.py")]
+    cmds = by_kind(pull(sp.new_state(kit))[0], "icmd", "py")
+    assert len(cmds) == 5 + 200
+    assert [(c["name"], c["rc"]) for c in cmds[:3]] == [("ls", 0), ("cat", 0), ("exit", 3)]
+    assert cmds[3]["u"] >= 0.35
+    extra = on["ms"] - runs["off"]["ms"]
+    print(f"Python hook: execute('true') {runs['off']['ms']:.3f} ms plain, {on['ms']:.3f} ms hooked, {extra:+.3f} ms per call")
+    assert extra <= 0.2
+
+
+# ---------------------------------------------------------------- rec.sh
+
+
+@pytest.mark.parametrize("shell", [pytest.param("dash", id="dash"), pytest.param("busybox", id="busybox")])
+def test_poller_under_posix_shells(tmp_path, shell):
+    if shutil.which(shell) is None:
+        pytest.skip(f"no {shell} on this node")
+    argv = [shell] if shell == "dash" else [shell, "sh"]
+    out = subprocess.run(argv + ["-c", sp.install_command(str(tmp_path / "k")).replace("setsid sh ", f"setsid {' '.join(argv)} ")],
+                         capture_output=True, timeout=10)  # fmt: skip
+    info = sp.parse_install(out.stdout)
+    assert info is not None, out
+    try:
+        check_poller(info, argv)
+    finally:
+        open(tmp_path / "k" / "stop", "w").close()
+
+
+def check_poller(info, argv):
+    state = sp.new_state(info)
+    t = time.time()
+    p = subprocess.Popen(["sleep", "1.2"])
+    time.sleep(0.3)
+    recs, pl = pull(state, shell=argv)
+    assert pl["ok"] and pl["rec"] and pl["bad"] == 0
+    p.wait()
+    t_end = time.time()
+    time.sleep(1.2)
+    recs, pl = pull(state, final=True, shell=argv)
+    assert pl["ok"] and pl["bad"] == 0
+    row = next(r for r in recs if r["kind"] == "iproc" and r["pid"] == p.pid)
+    assert row["comm"] == "sleep" and row["ppid"] == os.getpid()
+    assert abs(row["t0"] - t) < 0.05  # from starttime: exact to a tick plus the clock bound
+    assert row["t1"] <= t_end + 0.05 and t_end - 0.6 < row["t1"] and row["t1"] < row["t1_hi"] <= row["t1"] + 0.8
+    assert row["rss"] > 0 and "open" not in row
+    me = [r for r in recs if r["kind"] == "iproc" and r["pid"] == os.getpid()]
+    assert me and me[0]["open"] and me[0]["t1_hi"] is None  # still running at the final pull
+    time.sleep(0.7)
+    assert not os.path.exists(f"/proc/{info['rec']}") or open(f"/proc/{info['rec']}/stat").read().split()[2] == "Z"
+
+
+@pytest.mark.parametrize("n", [10, 50])
+def test_poller_cpu(tmp_path, n):
+    sleepers = [subprocess.Popen(["sleep", "100"]) for _ in range(n)]
+    try:
+        info = sp.parse_install(sh(sp.install_command(str(tmp_path / "k")), timeout=10).stdout)
+        rp = info["rec"]
+        time.sleep(1)
+        f0 = open(f"/proc/{rp}/stat").read().rsplit(") ", 1)[1].split()
+        time.sleep(20)
+        f1 = open(f"/proc/{rp}/stat").read().rsplit(") ", 1)[1].split()
+        ticks = sum(int(f1[i]) - int(f0[i]) for i in (11, 12, 13, 14))  # utime stime cutime cstime: incl. sleep children
+        own = sum(1 for d in os.listdir("/proc") if d.isdigit() and os.stat(f"/proc/{d}").st_uid == os.getuid())
+        pct = ticks / os.sysconf("SC_CLK_TCK") / 20 * 100
+        print(f"rec.sh at 0.5 s: {pct:.2f} % of one core with {n} sleepers ({own} processes of this uid visible)")
+        assert pct <= 5
+    finally:
+        for s in sleepers:
+            s.kill()
+            s.wait()
+        open(tmp_path / "k" / "stop", "w").close()
+
+
+# ---------------------------------------------------------------- parser
+
+
+def fake_state():
+    return sp.new_state({"d": "/tmp/.agprof", "clk_tck": 100, "pagesize": 4096, "_off": (1000.0, 1000.0)})
+
+
+def dump(cmd=b"", py=b"", proc=b"", live=None, offs=(0, 0, 0), end=True):
+    out = b"== clock 50.00 1050.00 50.00\n== rec 9 1\n"
+    for name, body, o in (("cmd.log", cmd, offs[0]), ("py.log", py, offs[1]), ("proc.log", proc, offs[2])):
+        out += f"== {name} {o} {len(body)}\n".encode() + body + b"\n"
+    if live is not None:
+        out += f"== live 0 {len(live)}\n".encode() + live + b"\n"
+    return out + (b"== end\n" if end else b"")
+
+
+GOOD_CMD = b"s 10 1 1050.000001 ls\ne 10 1050.5 2 1 2 30 4\n"
+GOOD_PROC = b"n 40.00 11 10 3900 sleep\nx 45.50 11 3900 45.00 120 7 300\ng 45.00 2000000 500000 3 1048576 2097152 1\n"
+
+
+def test_parser_reads_good_lines():
+    recs, p = sp.parse_pull(fake_state(), dump(GOOD_CMD, b"s 20 5 1050.1 grep\ne 20 1050.2 -9 0.01 -\n", GOOD_PROC))
+    assert p == {"ok": True, "in_clk": 1050.0, "bytes": p["bytes"], "rec": True, "bad": 0}
+    cmd, py, proc, res = recs
+    assert cmd == {"kind": "icmd", "src": "sh", "pid": 10, "ppid": 1, "t0": 1050.000001, "name": "ls", "t1": 1050.5, "rc": 2,
+                   "u": 0.01, "s": 0.02, "cu": 0.3, "cs": 0.04}  # fmt: skip
+    assert py["rc"] == -9 and py["u"] == 0.01 and py["s"] is None and py["src"] == "py"
+    assert proc == {"kind": "iproc", "pid": 11, "ppid": 10, "comm": "sleep", "t0": 1039.0, "t1": 1045.0, "t1_hi": 1045.5,
+                    "u": 1.2, "s": 0.07, "rss": 300 * 4096}  # fmt: skip
+    assert res == {"kind": "ires", "t": 1045.0, "cpu": 2.0, "thr": 0.5, "nthr": 3, "mem": 1048576, "peak": 2097152, "oom": 1}
+
+
+def test_parser_survives_hostile_dumps():
+    state = fake_state()
+    garbage = b"\x00\xff\xfe binary \x1b[31m\n" * 1000 + b"s x y z\ne 1 2\n" + b"n 1 2 3 4 " + b"A" * 5000 + b"\n"
+    forged = (b"n 40.00 12 1 100 ev il\nn 40.00 13 1 100 $(rm -rf /)\nn 40.00 14 1 100 \xe2\x9c\x93\n== proc.log 0 5\n"
+              b"n 40.00 15 1 100 ok\nn 40.00 16 1 100 $(reboot)\nn 40.00 17 1 100 ../../etc\n")
+    big = b"s 1 1 1.0 a\n" * (10 * 1024 * 1024 // 12)  # 10 MB
+    cases = [
+        None, 12, "", b"", b"\xff" * 100, b"== clock\n", dump(end=False), dump(garbage, garbage, garbage),
+        dump(proc=forged), dump(cmd=big), dump(cmd=b"s 1 2 1050.1 ok"), dump(cmd=GOOD_CMD)[:-30],
+        dump(cmd=GOOD_CMD).replace(b"== cmd.log 0 ", b"== cmd.log 0 9"), dump(cmd=GOOD_CMD).decode().replace("ls", "lé"),
+        dump(cmd=b"s 10 1 1050.000001 ls\ne 10 1050.5 99999999999999999999999 1 2 3 4\n"),
+    ]  # fmt: skip
+    for out in cases:
+        t = time.perf_counter()
+        recs, p = sp.parse_pull(state, out, final=True)
+        assert time.perf_counter() - t < 30
+        for r in recs:
+            assert r["kind"] in ("icmd", "iproc", "ires")
+            for k in ("name", "comm"):
+                assert r.get(k) is None or sp._NAME.fullmatch(r[k])
+    forged_recs, _ = sp.parse_pull(fake_state(), dump(proc=forged), final=True)
+    assert sorted((r["pid"], r["comm"]) for r in forged_recs) == [(14, None), (15, "ok"), (16, None), (17, None)]
+    assert state["dropped"] > 0
+
+
+def test_parser_reads_incrementally():
+    state = fake_state()
+    recs, p = sp.parse_pull(state, dump(b"s 10 1 1050.0 ls\ne 10 10"))
+    assert recs == [] and state["off"][0] == len(b"s 10 1 1050.0 ls\n")  # the cut line is read whole next time
+    rest = b"e 10 1050.5 0 1 1 1 1\n"
+    recs, p = sp.parse_pull(state, dump(rest, offs=(state["off"][0], 0, 0)))
+    assert [(r["pid"], r["t1"]) for r in recs] == [(10, 1050.5)] and state["off"][0] == len(b"s 10 1 1050.0 ls\n") + len(rest)
+    assert sp.pull_command(state) == f"sh /tmp/.agprof/rec.sh pull {state['off'][0]} 0 0 {sp.MAX_PULL}"
+    assert sp.pull_command(state, final=True).endswith(" final")
+    recs, p = sp.parse_pull(state, dump(b"s 11 1 1051.0 cat\n", proc=b"n 40.00 11 10 3900 cat\n", offs=(state["off"][0], 0, 0),
+                                        live=b"l 11 3900 49.50 3 1 10\nl 11 39"), final=True)  # fmt: skip
+    icmd, iproc = by_kind(recs, "icmd"), by_kind(recs, "iproc")
+    assert icmd[0]["noend"] and iproc[0]["open"] and iproc[0]["t1"] == 1049.5 and iproc[0]["t1_hi"] is None
+
+
+# ---------------------------------------------------------------- end to end
+
+
+SCRIPTED_AGENT = """
+import subprocess, sys
+calls = [("ls", "ls / >/dev/null", True, 0), ("cat", "cat /etc/hostname >/dev/null", True, 0), ("exit", "exit 3", True, 3),
+         (None, [sys.executable, "-c", "import time\\nt=time.time()\\nwhile time.time()-t<2: pass"], False, 0),
+         ("bash", ["bash", "-c", "grep -c root /etc/passwd >/dev/null"], False, 0), ("bash", ["bash", "-c", "false"], False, 1),
+         ("bash", ["bash", "-c", "sleep 0.3; exit 7"], False, 7), ("true", ["true"], False, 0)]
+for name, cmd, shell, rc in calls:
+    assert subprocess.run(cmd, shell=shell).returncode == rc
+"""
+
+
+@pytest.mark.skipif(BASH is None, reason="no bash")
+def test_end_to_end_scripted_agent(kit, tmp_path):
+    (tmp_path / "agent.py").write_text(SCRIPTED_AGENT)
+    state = sp.new_state(kit)
+    env = env_with(kit, python=True)
+    agent = subprocess.Popen(["bash", "-c", f"set -o pipefail; {sys.executable} {tmp_path / 'agent.py'} 2>&1 | cat"], env=env)
+    records = []
+    while agent.poll() is None:  # the host's periodic pulls, run while the agent runs
+        records += pull(state)[0]
+        time.sleep(0.7)
+    assert agent.returncode == 0
+    recs, p = pull(state, final=True)
+    records += recs
+    assert p["ok"] and state["bad"] == 0
+    py = by_kind(records, "icmd", "py")
+    names = ["ls", "cat", "exit", os.path.basename(sys.executable), "bash", "bash", "bash", "true"]
+    assert [(r["name"], r["rc"]) for r in py] == list(zip(names, [0, 0, 3, 0, 0, 1, 7, 0]))
+    sh_cmds = by_kind(records, "icmd", "sh")
+    agent_sh = next(r for r in sh_cmds if r["name"] == "set")  # the agent exec itself, as Harbor sends it
+    assert agent_sh["rc"] == 0 and agent_sh["ppid"] == os.getpid()
+    tools = [r for r in sh_cmds if r is not agent_sh]
+    assert [(r["name"], r["rc"]) for r in tools] == [("grep", 0), ("false", 1), ("sleep", 7)]
+    assert all(t["pid"] == p_["pid"] for t, p_ in zip(tools, py[4:7]))  # the same bash, seen by both hooks
+    busy = py[3]
+    row = next(r for r in by_kind(records, "iproc") if r["pid"] == busy["pid"])
+    assert abs(row["t0"] - busy["t0"]) < 0.03 and busy["t1"] - 0.55 < row["t1"] <= busy["t1"] + 0.02
+    assert row["u"] >= 1.4 and busy["u"] >= 1.8  # the row's CPU is as of its last tick
+    print(f"end to end: {len(py)} py icmd, {len(sh_cmds)} sh icmd, {len(by_kind(records, 'iproc'))} iproc, busy row t0 "
+          f"{(row['t0'] - busy['t0']) * 1e3:+.1f} ms from its icmd")  # fmt: skip
