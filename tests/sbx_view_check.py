@@ -1,15 +1,16 @@
 """Open a bundle with sandboxes in the real viewer (headless Chromium) and fail on any console error. Checks the
-sandboxes lane on the timeline, Rollout worker -> Tools -> Overview ("Becoming ready" and the other sandbox blocks)
-and One rollout (a sandbox lane, and the command and process rows when the bundle has them); takes screenshots in
-light and dark.
+sandboxes lane on the timeline (and that a click on it lists the rollouts alive there), the Sandboxes tab (summary, the
+phase bar, every rollout as a row, the long/open/failed commands, the collapsed details) and One rollout (the
+waterfall: phases, commands, processes, exit codes, folding, zoom; the detail panel and its flame); takes screenshots
+in light and dark.
 
     python sbx_view_check.py <shots_dir> <bundle> [--ro N] [--min-cmds N] [--calls start,stop,...]
 
 --ro: the rollout to open (default: the one with the most commands inside); --min-cmds: command rows One rollout must
-draw (0 for a bundle with no inside records); --calls: names the Calls table must list; --stacks: the rollout has
-stacks: check its flame, the flame of its `python3` tool call (a click on that command's row) and the stacks note.
+have (0 for a bundle with no inside records); --calls: names the Tools -> Calls table must list; --stacks: the rollout
+has stacks: check its flame, the flame of its `python3` tool call (a click on that command's row) and the stacks note.
 """
-import argparse, os, socket, subprocess, sys, time
+import argparse, os, socket, subprocess, sys, time, zlib
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 
@@ -20,11 +21,10 @@ ap.add_argument("--stacks", action="store_true")
 ap.add_argument("--cmd-frame", default="fib (solve.py", help="with --stacks: a frame every stack of the python3 tool call holds")
 ap.add_argument("--stacks-off", type=int, default=1, help="with --stacks: 1 when a sandbox's stacks went off (ptrace denied)")
 ap.add_argument("--cap", type=int, default=0, help="the MAX_CONCURRENT_ENVS the lane must draw (0: none, no dashed line)")
-ap.add_argument("--port", type=int, default=20000 + int(os.environ.get("SLURM_JOB_ID") or 0) % 20000,
-                help="the viewer's port (default from SLURM_JOB_ID, so jobs sharing a node do not collide)")
 args = ap.parse_args()
 out = Path(args.shots); out.mkdir(parents=True, exist_ok=True)
-PORT = args.port
+# a port of this job's own: jobs on one node must not share one
+PORT = 20000 + (int(os.environ.get("SLURM_JOB_ID") or os.getpid()) * 7 + zlib.crc32(args.shots.encode())) % 20000
 srv = subprocess.Popen([sys.executable, "-m", "trl_asyncgrpo_profile.cli", "view", args.bundle, "--port", str(PORT), "--no-browser"])
 for _ in range(240):
     try: socket.create_connection(("127.0.0.1", PORT), timeout=1).close(); break
@@ -48,112 +48,153 @@ try:
                 break
             page.wait_for_timeout(600)
             sfx = "" if scheme == "light" else "-dark"
-            info = page.evaluate("""() => ({trainers: R.trainers.length, sandboxes: R.sbx ? R.sbx.S.sb.length : 0,
-                cmds: R.sbx && R.sbx.C ? R.sbx.C.sb.length : 0, lane: TL.rows.some((r) => r.kind === 'sandboxes'),
+            info = page.evaluate("""() => ({trainers: R.trainers.length, sandboxes: R.sbx ? R.sbx.S.sb.length : 0, rollouts: R.sbx ? R.sbx.ros.length : 0,
+                cmds: R.sbx && R.sbx.C ? R.sbx.C.sb.length : 0, lane: TL.rows.some((r) => r.kind === 'sandboxes'), top: SBV.top,
                 lede: document.querySelector('#lede').innerText.slice(0, 200)})""")
             print(scheme, info)
+            need(page.locator("#toptabs").is_visible(), "the page has the top-level tabs")
+            need(info["top"] == ("run" if info["trainers"] else "sbx"), f"the Sandboxes tab opens first only without a trainer (open: {info['top']})")
+            # ---- the run tab: the timeline's sandboxes lane
+            page.click('#toptabs button[data-v="run"]'); page.wait_for_timeout(500)
             need(info["sandboxes"] > 0 and info["lane"], "the timeline has a sandboxes lane")
             cap = page.evaluate("sbCap().envs || 0")
             need(cap == args.cap, f"the sandboxes lane draws a cap only when one was set (expected {args.cap or 'none'}, drawn {cap or 'none'})")
-            page.screenshot(path=str(out / f"page{sfx}.png"), full_page=True)
+            page.screenshot(path=str(out / f"page-run{sfx}.png"), full_page=True)
             page.locator("#tlcard").screenshot(path=str(out / f"timeline{sfx}.png"))
-            box = page.locator("#lanes").bounding_box()
-            y = page.evaluate("TL.rows.find((r) => r.kind === 'sandboxes').y + 40")
             page.locator("#lanes").scroll_into_view_if_needed(); box = page.locator("#lanes").bounding_box()
-            page.mouse.move(box["x"] + box["width"] * 0.35, box["y"] + y); page.wait_for_timeout(300)
+            y = page.evaluate("TL.rows.find((r) => r.kind === 'sandboxes').y + 40")
+            # the middle of the first rollout: its sandbox is alive there
+            t_mid = page.evaluate("(() => { const r = R.sbx.ros[0] || {t0: R.sbx.S.t_ask[0], t1: R.sbx.S.t_ask[0] + 1}; return (r.t0 + r.t1) / 2; })()")
+            page.evaluate(f"setView({t_mid} - 60, {t_mid} + 60, true)"); page.wait_for_timeout(300)
+            x = page.evaluate(f"TL.lab + (({t_mid} - VIEW[0]) / (VIEW[1] - VIEW[0])) * (TL.w - TL.lab - 8)")
+            page.mouse.move(box["x"] + x, box["y"] + y); page.wait_for_timeout(300)
             need("alive" in page.locator("#tip").inner_text(), "hovering the sandboxes lane says how many are alive")
+            if info["rollouts"]:
+                page.mouse.click(box["x"] + x, box["y"] + y); page.wait_for_timeout(600)
+                st = page.evaluate("({top: SBV.top, at: SBV.at, rows: document.querySelectorAll('#sbxcard tr[data-ro]').length})")
+                need(st["top"] == "sbx" and st["at"] is not None and st["rows"] >= 1, f"a click on the sandboxes lane lists the rollouts alive there ({st})")
+                page.evaluate("SBV.at = null")
+            # ---- Tools: a pointer to the Sandboxes tab, no sandbox blocks of its own
+            page.click('#toptabs button[data-v="run"]'); page.wait_for_timeout(300)
             page.evaluate("select('rollout')"); page.wait_for_timeout(300)
             tabs = page.locator("#d-tabs button")
             idx = [i for i in range(tabs.count()) if tabs.nth(i).inner_text().strip() == "Tools"]
             need(bool(idx), "the rollout worker has a Tools tab")
             if not idx: break
             tabs.nth(idx[0]).click(); page.wait_for_timeout(400)
-            page.click('#tool-sub button[data-k="overview"]'); page.wait_for_timeout(700)
+            page.click('#tool-sub button[data-k="overview"]'); page.wait_for_timeout(600)
             pane = page.locator("#tool-pane").inner_text()
-            for want in ("Becoming ready", "Sandbox time", "Commands", "Left running"):
-                need(want in pane, f"Overview shows {want!r}")
-            need(page.locator("#sb-ready").count() == 1, "Overview draws the asked -> ready histogram")
-            page.evaluate("document.querySelector('#drill').scrollIntoView({block:'start'})"); page.wait_for_timeout(200)
-            page.locator("#drill").screenshot(path=str(out / f"overview{sfx}.png"))
-            page.wait_for_timeout(400)   # an element screenshot resizes the page, and the drilldown redraws 120 ms after
-            h = page.locator("#tool-pane h4", has_text="Becoming ready")
-            if h.count():
-                h.first.scroll_into_view_if_needed(); page.wait_for_timeout(100)
-                bb = h.first.bounding_box()
-                page.screenshot(path=str(out / f"becoming-ready{sfx}.png"), clip={"x": 0, "y": max(0, bb["y"] - 8), "width": 1500, "height": 440})
+            need("Sandboxes" in pane and "Becoming ready" not in pane, "Tools -> Overview points to the Sandboxes tab instead of repeating it")
+            need(page.locator("#tool-pane details").count() >= 1, "Tools -> Overview folds the percentage breakdowns away on a sandbox run")
             if args.calls:
                 page.click('#tool-sub button[data-k="calls"]'); page.wait_for_timeout(500)
                 page.select_option("#tc-per", "100"); page.wait_for_timeout(300)
                 text = " ".join(page.locator("#tool-pane tbody tr").all_inner_texts())
                 for want in args.calls.split(","):
                     need(want in text, f"Calls table lists {want!r}")
-            # One rollout: the one asked for, else the one with the most commands inside
-            ro = args.ro if args.ro is not None else page.evaluate("""() => { const C = R.sbx && R.sbx.C; if (!C) return R.rollouts.id.find((id, k) => (R.rollouts.sb[k] || []).length) ?? R.rollouts.id[0];
+            # ---- the Sandboxes tab
+            page.click('#toptabs button[data-v="sbx"]'); page.wait_for_timeout(500)
+            page.evaluate("SBV.sub = 'all'; SBV.lvl = null; SBV.at = null; sbxRender()"); page.wait_for_timeout(300)
+            card = page.locator("#sbxcard"); txt = card.inner_text()
+            for want in ("Sandboxes", "capture level") + (("Where sandbox time goes", "All rollouts") if info["rollouts"] else ()):
+                need(want in txt, f"the Sandboxes tab shows {want!r}")
+            nrow = page.locator("#sbxcard tr[data-ro]").count()
+            need(nrow == min(200, info["rollouts"]), f"All rollouts has one row per rollout ({nrow} of {info['rollouts']})")
+            if info["cmds"]:
+                need("Long, open and failed commands" in txt, "the Sandboxes tab lists the long, open and failed commands")
+            if info["rollouts"]:
+                page.click("#sbxcard details.sbx-det summary"); page.wait_for_timeout(200)
+                det = page.locator("#sbxcard details.sbx-det").inner_text()
+                for want in ("Becoming ready", "Host calls into the sandboxes") + (("Programs",) if info["cmds"] else ()):
+                    need(want in det, f"the collapsed details hold {want!r}")
+                page.click("#sbxcard details.sbx-det summary"); page.wait_for_timeout(200)
+            need(page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1"), "the Sandboxes tab does not scroll sideways")
+            card.screenshot(path=str(out / f"sandboxes{sfx}.png"))
+            if not info["rollouts"]: page.close(); continue
+            # ---- One rollout: the one asked for, else the one with the most commands inside
+            ro = args.ro if args.ro is not None else page.evaluate("""() => { const C = R.sbx.C; if (!C) return R.sbx.ros[0].id;
                 const n = new Map(); C.ro.forEach((r) => n.set(r, (n.get(r) || 0) + 1)); return [...n.entries()].sort((a, b) => b[1] - a[1])[0][0]; }""")
-            page.click('#tool-sub button[data-k="rollout"]'); page.wait_for_timeout(400)
-            page.fill("#ro-id", str(ro)); page.dispatch_event("#ro-id", "change"); page.wait_for_timeout(600)
-            rows = page.evaluate(f"(() => {{ const k = R.rollouts.id.indexOf({ro}); const r = sbRolloutRows({ro}, R.rollouts.t0[k], R.rollouts.t1[k]); return {{lane: r.filter((x) => x.kind === 'lane').length, cmd: r.filter((x) => x.kind === 'cmd').length, proc: r.filter((x) => x.kind === 'proc').length, failed: r.filter((x) => x.kind === 'cmd' && R.sbx.C.rc[x.c]).length}}; }})()")
+            page.locator(f'#sbxcard tr[data-ro="{ro}"]').click(); page.wait_for_timeout(600)
+            rows = page.evaluate("""(() => { const a = SBV.allRows; return {id: SBV.cur && SBV.cur.id, svg: !!document.querySelector('#sbw svg'), life: a.filter((x) => x.kind === 'life').length,
+                phase: a.filter((x) => x.kind === 'phase').length, cmd: a.filter((x) => x.kind === 'cmd').length, proc: a.filter((x) => x.kind === 'proc').length,
+                failed: a.filter((x) => x.kind === 'cmd' && x.fail).length, model: a.filter((x) => x.kind === 'model').length, state: a.filter((x) => x.kind === 'state').length,
+                drawn: document.querySelectorAll('#sbw g.wr').length}; })()""")
             print("one rollout", ro, rows)
-            need(rows["lane"] >= 1 and page.locator("#ro-sbx").count() == 1, f"One rollout {ro} draws a sandbox lane")
-            need(rows["cmd"] >= args.min_cmds, f"One rollout {ro} draws at least {args.min_cmds} command rows ({rows['cmd']})")
+            need(rows["id"] == ro and rows["svg"] and rows["life"] == 1 and rows["phase"] >= 1, f"One rollout {ro} draws its waterfall with a sandbox row and phase rows")
+            need(rows["cmd"] >= args.min_cmds, f"One rollout {ro} has at least {args.min_cmds} command rows ({rows['cmd']})")
             if args.min_cmds:
-                need(rows["proc"] >= 1, f"One rollout {ro} draws process rows ({rows['proc']})")
-            page.evaluate("document.querySelector('#drill').scrollIntoView({block:'start'})"); page.wait_for_timeout(200)
-            page.locator("#drill").screenshot(path=str(out / f"one-rollout{sfx}.png"))
+                need(rows["proc"] >= 1, f"One rollout {ro} has process rows ({rows['proc']})")
+                need(rows["state"] == 1, "the agent run has its 'what it waits on' row")
+            if rows["failed"]:
+                need(any(t.startswith("exit ") for t in page.evaluate("[...document.querySelectorAll('#sbw svg text')].map((t) => t.textContent)")), "a failed command shows its exit code in the status column")
+            ticks = page.evaluate("[...document.querySelectorAll('#sbw svg text')].map((t) => t.textContent)")
+            need(any(t.startswith("+") and t.endswith(" s") for t in ticks), "the waterfall's axis is in +N s from the rollout's start")
+            page.evaluate("document.querySelector('#sbxcard').scrollIntoView({block:'start'})"); page.wait_for_timeout(200)
+            page.locator("#sbw").screenshot(path=str(out / f"waterfall{sfx}.png"))
+            # hover a command (a failed one if any) and keep the hover card in the shot
             if rows["cmd"]:
-                # hover the first failed command (else the first command) and keep the hover card in the shot
-                bb = page.evaluate("(() => { const c = document.querySelector('#ro-sbx'); c.scrollIntoView({block: 'center'}); const r = c.getBoundingClientRect(); return {x: r.x, y: r.y}; })()")
-                page.wait_for_timeout(200)
-                y, x = page.evaluate(f"""(() => {{ const k = R.rollouts.id.indexOf({ro}), a = R.rollouts.t0[k], b = R.rollouts.t1[k], rows = sbRolloutRows({ro}, a, b), C = R.sbx.C;
-                    let y = 0, hit = null; for (const r of rows) {{ if (r.kind === 'cmd' && !C.run[r.c] && (!hit || (C.rc[r.c] && !C.rc[hit.c]))) hit = {{...r, y}}; y += r.h; }}
-                    const w = document.querySelector('#ro-sbx').clientWidth, t = (C.t0[hit.c] + (C.t1[hit.c] ?? C.t0[hit.c])) / 2;
-                    return [hit.y + hit.h / 2, 170 + ((t - a) / (b - a)) * (w - 176)]; }})()""")
-                page.mouse.move(bb["x"] + x, bb["y"] + y); page.wait_for_timeout(300)
-                need(page.locator("#tip").is_visible(), "a command row has a hover card")
-                page.screenshot(path=str(out / f"one-rollout-hover{sfx}.png"), clip={"x": 0, "y": max(0, bb["y"] + y - 200), "width": 1500, "height": 420})
+                rid = page.evaluate("(() => { const v = SBV.geo.vis, C = R.sbx.C; const r = v.find((x) => x.kind === 'cmd' && x.fail && !C.run[x.sel.c]) || v.find((x) => x.kind === 'cmd' && !C.run[x.sel.c]) || v.find((x) => x.kind === 'cmd'); return r ? r.id : null; })()")
+                if rid is not None:
+                    g = page.locator(f'#sbw g.wr[data-r="{rid}"]'); g.scroll_into_view_if_needed(); bb = g.bounding_box()
+                    x0 = page.evaluate("SBV.geo.X0")
+                    page.mouse.move(bb["x"] + x0 + 40, bb["y"] + bb["height"] / 2); page.wait_for_timeout(300)
+                    need(page.locator("#tip").is_visible(), "a command row has a hover card")
+                    page.screenshot(path=str(out / f"one-rollout-hover{sfx}.png"), clip={"x": 0, "y": max(0, bb["y"] - 200), "width": 1500, "height": 420})
+                    page.mouse.move(5, 5)
+            # fold and unfold the sandbox row
+            n0 = page.locator("#sbw g.wr").count()
+            page.locator("#sbw text[data-fold]").first.click(); page.wait_for_timeout(200)
+            n1 = page.locator("#sbw g.wr").count()
+            page.locator("#sbw text[data-fold]").first.click(); page.wait_for_timeout(200)
+            n2 = page.locator("#sbw g.wr").count()
+            need(n1 == 1 and n2 == n0, f"the sandbox row folds and unfolds ({n0} -> {n1} -> {n2} rows)")
+            # zoom: drag across the track, double-click to reset
+            page.locator("#sbw").scroll_into_view_if_needed()
+            bb = page.locator("#sbw svg").bounding_box(); x0, rw = page.evaluate("[SBV.geo.X0, SBV.geo.RW]")
+            yy = bb["y"] + 60
+            page.mouse.move(bb["x"] + x0 + (rw - x0) * 0.5, yy); page.mouse.down(); page.mouse.move(bb["x"] + x0 + (rw - x0) * 0.6, yy, steps=5); page.mouse.up(); page.wait_for_timeout(400)
+            z = page.evaluate("SBV.range")
+            need(z is not None and z[1] > z[0], f"dragging across the track zooms in ({z})")
+            page.locator("#sbw").scroll_into_view_if_needed()
+            bb = page.locator("#sbw svg").bounding_box()
+            page.mouse.dblclick(bb["x"] + x0 + 50, bb["y"] + 60); page.wait_for_timeout(400)
+            need(page.evaluate("SBV.range") is None, "double-clicking the track resets the zoom")
+            # the detail panel of the default selection (the agent run, else the sandbox)
+            need(page.locator("#sbd h3").count() == 1, "the detail panel shows the selected row")
+            page.locator("#sbd").screenshot(path=str(out / f"detail{sfx}.png"))
+            if args.min_cmds:
+                need(page.locator("#sbturns tbody tr").count() >= 1, "the turn list has a row per model call")
             if args.stacks:
-                page.fill("#ro-id", str(ro)); page.dispatch_event("#ro-id", "change"); page.wait_for_timeout(500)
-                notes = page.evaluate("R.sbx.S.sb.map((g, i) => sbNote(i))")
+                notes = page.evaluate("R.sbx.S.sb.map((g, i) => sbStkNote(i))")
                 need(any("stacks:" in n and "samples at 20 Hz" in n for n in notes), "a sampled sandbox's note gives its samples and rate")
                 if args.stacks_off:
                     need(any("stacks off: ptrace denied" in n for n in notes), "a sandbox whose stacks went off says why")
-                stk = page.locator("#ro-stk")
-                need(stk.locator("canvas.flame").count() == 1, f"One rollout {ro} draws a flame of its stacks")
-                txt = stk.inner_text()
-                need("Stacks inside" in txt and "samples at 20 Hz" in txt, f"the rollout flame says what it holds: {txt[:120]!r}")
-                page.evaluate("document.querySelector('#ro-stk').scrollIntoView({block:'start'})"); page.wait_for_timeout(200)
-                stk.screenshot(path=str(out / f"stacks-rollout{sfx}.png"))
-                # hover the widest frame under the agent, so the shot has a hover card
-                fb = stk.locator("canvas.flame").bounding_box()
-                page.mouse.move(fb["x"] + fb["width"] * 0.3, fb["y"] + 19 * 4 + 8); page.wait_for_timeout(300)
-                need(page.locator("#tip").is_visible() and "samples" in page.locator("#tip").inner_text(), "a frame of the flame has a hover card")
-                page.screenshot(path=str(out / f"stacks-rollout-hover{sfx}.png"), clip={"x": 0, "y": max(0, fb["y"] - 60), "width": 1500, "height": min(700, fb["height"] + 200)})
+                # the sandbox row: every sample of the sandbox
+                page.evaluate("SBV.sel = SBV.allRows[0]; SBV.fpath = null; sbxWaterfall(); sbxDetail()"); page.wait_for_timeout(300)
+                d = page.locator("#sbd")
+                need(d.locator("svg.sbfl").count() == 1 and "samples at 20 Hz" in d.inner_text(), f"the sandbox row draws a flame of its stacks: {d.inner_text()[:120]!r}")
+                need(d.locator("table.sbx-self tbody tr").count() >= 1, "the flame has a self-time table")
+                d.screenshot(path=str(out / f"stacks-rollout{sfx}.png"))
                 # click the python3 tool call's row: the flame of that command
-                y = page.evaluate(f"""(() => {{ const k = R.rollouts.id.indexOf({ro}), rows = sbRolloutRows({ro}, R.rollouts.t0[k], R.rollouts.t1[k]), C = R.sbx.C;
-                    let y = 0; for (const r of rows) {{ if (r.kind === 'cmd' && C.name[r.c] === 'python3' && !C.run[r.c]) return y + r.h / 2; y += r.h; }} return null; }})()""")
-                need(y is not None, "the rollout has a python3 tool call row")
-                if y is not None:
-                    page.evaluate("document.querySelector('#ro-sbx').scrollIntoView({block:'center'})"); page.wait_for_timeout(200)
-                    cb = page.locator("#ro-sbx").bounding_box()
-                    page.mouse.click(cb["x"] + 60, cb["y"] + y); page.wait_for_timeout(500)
-                    txt = stk.inner_text()
-                    need("command python3" in txt and stk.locator("canvas.flame").count() == 1, f"a click on the python3 row draws that command's flame: {txt[:100]!r}")
-                    root = page.evaluate("(() => { const K = R.sbx.K, C = R.sbx.C; const c = C.name.findIndex((n, i) => n === 'python3' && C.ro[i] === %d && !C.run[i]); const rows = sbStkRows(R.rollouts.sb[R.rollouts.id.indexOf(%d)], c); return rows.map((j) => K.stacks[K.stack[j]].map((f) => K.frames[f]).join(';')); })()" % (ro, ro))
-                    need(root and all(args.cmd_frame in x for x in root), f"the python3 command's flame holds the tool's frames only ({len(root)} rows)")
-                    page.evaluate("document.querySelector('#ro-stk').scrollIntoView({block:'start'})"); page.wait_for_timeout(200)
-                    stk.screenshot(path=str(out / f"stacks-command{sfx}.png"))
-                    if stk.locator(".stk-all").count():
-                        stk.locator(".stk-all").click(); page.wait_for_timeout(300)
-                        need("rollout" in stk.inner_text()[:80], "the Whole rollout button brings the rollout flame back")
+                rid = page.evaluate("(() => { const r = SBV.allRows.find((x) => x.kind === 'cmd' && x.label === 'python3' && !R.sbx.C.run[x.sel.c]); if (!r) return null; for (const a of r.anc) a.open = true; sbxWaterfall(); return r.id; })()")
+                need(rid is not None, "the rollout has a python3 tool call row")
+                if rid is not None:
+                    g = page.locator(f'#sbw g.wr[data-r="{rid}"]'); g.scroll_into_view_if_needed(); bb = g.bounding_box()
+                    page.mouse.click(bb["x"] + 200, bb["y"] + bb["height"] / 2); page.wait_for_timeout(500)
+                    txt = d.inner_text()
+                    need(txt.startswith("python3") and d.locator("svg.sbfl").count() == 1, f"a click on the python3 row draws that command's flame: {txt[:100]!r}")
+                    rows_ok = page.evaluate("""(() => { const K = R.sbx.K, c = SBV.sel.sel.c, set = new Set([c]); const walk = (x) => { for (const k of R.sbx.kids.get(x) || []) { set.add(k); walk(k); } }; walk(c);
+                        const js = (R.sbx.stk.get(SBV.cur.g) || []).filter((j) => K.cmd[j] != null && set.has(K.cmd[j])); return js.map((j) => K.stacks[K.stack[j]].map((f) => K.frames[f]).join(';')); })()""")
+                    need(rows_ok and all(args.cmd_frame in x for x in rows_ok), f"the python3 command's flame holds the tool's frames only ({len(rows_ok)} rows)")
+                    d.screenshot(path=str(out / f"stacks-command{sfx}.png"))
             if scheme == "light":  # a rollout on a sandbox with an aligned clock, and one with durations only
                 for clk in ("sb", "dur"):
-                    other = page.evaluate(f"(() => {{ const S = R.sbx.S, i = S.clk.findIndex((c, i) => c === '{clk}' && S.ro[i] >= 0 && S.n_cmd[i]); return i < 0 ? null : S.ro[i]; }})()")
+                    other = page.evaluate(f"(() => {{ const S = R.sbx.S, i = S.clk.findIndex((c, i) => c === '{clk}' && R.sbx.byRo.has(S.ro[i]) && S.n_cmd[i]); return i < 0 ? null : S.ro[i]; }})()")
                     if other is None: continue
-                    page.fill("#ro-id", str(other)); page.dispatch_event("#ro-id", "change"); page.wait_for_timeout(500)
-                    page.evaluate("document.querySelector('#ro-sbx').scrollIntoView({block:'start'})"); page.wait_for_timeout(200)
-                    page.locator("#ro-sbx").screenshot(path=str(out / f"one-rollout-clock-{clk}.png"))
-                    note = page.evaluate(f"sbNote(R.sbx.S.ro.indexOf({other}))")
-                    need(("aligned to" if clk == "sb" else "durations only") in note, f"the {clk} sandbox's note gives its clock: {note[-90:]}")
+                    page.evaluate(f"sbxOpen({other}); SBV.sel = SBV.allRows[0]; sbxWaterfall(); sbxDetail()"); page.wait_for_timeout(500)
+                    page.locator("#sbw").screenshot(path=str(out / f"one-rollout-clock-{clk}.png"))
+                    note = page.locator("#sbd").inner_text()
+                    need(("aligned to" if clk == "sb" else "durations only") in note, f"the {clk} sandbox's detail gives its clock: {note[:160]!r}")
             page.close()
         b.close()
 finally:

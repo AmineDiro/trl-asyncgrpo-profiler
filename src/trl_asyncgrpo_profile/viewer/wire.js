@@ -65,7 +65,8 @@ function wire() {
       if (d.moved && d.clip) { const a = Math.min(d.t0, d.t1), b = Math.max(d.t0, d.t1); if (b - a > 0.02) setView(a, b, true); else drawLanes(); }
       else if (!d.moved) {
         const sp = spanAt(h0.row, h0.t);
-        if (h0.row?.id === "steps" && sp) zoomTo(sp.t0, sp.t1);
+        if (h0.row?.kind === "sandboxes" && R.sbx?.ros.some((r) => r.base <= h0.t && r.end >= h0.t)) sbxAlive(h0.t);   // the rollouts alive here, in the Sandboxes tab
+        else if (h0.row?.id === "steps" && sp) zoomTo(sp.t0, sp.t1);
         else if (sp) { TL.pin = TL.pin && TL.pin.t0 === sp.t0 && TL.pin.name === sp.name ? null : { ...sp, lane: h0.row.id }; drawLanes(); readout(); }
         else { TL.pin = null; playT = h0.t; drawReplay(playT); drawOverview(); drawLanes(); readout(); }
       }
@@ -125,7 +126,7 @@ function wire() {
     refresh();
   };
   matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", () => refresh());
-  let rt; addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(() => { drawOverview(); drawLanes(); renderDrill(); }, 120); });
+  let rt; addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(() => { if (SBV.top === "sbx") { if (innerWidth !== SBV.w) sbxRender(); return; } drawOverview(); drawLanes(); renderDrill(); }, 120); });
 }
 function tick(now) {
   if (!playing) return;
