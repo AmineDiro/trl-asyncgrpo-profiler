@@ -14,7 +14,8 @@ profiles/qwen-4gpu/
   trainer_r0.jsonl        one file per process, append only (plus a .pid file each, used to name processes)
   trainer_r1.jsonl
   rollout.jsonl
-  ext/envsrv-<pid>.jsonl  an env server under `agprof exec --out`: sandboxes, trials, model calls (docs/SANDBOX.md)
+  ext/envsrv-<pid>.jsonl  an env server under `agprof exec --out`: sandboxes, trials, model calls, and what its
+                          sandboxes' in-box kit read back (commands, processes, clock brackets) (docs/SANDBOX.md)
   telemetry.jsonl         sidecar: GPU, process, host, vLLM samples
   health_probe.jsonl      sidecar: /health probe
   processes.jsonl         sidecar: pid -> role, each time the process set changes
@@ -63,7 +64,7 @@ kernels.json              GPU kernel view
 extra/<key>.json          other parts of the run, e.g. extra/health_probes.json, extra/tools.json, extra/rollouts.json,
                           extra/waits.json (waits grouped by what was waited on), extra/http_errors.json,
                           extra/task_waits.json, extra/task_samples.json (columns of each: docs/TOOLS.md, "In the bundle"),
-                          extra/sandboxes.json (docs/SANDBOX.md)
+                          extra/sandboxes.json, extra/sbcmds.json, extra/sbprocs.json (docs/SANDBOX.md, "In the bundle")
 findings.json             optional, hand-written findings (a findings.json in the capture dir is picked up by the build)
 ```
 

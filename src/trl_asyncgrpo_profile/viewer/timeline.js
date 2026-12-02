@@ -7,8 +7,9 @@ function tlRows() {
     if (t === R.trainers[0] && R.causeSeg?.length) rows.push({ id: "cause", label: "↳ waiting because", h: 16, kind: "cause" });
   }
   for (const v of R.vllms) rows.push({ id: v, label: `vLLM ${v.slice(5)}`, h: 52, kind: "vllm" });
-  rows.push({ id: "rollout", label: "rollouts running", h: 72, kind: "rollout" });
+  if (R.trainers.length || R.series.queue) rows.push({ id: "rollout", label: "rollouts running", h: 72, kind: "rollout" });   // not for an env server profiled on its own
   if (R.tl && R.series.tools) rows.push({ id: "tools", label: R.tl.tw && R.tl.n ? "tool calls, task waits" : R.tl.tw ? "task waits" : "tool calls", h: 104, kind: "tools" });
+  if (R.sbx) rows.push({ id: "sandboxes", label: "sandboxes", h: 70, kind: "sandboxes" });
   if (R.http_errors?.rows?.length) rows.push({ id: "httperr", label: "failed requests", h: 16, kind: "httperr" });
   if (R.series.queue?.loop_lag_s?.some((v) => v > 0.05)) rows.push({ id: "looplag", label: "event loop lag", h: 26, kind: "heat", arr: R.series.queue.loop_lag_s, c: "--c-wait", max: 1 });
   if (R.series.queue?.depth) rows.push({ id: "queue", label: "queue depth", h: 40, kind: "series", arr: R.series.queue.depth, c: "--c-score" });
@@ -156,6 +157,7 @@ function drawLanes() {
         else if (s.name === "score_block") { ctx.fillStyle = cssv("--heat3"); ctx.fillRect(X(s.t0), base + 1, Math.max(1, X(s.t1) - X(s.t0)), 5); }
       }
     } else if (r.kind === "tools") drawToolsLane(ctx, X, r, v0, v1, clipL, w);
+    else if (r.kind === "sandboxes") drawSandboxLane(ctx, X, r, v0, v1, clipL, w);
     else if (r.kind === "httperr") drawHttpErrLane(ctx, X, r, v0, v1);
     else if (r.kind === "series") drawArea(ctx, X, r.arr, r, v0, v1, cssv(r.c));
     else if (r.kind === "heat") drawHeat(ctx, X, r.arr, r, v0, v1, cssv(r.c), r.max);
@@ -190,6 +192,8 @@ function drawLanes() {
     + `<span class="sep">rollouts running:</span><span><i style="background:${stageColor("generating")}"></i>requests generating</span><span><i class="hat"></i>new rollouts on hold (could run, not started)</span>`
     + (R.tl ? `<span class="sep">tool calls:</span><span><i style="background:${cssv("--c-score")}"></i>calls running</span><span><i style="background:${cssv("--c-wait")}"></i>calls ${R.tl.waitWord}</span>${R.tl.limit ? `<span><i style="background:${cssv("--c-pause")}"></i>one call takes every slot</span>` : ""}${R.tl.tw ? `<span><i style="background:${cssv("--c-other")}"></i>tasks parked (not calls)</span>` : ""}`
       + `<div class="tl-note" style="border-left-color:var(--c-wait)"><b>Tool calls lane.</b> ${R.tl.limit ? "Calls running, up to the pool size (dashed line), and calls waiting for a slot on their own scale; each label gives the largest number. The strip along the top marks a call that takes every slot: hatched while it collects them, solid while it runs. While it is there no other call can start, so the waiting band grows." : "No limit was declared or found for the calls of this run, so there is no pool and no slot: the bands are how many calls run and how many have not started yet, each on its own scale."}${R.tl.tw ? " <b>Tasks parked</b> are tasks of a rollout waiting for something that is not a call (a teammate's message, an event, a future). They are not tool calls and hold nothing." : ""}</div>` : "")
+    + (R.sbx ? `<span class="sep">sandboxes:</span><span><i style="background:${cssv("--c-score")}"></i>busy (a call running)</span><span><i style="background:color-mix(in srgb, ${cssv("--c-score")} 30%, transparent)"></i>idle</span><span><i style="background:${hatchCss(cssv("--c-collate"))}"></i>starting</span>${sbCap().envs || sbCap().starts ? `<span><i style="background:${hatchCss(cssv("--c-wait"))}"></i>waiting for a start slot</span>` : ""}<span><i style="background:${cssv("--c-other")}"></i>stopping</span>`
+      + `<div class="tl-note" style="border-left-color:var(--c-score)"><b>Sandboxes lane.</b> How many sandboxes are alive, stacked by state: busy while the env server runs a call in them (setup, the agent run, grading), idle while up with no call, starting from the moment one is asked for until it is up, stopping until it is gone. ${sbCap().envs ? `The dashed line is the env server's MAX_CONCURRENT_ENVS = ${sbCap().envs}; red hatching is sandboxes asked for and waiting for a start slot.` : sbCap().starts ? `The env server allows ${sbCap().starts} sandbox starts at once; red hatching is sandboxes waiting for a start slot.` : "No cap was set on the env server, so there is no line and nothing to wait for."}</div>` : "")
     + `<div class="tl-note"><b>Rollouts running lane.</b> Its height is how many rollouts may run at once. Orange is how many are running. Hatching is room for more that the worker is not using: it puts new rollouts on hold once queued and running rollouts already cover <code>max_staleness</code> training steps. Running rollouts keep generating, so orange and hatching show together. <b>Waiting because</b> is coloured only while the trainer waits for data. Hover any lane for what its colour means at that moment.</div>`;
 }
 // concurrent rollout slots: the worker's cap (max_concurrent_rollouts, lowered by the KV-cache controller)
@@ -283,6 +287,7 @@ function laneTip(hv) {
     return st?.paused ? card(stageColor("paused"), "paused for a weight sync", "The engine holds its running requests while new weights load.") : card(stageColor("generating"), `${tel && run != null ? fmtN(run) + " requests running" : "generating"}`, "Height = requests this engine is decoding right now.");
   }
   if (r.kind === "tools") return toolsLaneTip(card, t, k);
+  if (r.kind === "sandboxes") return sandboxLaneTip(card, t);
   if (r.kind === "httperr") return httpErrLaneTip(card, t);
   if (r.kind === "rollout") {
     const st = stateAt(t), out = st.inflight.reduce((a, b) => a + b, 0), cap = slotCap(), free = Math.max(0, cap - out);

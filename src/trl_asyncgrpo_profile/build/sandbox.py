@@ -7,9 +7,15 @@ driver). Each file numbers its own sandboxes, so a sandbox is (file, sb) here an
 
 Join: a TRL rollout -> its trial by the `ext` record's trial hash (the trial name OpenEnv returned), cross-checked
 with the capture session hash against the trial's key hashes; a trial built in the rollout child itself (white-box
-Harbor) carries the rollout it ran in. A model call (`preq`) -> its trial by the session hash. A trial no TRL rollout
-claims (an env server profiled alone, or a rollout whose result was lost) gets a rollout row of its own, so its
-sandbox rows still have a rollout to sit in. Pairing such a trial with a TRL rollout by time is not done here.
+Harbor) carries the rollout it ran in. A model call (`preq`) -> its trial by the session hash. A TRL rollout whose
+result was lost (`ext.trial` null) is paired by time with the one trial nobody claimed whose window overlaps it,
+when exactly one such pair exists (`join: "time"`). A trial no TRL rollout claims (an env server profiled alone, or
+an ambiguous lost result) gets a rollout row of its own, so its sandbox rows still have a rollout to sit in.
+
+Inside a sandbox (the in-box kit's `icmd`, `iproc`, `sbpull` records): every stamp is on the sandbox's clock. The
+builder bounds that clock's offset from the host's with each pull's send/receive bracket, then writes the commands
+(`extra/sbcmds.json`, nested by parent pid, tied to their rollout and to the host exec they ran under) and the
+processes (`extra/sbprocs.json`) on the host clock, with the bound as `unc`.
 """
 
 import collections
@@ -18,8 +24,15 @@ import os
 
 
 PHASES = ("session", "start", "setup", "agent", "download", "grade", "teardown", "exec")
-SANDBOX_KINDS = ("sbx0", "sbx", "tev", "trial", "ext", "preq", "sbsrv", "auto")
+SANDBOX_KINDS = ("sbx0", "sbx", "tev", "trial", "ext", "preq", "sbsrv", "auto", "icmd", "iproc", "ires", "sbpull")
 LEVEL_WHY = {"no kit": "in-box kit not installed"}
+# Backends whose sandbox runs on another machine, so its clock is not the host's. Any other backend (Apptainer,
+# Podman, Docker, a local box) shares the host kernel's clock unless its pull brackets say otherwise.
+REMOTE_BACKENDS = ("hf-sandbox", "e2b", "daytona", "modal", "runloop", "gke", "islo", "tensorlake")
+SLACK_S = 0.002  # a same-clock sandbox's brackets may miss 0 by this much (the stamps are rounded)
+WRAPPERS = ("cd", "export", "set", "timeout", "env")  # a command named by one of these is named by its longest child
+POLL_S = 0.6  # the poller sees a process up to one tick (0.5 s) after it started
+PROCS_KEPT = 64  # processes per sandbox kept in detail; the rest are folded by name
 
 
 def jl(path):
@@ -53,6 +66,8 @@ def ext_window(raw):
     ts = []
     for _, recs in ext_files(raw):
         for r in recs:
+            if r["k"] in ("icmd", "iproc", "ires"):  # stamps on a sandbox's own clock
+                continue
             for k in ("t", "t0", "tq", "t1", "t_down1"):
                 if isinstance(r.get(k), (int, float)):
                     ts.append(r[k])
@@ -76,6 +91,81 @@ def _union(ivs):
     return tot
 
 
+def _merge(ivs):
+    out = []
+    for a, b in sorted(ivs):
+        if out and a <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return out
+
+
+def _cut(ivs, holes):
+    """The parts of the merged intervals `ivs` outside the merged intervals `holes`."""
+    out = []
+    for a, b in ivs:
+        for c, d in holes:
+            if d <= a or c >= b:
+                continue
+            if c > a:
+                out.append([a, c])
+            a = max(a, d)
+            if a >= b:
+                break
+        if a < b:
+            out.append([a, b])
+    return out
+
+
+def clock_bounds(brackets):
+    """
+    Bounds on a sandbox clock's offset from the host's (`inside - host`), from exec brackets `(t0, t1, inside)`: the
+    host sent the exec at t0, got the answer at t1, and the sandbox read its clock in between, so
+    `inside - t1 <= offset <= inside - t0`. Returns `(lo, hi, n)`; lo and hi are None when there is no bracket or
+    the brackets do not meet (the sandbox clock jumped, e.g. a VM restored from a snapshot).
+    """
+    lo, hi, n = None, None, 0
+    for t0, t1, inside in brackets:
+        if not all(isinstance(v, (int, float)) for v in (t0, t1, inside)) or t1 < t0:
+            continue
+        n += 1
+        a, b = inside - t1, inside - t0
+        lo = a if lo is None else max(lo, a)
+        hi = b if hi is None else min(hi, b)
+    if n and lo > hi:
+        return None, None, n
+    return lo, hi, n
+
+
+def clock_of(backend, brackets, inside):
+    """
+    How to put this sandbox's inside stamps on the host clock: `(clk, offset, unc, lo, hi, n)`. `clk` is `host` (same
+    clock, offset 0), `sb` (offset from the brackets, `unc` its half-width) or `dur` (no usable bound: durations only,
+    `unc` -1). `inside`: whether there are inside records at all.
+    """
+    lo, hi, n = clock_bounds(brackets)
+    remote = str(backend or "") in REMOTE_BACKENDS
+    if n == 0:
+        return ("dur", None, -1, None, None, 0) if remote and inside else ("host", 0.0, 0.0, None, None, 0)
+    if lo is None:
+        return "dur", None, -1, None, None, n
+    if not remote and lo - SLACK_S <= 0 <= hi + SLACK_S:
+        return "host", 0.0, 0.0, lo, hi, n
+    return "sb", (lo + hi) / 2, (hi - lo) / 2, lo, hi, n
+
+
+def pair_by_time(lost, free):
+    """
+    Lost TRL rollouts `[(ro, t0, t1)]` with trials nobody claimed `[(trial, t0, t1)]`: pairs whose windows overlap,
+    kept only where the rollout has exactly one candidate trial and that trial exactly one candidate rollout. Returns
+    {trial: ro}.
+    """
+    cand = {ro: [th for th, a, b in free if a < t1 and b > t0] for ro, t0, t1 in lost}
+    back = collections.Counter(th for ths in cand.values() for th in ths)
+    return {ths[0]: ro for ro, ths in cand.items() if len(ths) == 1 and back[ths[0]] == 1}
+
+
 class Model:
     """Everything the sandbox layer wrote, joined. `files`: [(name, records)], the rollout child's first."""
 
@@ -87,16 +177,20 @@ class Model:
         self.exts, self.preqs, self.caps, self.status = [], [], {}, {}
         self.tools = []  # (file index, record): every tool record of ext files, and sandbox ones of the rollout child
         self.limits = []
-        local = {}
+        local, stops, inner = {}, [], collections.defaultdict(lambda: {"icmd": [], "iproc": [], "ires": [], "sbpull": []})
         for fi, (name, recs) in enumerate(files):
             for r in recs:
                 k = r["k"]
                 if k == "sbx0":
-                    local[(fi, r.get("sb"))] = dict(r, file=name, sbx=None)
-                elif k == "sbx":
                     b = local.get((fi, r.get("sb")))
-                    if b is not None:
-                        b["sbx"] = r
+                    if b is None:
+                        local[(fi, r.get("sb"))] = dict(r, file=name, sbx=None)
+                    else:  # a later sbx0 adds what the install exec found (pidns, in_pid1, cg_own, ...)
+                        b.update({key: v for key, v in r.items() if v is not None and key not in ("k", "t", "sb")})
+                elif k in ("icmd", "iproc", "ires", "sbpull"):
+                    inner[(fi, r.get("sb"))][k].append(r)
+                elif k == "sbx":
+                    stops.append((fi, r))
                 elif k == "trial" and r.get("trial"):
                     self.trials.setdefault(r["trial"], dict(r, file=name))
                 elif k == "tev" and r.get("ro"):
@@ -113,10 +207,15 @@ class Model:
                     self.tools.append((fi, r))
                 elif k == "tool_limit" and fi > 0:
                     self.limits.append(r)
+        for fi, r in stops:
+            b = local.get((fi, r.get("sb")))
+            if b is not None:
+                b["sbx"] = r
         order = sorted(local, key=lambda key: (local[key].get("t") or 0, key[0], key[1] or 0))
         self.gid = {key: i for i, key in enumerate(order)}
         for key in order:
             self.boxes[self.gid[key]] = local[key]
+        self.inner = {self.gid[key]: v for key, v in inner.items() if key in self.gid}  # global sb -> inside records
         self.by_trial = collections.defaultdict(list)
         for g, b in self.boxes.items():
             if b.get("trial"):
@@ -174,6 +273,152 @@ def load(raw, rollout=None):
     return Model([("rollout", rollout), *ext_files(raw)])
 
 
+# ------------------------------------------------------------------------------------------------- inside
+def _num(*vs):
+    vs = [v for v in vs if isinstance(v, (int, float))]
+    return round(sum(vs), 4) if vs else None
+
+
+class Inside:
+    """One sandbox's inside records on the host clock: its clock, commands (nested by parent pid) and processes."""
+
+    def __init__(self, m, g):
+        b, I = m.boxes[g], m.inner.get(g) or {"icmd": [], "iproc": [], "ires": [], "sbpull": []}
+        self.rows = sorted(m.rows[g], key=lambda r: r["t0"])  # host calls; a call's place here is its `x`
+        brackets = [(p.get("t0"), p.get("t1"), p.get("in_clk")) for p in I["sbpull"]]
+        self.n_pulls = sum(1 for p in I["sbpull"] if not p.get("install"))
+        self.last_pull = max((p["t1"] for p in I["sbpull"] if isinstance(p.get("t1"), (int, float))), default=None)
+        cmds = sorted((c for c in I["icmd"] if isinstance(c.get("t0"), (int, float))), key=lambda c: c["t0"])
+        procs = [p for p in I["iproc"] if isinstance(p.get("t0"), (int, float)) or isinstance(p.get("t1"), (int, float))]
+        self.clk, off, self.unc, self.lo, self.hi, self.n = clock_of(b.get("backend"), brackets, bool(cmds or procs))
+        if self.clk == "dur":
+            # no bound on the offset: lengths are true, positions are a guess (the first inside stamp is put where
+            # the sandbox came up, right before the install exec that starts the kit)
+            first = min([c["t0"] for c in cmds] + [p["t0"] for p in procs if p.get("t0") is not None], default=None)
+            start = next((r for r in self.rows if (r.get("a") or {}).get("phase") == "start"), None)
+            up = (b["sbx"] or {}).get("t_up") or (start or (self.rows[0] if self.rows else {})).get("t1")
+            off = first - up if first is not None and up is not None else None
+        self.off = off
+        H = self.host
+        execs = [i for i, r in enumerate(self.rows) if r["name"].startswith("exec") and (r.get("a") or {}).get("phase") not in ("start", "teardown")]
+        agent_ex = max((i for i in execs if (self.rows[i].get("a") or {}).get("phase") == "agent"),
+                       key=lambda i: self.rows[i]["t1"] - self.rows[i]["t0"], default=None)  # fmt: skip
+        if agent_ex is None:
+            agent_ex = max(execs, key=lambda i: self.rows[i]["t1"] - self.rows[i]["t0"], default=None)
+        self.agent_ex = agent_ex
+        u = max(self.unc, 0) + 0.001
+
+        def exec_of(t):
+            if t is None:
+                return None
+            if self.clk == "dur":
+                return agent_ex
+            hit = [i for i in execs if self.rows[i]["t0"] - u <= t <= self.rows[i]["t1"] + u]
+            return min(hit, key=lambda i: self.rows[i]["t1"] - self.rows[i]["t0"]) if hit else None
+
+        # processes by pid, for ancestry (a pid can be reused: pick the record alive at the time)
+        by_pid = collections.defaultdict(list)
+        for p in procs:
+            by_pid[p.get("pid")].append(p)
+
+        def proc_at(pid, t):
+            best = None
+            for p in by_pid.get(pid, ()):
+                a, z = p.get("t0"), p.get("t1_hi") or p.get("t1")
+                if (a is None or a <= t + POLL_S) and (z is None or z >= t - POLL_S):
+                    best = p
+            return best
+
+        cmd_by_pid = collections.defaultdict(list)
+        for i, c in enumerate(cmds):
+            cmd_by_pid[c.get("pid")].append(i)
+
+        def cmd_at(pid, t, slack):
+            for i in cmd_by_pid.get(pid, ()):
+                c = cmds[i]
+                if c["t0"] - slack <= t and (c.get("t1") is None or t <= c["t1"] + slack):
+                    return i
+            return None
+
+        def owner(pid, t, skip=None, slack=0.001):
+            """The command that pid belongs to at time t: itself, else its nearest ancestor that is a command."""
+            for _ in range(32):
+                i = cmd_at(pid, t, slack)
+                if i is not None and i != skip:
+                    return i
+                p = proc_at(pid, t)
+                if p is None or p.get("ppid") in (None, pid):
+                    return None
+                pid = p["ppid"]
+            return None
+
+        parent = [owner(c.get("ppid"), c["t0"], skip=i) for i, c in enumerate(cmds)]
+        depth = [0] * len(cmds)
+        for i in range(len(cmds)):
+            d, j = 0, parent[i]
+            while j is not None and d < 64:
+                d, j = d + 1, parent[j]
+            depth[i] = d
+        procs.sort(key=lambda p: (p.get("t0") if p.get("t0") is not None else p["t1"]))
+        p_cmd = [owner(p.get("pid"), p["t0"] if p.get("t0") is not None else p["t1"], slack=POLL_S) for p in procs]
+        kids = collections.defaultdict(list)  # command -> its processes other than its own
+        for p, i in zip(procs, p_cmd):
+            if i is not None and p.get("pid") != cmds[i].get("pid"):
+                kids[i].append(p)
+
+        def wall(r):
+            return (r.get("t1_hi") or r.get("t1") or 0) - (r.get("t0") or r.get("t1") or 0)
+
+        subs = collections.defaultdict(list)  # command -> the commands it started
+        for j, i in enumerate(parent):
+            if i is not None:
+                subs[i].append(cmds[j])
+        names = []
+        for i, c in enumerate(cmds):
+            name = c.get("name")
+            if name in WRAPPERS or name is None:
+                ks = [p for p in kids[i] if p.get("comm")]
+                sub = [s for s in subs[i] if s.get("name") not in WRAPPERS + (None,)]
+                if ks:
+                    name = max(ks, key=wall)["comm"]
+                elif sub:
+                    name = max(sub, key=lambda s: (s.get("t1") or s["t0"]) - s["t0"])["name"]
+            names.append(name or "?")
+        # the agent: the process that started the most commands (its tool calls). The agent-run exec's own bash also
+        # sources the hook, so the whole agent run is usually one command too, one level above the tool calls.
+        tops = collections.Counter(c.get("ppid") for c in cmds)
+        self.agent_pid = tops.most_common(1)[0][0] if tops else None
+        ap = [p for p in by_pid.get(self.agent_pid, ())] if self.agent_pid is not None else []
+        self.agent_cpu = _num(*(v for p in ap for v in (p.get("u"), p.get("s")))) if ap else None
+        self.cmds = [
+            {"pid": c.get("pid"), "ppid": c.get("ppid"), "parent": parent[i], "depth": depth[i], "t0": H(c["t0"]),
+             "t1": H(c.get("t1")), "rc": c.get("rc"), "u": _num(c.get("u"), c.get("cu")), "s": _num(c.get("s"), c.get("cs")),
+             "name": names[i], "src": c.get("src"), "x": exec_of(H(c["t0"])), "open": bool(c.get("noend") or c.get("t1") is None),
+             "run": False}
+            for i, c in enumerate(cmds)
+        ]  # fmt: skip
+        self.procs = [
+            {"pid": p.get("pid"), "ppid": p.get("ppid"), "comm": p.get("comm"), "t0": H(p.get("t0")), "t1": H(p.get("t1")),
+             "t1_hi": H(p.get("t1_hi")), "u": p.get("u"), "s": p.get("s"), "rss": p.get("rss"), "cmd": p_cmd[k],
+             "open": bool(p.get("open")), "agent": p.get("pid") == self.agent_pid and self.agent_pid is not None,
+             "wall": wall(p)}
+            for k, p in enumerate(procs)
+        ]  # fmt: skip
+        for p in self.procs:  # the command that holds the agent process is the agent run, not a tool call
+            if p["agent"] and p["cmd"] is not None:
+                self.cmds[p["cmd"]]["run"] = True
+        self.in_pid1 = H(b.get("in_pid1")) if self.clk != "dur" else None
+
+    def host(self, t):
+        if not isinstance(t, (int, float)) or self.off is None:
+            return None
+        return t - self.off
+
+    def tool_calls(self):
+        """The agent's tool calls: the commands the agent process started."""
+        return [c for c in self.cmds if c["ppid"] == self.agent_pid and c["t0"] is not None and c["t1"] is not None]
+
+
 # ------------------------------------------------------------------------------------------------------ build
 def build_sandbox(raw, rollout, req_done, T0, END, ts):
     """
@@ -199,6 +444,12 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
     for th, tr in m.trials.items():
         if th not in trial_ro and tr.get("ro") in known:
             trial_ro[th], join[th] = tr["ro"], "same process"
+    # a TRL rollout whose result was lost: the one unclaimed trial that overlaps it, when that pairing is unique
+    claimed = set(trial_ro.values())
+    lost = [(e["ro"], e.get("t0") or 0, e.get("t1") or 0) for e in m.exts if e.get("trial") is None and e.get("ro") in known and e["ro"] not in claimed]
+    free = [(th, *m.trial_span(th)) for th in set(m.trials) | set(m.by_trial) if th not in trial_ro and m.trial_span(th)[0] is not None]
+    for th, ro in pair_by_time(lost, free).items():
+        trial_ro[th], join[th] = ro, "time"
     next_id = max([i for i in known if isinstance(i, int)], default=-1) + 1
     synth = []
     for th in sorted(set(m.trials) | set(m.by_trial), key=lambda th: m.trial_span(th)[0] or 0):
@@ -233,13 +484,15 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
 
     # tool rows: run-wide sandbox numbers; server rows get the rollout of their trial. A row in a TRL rollout is a
     # detail of that rollout's session call, which already counts its time.
+    ins = {g: Inside(m, g) for g in m.boxes}
     gid = {id(r): g for g, rows in m.rows.items() for r in rows}
+    xof = {id(r): x for g in ins for x, r in enumerate(ins[g].rows)}
     for fi, r in m.tools:
         a = dict(r.get("a") or {})
         g = gid.get(id(r))
         th = m.boxes[g].get("trial") if g is not None else r.get("ro") if isinstance(r.get("ro"), str) else None
         if g is not None:
-            a["sb"] = g
+            a["sb"], a["x"] = g, xof.get(id(r))
         if fi == 0:  # the rollout child's own record, already in `rollout`: only its sandbox number changes
             r["a"] = a
             continue
@@ -252,27 +505,42 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
     # sandboxes table
     cols = {k: [] for k in ("sb", "ro", "trial", "role", "backend", "image", "t_ask", "t_up", "t_ready", "t_down0", "t_down1",
                             "ok", "err", "n_exec", "start_wait", "ask_up", "ask_box", "box_healthy", "up_setup", "setup_agent",
-                            "phase_s", "clk", "clk_lo", "clk_hi", "level", "why", "alive_at_end")}  # fmt: skip
-    ready, phase_tot = [], collections.Counter()
-    for g, b in m.boxes.items():
-        sbx = b["sbx"] or {}
-        rows = sorted(m.rows[g], key=lambda r: r["t0"])
+                            "ready_s", "ready_at", "cold", "phase_s", "clk", "clk_lo", "clk_hi", "clk_n", "level", "why",
+                            "alive_at_end", "n_cmd", "n_cmd_failed", "n_proc", "n_pull", "t_last_pull")}  # fmt: skip
+    ready, phase_tot, seen_image = [], collections.Counter(), set()
+    for g, b in sorted(m.boxes.items(), key=lambda kv: kv[1].get("t") or 0):
+        sbx, I = b["sbx"] or {}, ins[g]
+        rows = I.rows
         start = next((r for r in rows if (r.get("a") or {}).get("phase") == "start"), None)
         t_ask = sbx.get("t_ask") or (start["tq"] if start else None)
         t_up = sbx.get("t_up") or (start["t1"] if start else None)
         setup_end = max((r["t1"] for r in rows if (r.get("a") or {}).get("phase") == "setup"), default=None)
         agent0 = next((t for t, ev in sorted(m.tevs.get(b.get("trial"), ())) if ev == "agent-start"), None)
+        if b.get("role") != "env":
+            agent0 = None
         level, why = m.level(g)
+        if level in ("full", "no-cgroup") and I.clk == "dur":
+            level = "durations"
+            why = "no clock bracket from the sandbox" if not I.n else f"the sandbox clock jumped: its {I.n} pull brackets do not meet"
+        elif level == "open" and I.last_pull is not None:
+            why += f"; inside records up to the last pull, {I.last_pull - T0:.1f} s into the run"
         ps = m.phase_seconds(g)
         phase_tot.update(ps)
-        if t_ask is not None and t_up is not None:
-            ready.append(t_up - t_ask)
+        # asked -> ready for the agent (the AGENT_START event), else -> the first call answered, else -> up
+        ready_t, ready_at = next(((t, k) for t, k in ((agent0, "agent"), (sbx.get("t_ready"), "first call"), (t_up, "up")) if t is not None), (None, None))
+        ready_s = round(ready_t - t_ask, 4) if ready_t is not None and t_ask is not None and ready_t >= t_ask else None
+        if ready_s is not None:
+            ready.append(ready_s)
+        # the box's PID 1 start splits `start` into "box process started" and "bootstrap until it answered", when it
+        # falls inside the start (a pooled or snapshot-restored box has an older PID 1)
+        pid1 = I.in_pid1 if I.in_pid1 is not None and t_ask is not None and t_up is not None and t_ask <= I.in_pid1 <= t_up else None
+        img = b.get("image")
         cols["sb"].append(g)
         cols["ro"].append(trial_ro.get(b.get("trial"), -1))
         cols["trial"].append(b.get("trial"))
         cols["role"].append(b.get("role"))
         cols["backend"].append(b.get("backend"))
-        cols["image"].append(b.get("image"))
+        cols["image"].append(img)
         for k, v in (("t_ask", t_ask), ("t_up", t_up), ("t_ready", sbx.get("t_ready")), ("t_down0", sbx.get("t_down0")),
                      ("t_down1", sbx.get("t_down1"))):  # fmt: skip
             cols[k].append(rel(v))
@@ -281,43 +549,123 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
         cols["n_exec"].append(sbx.get("n_exec"))
         cols["start_wait"].append(round(start["t0"] - start["tq"], 4) if start else None)
         cols["ask_up"].append(round(t_up - t_ask, 4) if t_ask is not None and t_up is not None else None)
-        cols["ask_box"].append(None)  # needs the box's PID 1 start time, from the in-box kit
-        cols["box_healthy"].append(None)
+        cols["ask_box"].append(round(pid1 - t_ask, 4) if pid1 is not None else None)
+        cols["box_healthy"].append(round(t_up - pid1, 4) if pid1 is not None else None)
         cols["up_setup"].append(round(setup_end - t_up, 4) if setup_end is not None and t_up is not None else None)
         cols["setup_agent"].append(round(agent0 - (setup_end or t_up), 4) if agent0 is not None and (setup_end or t_up) else None)
+        cols["ready_s"].append(ready_s)
+        cols["ready_at"].append(ready_at)
+        cols["cold"].append(None if img is None else img not in seen_image)  # the first start of an image in this run
+        seen_image.add(img)
         cols["phase_s"].append({k: round(v, 3) for k, v in ps.items()})
-        cols["clk"].append("host")  # host-side stamps only so far: one clock
-        cols["clk_lo"].append(None)
-        cols["clk_hi"].append(None)
+        cols["clk"].append(I.clk)
+        cols["clk_lo"].append(None if I.lo is None else round(I.lo, 6))
+        cols["clk_hi"].append(None if I.hi is None else round(I.hi, 6))
+        cols["clk_n"].append(I.n)
         cols["level"].append(level)
         cols["why"].append(why)
         cols["alive_at_end"].append(not b["sbx"])
+        cols["n_cmd"].append(len(I.cmds) if I.cmds or I.procs else None)
+        cols["n_cmd_failed"].append(sum(1 for c in I.cmds if c["rc"] not in (0, None)) if I.cmds or I.procs else None)
+        cols["n_proc"].append(len(I.procs) if I.cmds or I.procs else None)
+        cols["n_pull"].append(I.n_pulls)
+        cols["t_last_pull"].append(rel(I.last_pull))
     sandboxes = cols if m.boxes else None
 
-    # series: sandboxes starting, idle (up, no call running), busy, stopping
+    # commands and processes inside, on the host clock (`unc`: half-width of the clock bound; -1 = durations only)
+    cmd_cols = ("sb", "ro", "x", "pid", "ppid", "parent", "depth", "t0", "t1", "unc", "rc", "u", "s", "name", "src", "open", "run")
+    proc_cols = ("sb", "ro", "cmd", "pid", "ppid", "comm", "t0", "t1", "t1_hi", "unc", "u", "s", "rss", "open", "agent")
+    sbcmds = {k: [] for k in cmd_cols}
+    sbprocs = {k: [] for k in proc_cols}
+    sbprocs["folded"] = {k: [] for k in ("sb", "ro", "comm", "count", "wall", "cpu")}
+    for g in cols["sb"]:
+        I, ro = ins[g], trial_ro.get(m.boxes[g].get("trial"), -1)
+        base = len(sbcmds["sb"])
+        for c in I.cmds:
+            row = dict(c, sb=g, ro=ro, unc=I.unc, parent=None if c["parent"] is None else base + c["parent"],
+                       t0=rel(c["t0"]), t1=rel(c["t1"]))  # fmt: skip
+            for k in cmd_cols:
+                sbcmds[k].append(row[k])
+        keep = sorted(range(len(I.procs)), key=lambda k: -I.procs[k]["wall"])
+        folded = collections.defaultdict(lambda: [0, 0.0, 0.0])
+        for k in keep[PROCS_KEPT:]:
+            p = I.procs[k]
+            f = folded[p["comm"] or "?"]
+            f[0] += 1
+            f[1] += max(0.0, p["wall"])
+            f[2] += (p["u"] or 0) + (p["s"] or 0)
+        for k in sorted(keep[:PROCS_KEPT]):
+            p = I.procs[k]
+            row = dict(p, sb=g, ro=ro, unc=I.unc, cmd=None if p["cmd"] is None else base + p["cmd"], t0=rel(p["t0"]),
+                       t1=rel(p["t1"]), t1_hi=rel(p["t1_hi"]))  # fmt: skip
+            for kk in proc_cols:
+                sbprocs[kk].append(row[kk])
+        for comm, (n, w, cpu) in sorted(folded.items(), key=lambda kv: -kv[1][1]):
+            for k, v in (("sb", g), ("ro", ro), ("comm", comm), ("count", n), ("wall", round(w, 3)), ("cpu", round(cpu, 3))):
+                sbprocs["folded"][k].append(v)
+    if not sbcmds["sb"]:
+        sbcmds = None
+    if not sbprocs["sb"] and not sbprocs["folded"]["sb"]:
+        sbprocs = None
+
+    # Between model calls, per trial: inside the agent-run exec, the time with no model call in flight, split into
+    # the agent's tool calls, the agent process on CPU with no tool running (its CPU total, capped by what is left),
+    # and the rest. Without inside records only the total is known.
+    split = {}
+    for th, gs in m.by_trial.items():
+        boxes = [ins[g] for g in gs]
+        ex = max(((I, I.rows[I.agent_ex]) for I in boxes if I.agent_ex is not None), key=lambda e: e[1]["t1"] - e[1]["t0"], default=None)
+        if ex is None or (ex[1].get("a") or {}).get("phase") != "agent":
+            continue
+        I, row = ex
+        w0, w1 = row["t0"], row["t1"]
+        calls = _merge([max(w0, p["t0"]), min(w1, p["t1"])] for p in m.calls.get(th, ()) if p["t1"] > w0 and p["t0"] < w1)
+        gaps = _cut([[w0, w1]], calls)
+        between = sum(b - a for a, b in gaps)
+        out = {"window": round(w1 - w0, 4), "between": round(between, 4), "calls": len(m.calls.get(th, ()))}
+        tc = I.tool_calls()
+        if tc:
+            if I.clk == "dur":  # positions unknown: count lengths, at most the time between calls
+                tools_s, out["approx"] = min(between, _union((c["t0"], c["t1"]) for c in tc)), True
+            else:
+                tools_s = between - sum(b - a for a, b in _cut(gaps, _merge([c["t0"], c["t1"]] for c in tc)))
+            cpu = None if I.agent_cpu is None else min(I.agent_cpu, max(0.0, between - tools_s))
+            out.update(tools=round(tools_s, 4), agent_cpu=None if cpu is None else round(cpu, 4),
+                       other=round(max(0.0, between - tools_s - (cpu or 0)), 4), n_tools=len(tc))  # fmt: skip
+        split[th] = out
+
+    # series: sandboxes starting, idle (up, no call running), busy, stopping; waiting = asked, start not begun
     series = None
     if ts and m.boxes:
-        series = {k: [0] * len(ts) for k in ("starting", "idle", "busy", "stopping")}
+        series = {k: [0] * len(ts) for k in ("starting", "idle", "busy", "stopping", "waiting")}
         for g, b in m.boxes.items():
             i = cols["sb"].index(g)
             a, up = cols["t_ask"][i], cols["t_up"][i]
             d0, d1 = cols["t_down0"][i], cols["t_down1"][i]
+            sw = cols["start_wait"][i] or 0
             busy = [(r["t0"] - T0, r["t1"] - T0) for r in m.rows[g] if (r.get("a") or {}).get("phase") not in ("start", "teardown")]
             for j, t in enumerate(ts):
                 x = t - T0
                 if a is not None and a <= x and (up is None or x < up):
                     series["starting"][j] += 1
+                    if x < a + sw:
+                        series["waiting"][j] += 1
                 elif d0 is not None and d0 <= x and (d1 is None or x < d1):
                     series["stopping"][j] += 1
                 elif up is not None and up <= x and (d0 is None or x < d0):
                     key = "busy" if any(p <= x < q for p, q in busy) else "idle"
                     series[key][j] += 1
+        # a cap only when the env server has one set: its sessions, and (OpenEnv) its sandbox starts at once
         if m.caps.get("MAX_CONCURRENT_ENVS"):
             series["cap"] = [m.caps["MAX_CONCURRENT_ENVS"]] * len(ts)
+        if m.caps.get("OPENENV_HARBOR_MAX_SANDBOX_STARTS"):
+            series["start_cap"] = [m.caps["OPENENV_HARBOR_MAX_SANDBOX_STARTS"]] * len(ts)
 
     levels = collections.Counter(cols["level"])
+    n_in = [n for n in cols["n_cmd"] if n is not None]
     summ = {
         "trials": len(m.trials), "sandboxes": len(m.boxes), "rollouts_joined": sum(1 for th in join if join[th]),
+        "rollouts_joined_by_time": sum(1 for th in join if join[th] == "time"),
         "trials_without_rollout": len(synth), "sessions": len(m.exts),
         "sessions_lost": sum(1 for e in m.exts if e.get("trial") is None),
         "model_calls": len(m.preqs), "model_calls_unattributed": len(m.orphan_calls),
@@ -325,11 +673,16 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
         "phase_s": {k: round(v, 2) for k, v in sorted(phase_tot.items())},
         "ready_p50_s": _q(ready, 0.5), "ready_p90_s": _q(ready, 0.9), "ready_max_s": round(max(ready), 3) if ready else None,
         "alive_at_end": sum(cols["alive_at_end"]), "levels": dict(levels), "caps": m.caps or None,
+        "clocks": dict(collections.Counter(c for c, n in zip(cols["clk"], cols["n_cmd"]) if n is not None)) or None,
+        "commands": sum(n_in) if n_in else None,
+        "commands_failed": sum(n for n in cols["n_cmd_failed"] if n is not None) if n_in else None,
+        "processes": sum(n for n in cols["n_proc"] if n is not None) if n_in else None,
         "hooks": m.status or None,
     }  # fmt: skip
 
     def annotate(rollouts):
-        """Per rollout: its sandboxes, seconds by phase, its trial hash and how it was joined."""
+        """Per rollout: its sandboxes, seconds by phase, its trial hash, how it was joined, and where the agent's time
+        between model calls went."""
         if not rollouts:
             return
         ro_trial = {ro: th for th, ro in trial_ro.items()}
@@ -338,7 +691,7 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
             a = (r.get("a") or {}) if r["k"] == "tool" else {}
             if a.get("phase") == "session" and r.get("ro") is not None:
                 session[r["ro"]] += r["t1"] - r["t0"]
-        rollouts["sb"], rollouts["sb_s"], rollouts["trial"], rollouts["join"] = [], [], [], []
+        rollouts["sb"], rollouts["sb_s"], rollouts["trial"], rollouts["join"], rollouts["agent_split"] = [], [], [], [], []
         for ro in rollouts["id"]:
             th = ro_trial.get(ro)
             gs = m.by_trial.get(th, []) if th else []
@@ -351,9 +704,10 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
             rollouts["sb_s"].append({k: round(v, 3) for k, v in ps.items()} or None)
             rollouts["trial"].append(th)
             rollouts["join"].append(join.get(th) if th else None)
+            rollouts["agent_split"].append(split.get(th) if th else None)
 
     return {"rollout": out_rollout, "req_done": req_done, "sandboxes": sandboxes, "series": series, "summary": summ,
-            "annotate": annotate}  # fmt: skip
+            "annotate": annotate, "sbcmds": sbcmds, "sbprocs": sbprocs}  # fmt: skip
 
 
 # --------------------------------------------------------------------------------------------- text timeline
@@ -387,8 +741,10 @@ def timeline_text(raw, which=None):
     for g in m.boxes:
         if m.boxes[g].get("trial") != th:
             continue
-        b, (level, why) = m.boxes[g], m.level(g)
-        lines.append(f"  sandbox {g} ({b.get('backend') or '?'}, {b.get('role')}): level {level}" + (f" ({why})" if why else ""))
+        b, (level, why), I = m.boxes[g], m.level(g), Inside(m, g)
+        clock = {"host": "same clock", "sb": f"clock aligned to +-{I.unc * 1000:.0f} ms from {I.n} pulls", "dur": "durations only"}[I.clk]
+        lines.append(f"  sandbox {g} ({b.get('backend') or '?'}, {b.get('role')}): level {level}" + (f" ({why})" if why else "")
+                     + (f", {clock}, {len(I.cmds)} commands inside" if I.cmds else ""))
     rows = []
     for t, ev in m.tevs.get(th, ()):
         rows.append((t, None, "event", ev, ""))
@@ -405,6 +761,15 @@ def timeline_text(raw, which=None):
             rows.append((r["t0"], r["t1"] - r["t0"], a.get("phase") or "exec", f"{r['name']} [sb {g}]", " ".join(more)))
     for p in m.calls.get(th, ()):
         rows.append((p["t0"], p["t1"] - p["t0"], "model", "model call", f"p={p.get('p')} c={p.get('c')} {p.get('st')}"))
+    for g in m.by_trial.get(th, ()):
+        for c in Inside(m, g).cmds:
+            if c["t0"] is None:
+                continue
+            more = [f"rc={c['rc']}"] if c["rc"] is not None else ["no end"]
+            if c["u"] is not None or c["s"] is not None:
+                more.append(f"cpu {(c['u'] or 0) + (c['s'] or 0):.2f} s")
+            wall = None if c["t1"] is None else c["t1"] - c["t0"]
+            rows.append((c["t0"], wall if wall is not None else 0.0, "inside", "  " * c["depth"] + f"{c['name']} [sb {g}]", " ".join(more)))
     lines += ["", f"  {'t s':>9}  {'wall s':>8}  {'phase':9}  {'what':34}  detail"]
     for t, wall, phase, what, more in sorted(rows, key=lambda x: (x[0], x[1] is not None)):
         w = f"{wall:8.3f}" if wall is not None else " " * 8

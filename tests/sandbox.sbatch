@@ -9,8 +9,8 @@
 cd "${SLURM_SUBMIT_DIR:-.}"
 export HARBOR_ENV_SRC=${HARBOR_ENV_SRC:-/fsx/amine_dirhoussi/agprof-sandbox/judge/dl/oe015/envs}
 rc=0
-PYTHONPATH=src:tests ${SBX_VENV:-/fsx/amine_dirhoussi/envs/agprof-sbx}/bin/python -m pytest -q -rA -s tests/test_sandbox.py tests/test_sandbox_kit_trial.py tests/test_auto.py tests/test_build.py || rc=1
+PYTHONPATH=src:tests ${SBX_VENV:-/fsx/amine_dirhoussi/envs/agprof-sbx}/bin/python -m pytest -q -rA -s tests/test_sandbox.py tests/test_sandbox_kit_trial.py tests/test_sandbox_inside.py tests/test_auto.py tests/test_build.py || rc=1
 for PY in ${PYTHONS:-3.10 3.12}; do
-    uv run --no-project --python "$PY" --with pytest --with aiohttp --with numpy env PYTHONPATH=src python -m pytest -q tests/test_auto.py tests/test_build.py tests/test_sandbox.py || rc=1
+    uv run --no-project --python "$PY" --with pytest --with aiohttp --with numpy env PYTHONPATH=src python -m pytest -q tests/test_auto.py tests/test_build.py tests/test_sandbox.py tests/test_sandbox_inside.py || rc=1
 done
 exit $rc
