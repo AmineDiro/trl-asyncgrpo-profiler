@@ -6,7 +6,8 @@ light and dark.
     python sbx_view_check.py <shots_dir> <bundle> [--ro N] [--min-cmds N] [--calls start,stop,...]
 
 --ro: the rollout to open (default: the one with the most commands inside); --min-cmds: command rows One rollout must
-draw (0 for a bundle with no inside records); --calls: names the Calls table must list.
+draw (0 for a bundle with no inside records); --calls: names the Calls table must list; --stacks: the rollout has
+stacks: check its flame, the flame of its `python3` tool call (a click on that command's row) and the stacks note.
 """
 import argparse, socket, subprocess, sys, time
 from pathlib import Path
@@ -15,6 +16,7 @@ from playwright.sync_api import sync_playwright
 ap = argparse.ArgumentParser()
 ap.add_argument("shots"); ap.add_argument("bundle")
 ap.add_argument("--ro", type=int); ap.add_argument("--min-cmds", type=int, default=1); ap.add_argument("--calls", default="")
+ap.add_argument("--stacks", action="store_true")
 ap.add_argument("--cap", type=int, default=0, help="the MAX_CONCURRENT_ENVS the lane must draw (0: none, no dashed line)")
 args = ap.parse_args()
 out = Path(args.shots); out.mkdir(parents=True, exist_ok=True)
@@ -104,6 +106,39 @@ try:
                 page.mouse.move(bb["x"] + x, bb["y"] + y); page.wait_for_timeout(300)
                 need(page.locator("#tip").is_visible(), "a command row has a hover card")
                 page.screenshot(path=str(out / f"one-rollout-hover{sfx}.png"), clip={"x": 0, "y": max(0, bb["y"] + y - 200), "width": 1500, "height": 420})
+            if args.stacks:
+                page.fill("#ro-id", str(ro)); page.dispatch_event("#ro-id", "change"); page.wait_for_timeout(500)
+                notes = page.evaluate("R.sbx.S.sb.map((g, i) => sbNote(i))")
+                need(any("stacks:" in n and "samples at 20 Hz" in n for n in notes), "a sampled sandbox's note gives its samples and rate")
+                need(any("stacks off: ptrace denied" in n for n in notes), "a sandbox whose stacks went off says why")
+                stk = page.locator("#ro-stk")
+                need(stk.locator("canvas.flame").count() == 1, f"One rollout {ro} draws a flame of its stacks")
+                txt = stk.inner_text()
+                need("Stacks inside" in txt and "samples at 20 Hz" in txt, f"the rollout flame says what it holds: {txt[:120]!r}")
+                page.evaluate("document.querySelector('#ro-stk').scrollIntoView({block:'start'})"); page.wait_for_timeout(200)
+                stk.screenshot(path=str(out / f"stacks-rollout{sfx}.png"))
+                # hover the widest frame under the agent, so the shot has a hover card
+                fb = stk.locator("canvas.flame").bounding_box()
+                page.mouse.move(fb["x"] + fb["width"] * 0.3, fb["y"] + 19 * 4 + 8); page.wait_for_timeout(300)
+                need(page.locator("#tip").is_visible() and "samples" in page.locator("#tip").inner_text(), "a frame of the flame has a hover card")
+                page.screenshot(path=str(out / f"stacks-rollout-hover{sfx}.png"), clip={"x": 0, "y": max(0, fb["y"] - 60), "width": 1500, "height": min(700, fb["height"] + 200)})
+                # click the python3 tool call's row: the flame of that command
+                y = page.evaluate(f"""(() => {{ const k = R.rollouts.id.indexOf({ro}), rows = sbRolloutRows({ro}, R.rollouts.t0[k], R.rollouts.t1[k]), C = R.sbx.C;
+                    let y = 0; for (const r of rows) {{ if (r.kind === 'cmd' && C.name[r.c] === 'python3' && !C.run[r.c]) return y + r.h / 2; y += r.h; }} return null; }})()""")
+                need(y is not None, "the rollout has a python3 tool call row")
+                if y is not None:
+                    page.evaluate("document.querySelector('#ro-sbx').scrollIntoView({block:'center'})"); page.wait_for_timeout(200)
+                    cb = page.locator("#ro-sbx").bounding_box()
+                    page.mouse.click(cb["x"] + 60, cb["y"] + y); page.wait_for_timeout(500)
+                    txt = stk.inner_text()
+                    need("command python3" in txt and stk.locator("canvas.flame").count() == 1, f"a click on the python3 row draws that command's flame: {txt[:100]!r}")
+                    root = page.evaluate("(() => { const K = R.sbx.K, C = R.sbx.C; const c = C.name.findIndex((n, i) => n === 'python3' && C.ro[i] === %d && !C.run[i]); const rows = sbStkRows(R.rollouts.sb[R.rollouts.id.indexOf(%d)], c); return rows.map((j) => K.stacks[K.stack[j]].map((f) => K.frames[f]).join(';')); })()" % (ro, ro))
+                    need(root and all("fib (solve.py" in x for x in root), f"the python3 command's flame holds the tool's frames only ({len(root)} rows)")
+                    page.evaluate("document.querySelector('#ro-stk').scrollIntoView({block:'start'})"); page.wait_for_timeout(200)
+                    stk.screenshot(path=str(out / f"stacks-command{sfx}.png"))
+                    if stk.locator(".stk-all").count():
+                        stk.locator(".stk-all").click(); page.wait_for_timeout(300)
+                        need("rollout" in stk.inner_text()[:80], "the Whole rollout button brings the rollout flame back")
             if scheme == "light":  # a rollout on a sandbox with an aligned clock, and one with durations only
                 for clk in ("sb", "dur"):
                     other = page.evaluate(f"(() => {{ const S = R.sbx.S, i = S.clk.findIndex((c, i) => c === '{clk}' && S.ro[i] >= 0 && S.n_cmd[i]); return i < 0 ? null : S.ro[i]; }})()")

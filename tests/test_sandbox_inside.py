@@ -178,3 +178,43 @@ def test_ext_only_capture_builds_with_the_inside(tmp_path):
     assert manifest["meta"]["duration_s"] < 120  # the boxes' own clocks (one 15 min ahead) do not stretch the run
     out, ok = timeline_text(str(tmp_path / "cap"))
     assert ok and "commands inside" in out and "exit" in out and "rc=3" in out
+
+
+def test_stacks_interned_and_tied_to_their_commands(tmp_path):
+    e, manifest = built(tmp_path)
+    K, C, S, Ro = (e[f"extra/{k}.json"] for k in ("sbstacks", "sbcmds", "sandboxes", "rollouts"))
+    assert len(K["frames"]) == len(set(K["frames"])) and all(0 <= f < len(K["frames"]) for st in K["stacks"] for f in st)
+    assert set(K["sb"]) == {0, 3}
+    # status per sandbox: sampled from the host, inside, asked for but off, or not asked for (null)
+    i = {g: S["sb"].index(g) for g in range(6)}
+    assert [S["stk"][i[g]] for g in range(6)] == [True, False, None, True, None, None]
+    assert S["stk_why"][i[1]] == "ptrace denied" and S["stk_how"][i[3]] == "inside" and S["stk_how"][i[0]] == "host-nsenter"
+    assert S["stk_n"][i[0]] == sum(n for g, n in zip(K["sb"], K["n"]) if g == 0) > 0
+    assert manifest["meta"]["summary"]["sandbox"]["stacks"] == {"sandboxes": 2, "samples": sum(K["n"])}
+    frames = lambda j: [K["frames"][f] for f in K["stacks"][K["stack"][j]]]  # noqa: E731
+    for g in (0, 3):
+        rows = [j for j in range(len(K["sb"])) if K["sb"][j] == g]
+        ro = Ro["id"][Ro["sb"].index([g])] if [g] in Ro["sb"] else None
+        k = Ro["id"].index(ro)
+        assert all(K["ro"][j] == ro and Ro["t0"][k] <= K["t0"][j] <= K["t1"][j] <= Ro["t1"][k] for j in rows)  # host clock
+        agent = [j for j in rows if any("minisweagent" in f for f in frames(j))]
+        tool = [j for j in rows if any(f.startswith("fib (solve.py") for f in frames(j))]
+        assert agent and tool
+        # the agent's samples sit under the agent run, a tool's under its own tool call
+        assert {K["cmd"][j] for j in agent} == {next(c for c in range(len(C["sb"])) if C["sb"][c] == g and C["run"][c])}
+        assert all(C["name"][K["cmd"][j]] == "python3" and C["sb"][K["cmd"][j]] == g and not C["run"][K["cmd"][j]] for j in tool)
+    assert not any("/" in f.split(" (")[0] or f.startswith("/") for f in K["frames"])
+
+
+def test_stack_files_out_of_place_or_garbled_are_skipped(tmp_path):
+    def edit(path):
+        with open(path, "a") as f:
+            f.write(json.dumps({"k": "istk", "sb": 0, "pid": 5, "anc": [], "t0": 1.8e9 + 5, "t1": 1.8e9 + 6, "clk": "host", "n": 3, "file": "../../../etc/passwd"}) + "\n")
+        stk = os.path.join(os.path.dirname(path), "stacks")
+        name = sorted(os.listdir(stk))[0]
+        with open(os.path.join(stk, name), "a") as f:
+            f.write("no count here\n\x00\x01 7\n" + "a;b 99999999999\n")
+
+    e, _ = built(tmp_path, edit=edit)
+    K = e["extra/sbstacks.json"]
+    assert 5 not in K["pid"] and all("passwd" not in f and "no count" not in f for f in K["frames"])

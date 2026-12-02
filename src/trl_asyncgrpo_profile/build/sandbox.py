@@ -16,15 +16,20 @@ Inside a sandbox (the in-box kit's `icmd`, `iproc`, `sbpull` records): every sta
 builder bounds that clock's offset from the host's with each pull's send/receive bracket, then writes the commands
 (`extra/sbcmds.json`, nested by parent pid, tied to their rollout and to the host exec they ran under) and the
 processes (`extra/sbprocs.json`) on the host clock, with the bound as `unc`.
+
+Stacks (capture/sandbox_stacks.py: `istk` chunks of py-spy samples, `sbstk` status): frames interned run-wide, one row
+per (chunk, stack) in `extra/sbstacks.json`, each chunk tied to the command its process ran under, by the process's
+ancestry (box pids) at the chunk's middle.
 """
 
 import collections
 import json
 import os
+import re
 
 
 PHASES = ("session", "start", "setup", "agent", "download", "grade", "teardown", "exec")
-SANDBOX_KINDS = ("sbx0", "sbx", "tev", "trial", "ext", "preq", "sbsrv", "auto", "sbkit", "icmd", "iproc", "ires", "sbpull")
+SANDBOX_KINDS = ("sbx0", "sbx", "tev", "trial", "ext", "preq", "sbsrv", "auto", "sbkit", "icmd", "iproc", "ires", "sbpull", "istk", "sbstk")
 LEVEL_WHY = {"no kit": "in-box kit not installed"}
 # Backends whose sandbox runs on another machine, so its clock is not the host's. Any other backend (Apptainer,
 # Podman, Docker, a local box) shares the host kernel's clock unless its pull brackets say otherwise.
@@ -33,6 +38,13 @@ SLACK_S = 0.002  # a same-clock sandbox's brackets may miss 0 by this much (the 
 WRAPPERS = ("cd", "export", "set", "timeout", "env")  # a command named by one of these is named by its longest child
 POLL_S = 0.6  # the poller sees a process up to one tick (0.5 s) after it started
 PROCS_KEPT = 64  # processes per sandbox kept in detail; the rest are folded by name
+INNER = ("icmd", "iproc", "ires", "sbpull", "istk", "sbstk")
+# py-spy frames: `function (file:line)`. Paths are cut to the module path under site-packages or the stdlib, else the
+# base name (py-spy already shortens them; this also covers --full-filenames and paths it could not shorten).
+_LIB_PATH = re.compile(r"\((?:[^():]*/)?(?:site-packages|dist-packages|lib/python3\.\d+)/([^():]+):(\d+)\)")
+_ANY_PATH = re.compile(r"\((/[^():]*/)([^/():]+):(\d+)\)")
+_STACK_LINE = re.compile(r"(.{1,8000}) (\d{1,9})")
+MAX_FRAME = 200  # characters per frame name
 
 
 def jl(path):
@@ -178,7 +190,7 @@ class Model:
         self.tools = []  # (file index, record): every tool record of ext files, and sandbox ones of the rollout child
         self.limits = []
         local, stops, kits = {}, [], []
-        inner = collections.defaultdict(lambda: {"icmd": [], "iproc": [], "ires": [], "sbpull": []})
+        inner = collections.defaultdict(lambda: {k: [] for k in INNER})
         for fi, (name, recs) in enumerate(files):
             for r in recs:
                 k = r["k"]
@@ -186,8 +198,8 @@ class Model:
                     local.setdefault((fi, r.get("sb")), dict(r, file=name, sbx=None))
                 elif k == "sbkit":
                     kits.append((fi, r))
-                elif k in ("icmd", "iproc", "ires", "sbpull"):
-                    inner[(fi, r.get("sb"))][k].append(r)
+                elif k in INNER:
+                    inner[(fi, r.get("sb"))][k].append(dict(r, _fi=fi) if k == "istk" else r)
                 elif k == "sbx":
                     stops.append((fi, r))
                 elif k == "trial" and r.get("trial"):
@@ -273,9 +285,30 @@ class Model:
         return out
 
 
+def clean_frame(f):
+    f = _LIB_PATH.sub(r"(\1:\2)", f)
+    return _ANY_PATH.sub(r"(\2:\3)", f)[:MAX_FRAME]
+
+
+def read_chunk(path):
+    """{stack: samples} of one py-spy raw file; a line that is not `frames count` is skipped."""
+    out = collections.Counter()
+    try:
+        with open(path, errors="replace") as f:
+            for line in f:
+                m = _STACK_LINE.fullmatch(line.rstrip("\n"))
+                if m and m.group(1).isprintable():
+                    out[";".join(clean_frame(x) for x in m.group(1).split(";"))] += int(m.group(2))
+    except OSError:
+        pass
+    return out
+
+
 def load(raw, rollout=None):
     rollout = rollout if rollout is not None else jl(os.path.join(raw, "rollout.jsonl"))
-    return Model([("rollout", rollout), *ext_files(raw)])
+    m = Model([("rollout", rollout), *ext_files(raw)])
+    m.raw = raw
+    return m
 
 
 # ------------------------------------------------------------------------------------------------- inside
@@ -309,7 +342,7 @@ class Inside:
     """One sandbox's inside records on the host clock: its clock, commands (nested by parent pid) and processes."""
 
     def __init__(self, m, g):
-        b, I = m.boxes[g], m.inner.get(g) or {"icmd": [], "iproc": [], "ires": [], "sbpull": []}
+        b, I = m.boxes[g], m.inner.get(g) or {k: [] for k in INNER}
         self.rows = sorted(m.rows[g], key=lambda r: r["t0"])  # host calls; a call's place here is its `x`
         brackets = [(p.get("t0"), p.get("t1"), p.get("in_clk")) for p in I["sbpull"]]
         self.n_pulls = sum(1 for p in I["sbpull"] if not p.get("install"))
@@ -378,6 +411,22 @@ class Inside:
                 pid = p["ppid"]
             return None
 
+        def cmd_of(pid, anc, t):
+            """The command a process (box pid, its ancestors' box pids nearest first) ran under at sandbox time t."""
+            for p in (pid, *anc):
+                i = cmd_at(p, t, POLL_S)
+                if i is not None:
+                    return i
+            return owner(pid, t, slack=POLL_S)
+
+        self.cmd_of = cmd_of
+        self.chunks = I["istk"]
+        self.stk = {}  # the sandbox's stacks status: the first `sbstk` record, with the last one's counts and reason
+        for r in I["sbstk"]:
+            why = self.stk.get("why")
+            self.stk.update({k: v for k, v in r.items() if v is not None and k not in ("k", "t")})
+            if why:  # the first reason stacks went off is the one that counts
+                self.stk["why"] = why
         parent = [owner(c.get("ppid"), c["t0"], skip=i) for i, c in enumerate(cmds)]
         depth = [0] * len(cmds)
         for i in range(len(cmds)):
@@ -634,6 +683,56 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
         for comm, (n, w, cpu) in sorted(folded.items(), key=lambda kv: -kv[1][1]):
             for k, v in (("sb", g), ("ro", ro), ("comm", comm), ("count", n), ("wall", round(w, 3)), ("cpu", round(cpu, 3))):
                 sbprocs["folded"][k].append(v)
+    # stacks: frames interned run-wide, one row per (chunk, stack); `cmd` is the row in sbcmds the chunk ran under
+    frames, fid, stacks, sid = [], {}, [], {}
+    stk_cols = ("sb", "ro", "pid", "t0", "t1", "cmd", "stack", "n")
+    sbstacks = {k: [] for k in stk_cols}
+    stk_info = {k: [] for k in ("stk", "stk_how", "stk_why", "stk_n", "stk_rate")}
+    base = 0
+    for g in cols["sb"]:
+        I, ro = ins[g], trial_ro.get(m.boxes[g].get("trial"), -1)
+        n_s = 0
+        for c in sorted(I.chunks, key=lambda c: c.get("t0") or 0):
+            if not all(isinstance(c.get(k), (int, float)) for k in ("t0", "t1", "pid")) or not isinstance(c.get("file"), str):
+                continue
+            d = m.raw if c["_fi"] == 0 else os.path.join(m.raw, "ext")
+            path = os.path.normpath(os.path.join(d, c["file"]))
+            if not path.startswith(os.path.normpath(d) + os.sep):
+                continue
+            got = read_chunk(path)
+            if not got:
+                continue
+            host = c.get("clk") != "sb"
+            t0, t1 = (c["t0"], c["t1"]) if host else (I.host(c["t0"]), I.host(c["t1"]))
+            if t0 is None:
+                continue
+            # the command it ran under, on the sandbox's clock, at the chunk's middle
+            mid = (c["t0"] + c["t1"]) / 2 + ((I.off or 0.0) if host else 0.0)
+            ci = I.cmd_of(c["pid"], [a for a in c.get("anc") or [] if isinstance(a, int)], mid)
+            for st, n in got.items():
+                if st not in sid:
+                    ids = []
+                    for f in st.split(";"):
+                        if f not in fid:
+                            fid[f] = len(frames)
+                            frames.append(f)
+                        ids.append(fid[f])
+                    sid[st] = len(stacks)
+                    stacks.append(ids)
+                for k, v in (("sb", g), ("ro", ro), ("pid", c["pid"]), ("t0", rel(t0)), ("t1", rel(t1)),
+                             ("cmd", None if ci is None else base + ci), ("stack", sid[st]), ("n", n)):  # fmt: skip
+                    sbstacks[k].append(v)
+                n_s += n
+        base += len(I.cmds)
+        st = I.stk
+        stk_info["stk"].append(bool(st.get("on")) if st else None)
+        stk_info["stk_how"].append(st.get("how"))
+        stk_info["stk_why"].append(st.get("why"))
+        stk_info["stk_n"].append(n_s if st else None)
+        stk_info["stk_rate"].append(st.get("rate"))
+    if cols["sb"]:
+        cols.update(stk_info)
+    sbstacks = dict(sbstacks, frames=frames, stacks=stacks) if sbstacks["sb"] else None
     if not sbcmds["sb"]:
         sbcmds = None
     if not sbprocs["sb"] and not sbprocs["folded"]["sb"]:
@@ -709,6 +808,8 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
         "commands_failed": sum(n for n in cols["n_cmd_failed"] if n is not None) if n_in else None,
         "processes": sum(n for n in cols["n_proc"] if n is not None) if n_in else None,
         "hooks": m.status or None,
+        "stacks": ({"sandboxes": sum(1 for x in stk_info["stk"] if x), "samples": sum(n for n in stk_info["stk_n"] if n)}
+                   if any(x is not None for x in stk_info["stk"]) else None),
     }  # fmt: skip
 
     def annotate(rollouts):
@@ -738,7 +839,7 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
             rollouts["agent_split"].append(split.get(th) if th else None)
 
     return {"rollout": out_rollout, "req_done": req_done, "sandboxes": sandboxes, "series": series, "summary": summ,
-            "annotate": annotate, "sbcmds": sbcmds, "sbprocs": sbprocs}  # fmt: skip
+            "annotate": annotate, "sbcmds": sbcmds, "sbprocs": sbprocs, "sbstacks": sbstacks}  # fmt: skip
 
 
 # --------------------------------------------------------------------------------------------- text timeline
@@ -775,7 +876,9 @@ def timeline_text(raw, which=None):
         b, (level, why), I = m.boxes[g], m.level(g), Inside(m, g)
         clock = {"host": "same clock", "sb": f"clock aligned to +-{I.unc * 1000:.0f} ms from {I.n} pulls", "dur": "durations only"}[I.clk]
         lines.append(f"  sandbox {g} ({b.get('backend') or '?'}, {b.get('role')}): level {level}" + (f" ({why})" if why else "")
-                     + (f", {clock}, {len(I.cmds)} commands inside" if I.cmds else ""))
+                     + (f", {clock}, {len(I.cmds)} commands inside" if I.cmds else "")
+                     + ("" if not I.stk else f", stacks off: {I.stk.get('why')}" if not I.stk.get("on")
+                        else f", stacks: {sum(c.get('n') or 0 for c in I.chunks)} samples in {len(I.chunks)} chunks at {I.stk.get('rate')} Hz"))
     rows = []
     for t, ev in m.tevs.get(th, ()):
         rows.append((t, None, "event", ev, ""))

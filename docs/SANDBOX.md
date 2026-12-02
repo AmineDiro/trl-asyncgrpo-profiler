@@ -31,8 +31,9 @@ Everything below sits under **Rollout worker → Tools**, plus one lane on the t
 - one row per command run inside, indented under the command that started it: the agent-run bash at the top (named after the agent process it holds, drawn faint), the agent's tool calls under it, and any bash a tool call started under that. A command that exited with a code other than 0 has a red edge and its code in the label. Its hover card gives wall time, exit code, CPU, which hook saw it, and the clock bound.
 - under each command, its processes (up to 6 per command): hatched for the time off CPU with the share on CPU solid (the poller knows a process's CPU total, not when it was spent), and a fuzzy end when the poller only knows the process was gone by the next tick. Processes that belong to no command (setup, the grader, the kit's own poller) are listed after the commands.
 - the list under the chart gets the commands too, with exit code and CPU.
+- with stacks on for this sandbox: a flame of the stacks of its Python processes (each under its process: the agent, its Python tools, the in-box exec server), and a click on a command row redraws it as the flame of that command and the commands under it. The note says "stacks: 3,200 samples at 20 Hz", or "stacks off:" and why.
 
-It answers: what did the agent run, in what order, which call failed, which one took the time, and was it on CPU or waiting.
+It answers: what did the agent run, in what order, which call failed, which one took the time, and was it on CPU or waiting; with stacks, which functions the agent and its Python tools spent that time in.
 
 **Tools → Overview**, after the rollout time bar:
 
@@ -44,6 +45,23 @@ It answers: what did the agent run, in what order, which call failed, which one 
 - *Left running*: sandboxes with no stop recorded when the capture ended, their age, rollout and last inside record; else "0 sandboxes alive".
 
 **Timeline.** A "sandboxes" lane: how many sandboxes are alive, stacked by state (busy while a call runs in them, idle while up with none, starting hatched, stopping). Counted exactly from the sandboxes and their calls, so a capture without telemetry has it too. A dashed line at `MAX_CONCURRENT_ENVS`, and the starting band's part spent waiting for a start slot hatched red, appear only when the env server had `MAX_CONCURRENT_ENVS` or `OPENENV_HARBOR_MAX_SANDBOX_STARTS` set; without one the label says "no cap set". It answers: how many sandboxes run at once, are they busy or sitting idle, and do starts pile up against the cap.
+
+## Stacks
+
+Opt-in: `AGPROF_SANDBOX_STACKS=N` in the env server's environment samples one agent sandbox in N (by its number; verifier boxes never). py-spy records each Python process of the box that has lived at least 1 s, at most 4 at once, oldest first, in back-to-back 5 s chunks at 20 Hz (`--idle --nonblocking --format raw`); `AGPROF_SANDBOX_STACKS_RATE` and `AGPROF_SANDBOX_STACKS_CHUNK_S` change the rate and the chunk length. Each chunk carries its time window and its process's ancestry (box pids), which ties it to the command it ran under. The py-spy binary is `AGPROF_PYSPY`, else `py-spy` on `PATH`, else the one next to the env server's Python (the `py-spy` wheel).
+
+| Runtime | Who runs py-spy | How | Tested |
+|---|---|---|---|
+| Podman rootless (crun) | the env server, from the host | the box's processes are found by its pid namespace (the kit's install exec reports `pidns`); host pid → box pid from `/proc/<pid>/status` `NSpid` | real container on hopper-cpu (`tests/stacks_real.sbatch`), and a box in its own user and pid namespaces (`unshare -Urpmf`, `tests/test_sandbox_stacks.py`) |
+| Apptainer (`--fakeroot --pid`) | the env server, from the host | same; the box's root is a FUSE mount the host cannot read, so py-spy runs as `nsenter -U --preserve-credentials -t <pid> py-spy ...` | real box on hopper-cpu (`tests/stacks_real.sbatch`) |
+| HF Sandboxes, dedicated | the box itself, as root | the static py-spy binary (8 MB) goes in with the environment's `upload_file`; a small `sh` sampler starts with `exec` and writes chunk files that an exec of the same script brings back every `AGPROF_SANDBOX_PULL_S` seconds (default 30) and once at `stop` (bounded to 5 s) | a local stand-in only: a namespaced box (root inside, ptrace allowed) that calls itself `hf-sandbox`; **not run on a real HF Sandbox** |
+| HF Sandboxes, pooled | nobody | py-spy cannot attach there (only `py-spy record -- cmd`, which would rewrite the agent's command), and the agent runs as uid 20000; Harbor does not run on pools, and the sampler turns itself off when it is not root | |
+
+Every failure turns stacks off for that sandbox with one phrase in its note, never an error and never a delay at `stop`: `no py-spy binary`, `ptrace denied`, `nsenter missing`, `not root inside`, `in-box kit not installed`, `the sandbox's processes are not visible from the host`, `the sandbox shares the env server's pid namespace`, `py-spy does not run in the sandbox`, `upload or start timed out`. The host sampler stops at once at `stop` (SIGINT makes py-spy write what it has; its thread writes the last chunks within ~3 s); the HF sampler does one bounded pull.
+
+What py-spy records: function names, file names shortened to the module path or base name (its default) and line numbers; the builder cuts any path left to the module path or base name. No local variables (that needs `py-spy dump --locals`), no arguments, no command lines, no environment. A file's base name can still say something about the task (`solve_parser.py`): bundles with stacks show the agent's and its tools' own file names.
+
+Measured on hopper-cpu (`tests/stacks.sbatch`, jobs 580332 and 580347; a box in its own namespaces sampled from the host): a CPU-bound loop's rate moved by -0.1 % and +0.5 % at 20 Hz and by -0.6 % and +1.1 % at 100 Hz, inside the 0.1-0.8 % two unsampled runs differ by, so no slowdown is measurable; py-spy itself used 0.5 % of a core per sampled process at 20 Hz and 2 % at 100 Hz. An agent-like process sampled for 300 s (model calls over HTTP, parsing stdlib files between calls, Python and shell tools; 75 chunks, 15,555 samples, 103 KB of raw py-spy files) added 2.7 KB compressed to the bundle (`extra/sbstacks.json`: 442 rows, 57 stacks, 58 frames). A real agent has more distinct frames (mini-swe-agent with litellm and httpx: hundreds), which is what grows; the target is 60 KB compressed per sampled rollout.
 
 ## Levels
 
@@ -97,6 +115,8 @@ Inside a sandbox (the in-box kit, read back by the puller; every time is on the 
 | `icmd` | the bash hook (`src: "sh"`) or the agent's Python hook (`src: "py"`) | `sb`, `pid`, `ppid`, `t0`, `t1` (null when no end was logged; then `noend`), `rc`, `u`, `s`, and for bash `cu`, `cs` (its children), `name` |
 | `iproc` | the process poller (every 0.5 s) | `sb`, `pid`, `ppid`, `comm`, `t0` (from the kernel's start time), `t1` (last seen alive), `t1_hi` (seen gone), `u`, `s`, `rss`, `open` (still running at the final pull) |
 | `ires` | the poller, when the sandbox has its own cgroup (1 Hz) | `sb`, `t`, `cpu`, `thr` (cumulative seconds), `nthr`, `mem`, `peak`, `oom` (read, not drawn yet) |
+| `sbstk` | stacks, at start and at stop | `sb`, `on`, `how` (`host`, `host-nsenter`, `inside`), `why` (when off), `rate`, `chunk_s`; at stop `chunks`, `samples`, `why` |
+| `istk` | stacks, one per py-spy chunk | `sb`, `pid` and `anc` (box pids of the process and its ancestors, nearest first), `t0`, `t1`, `clk` (`host`, or `sb` for the sandbox's own clock), `n` (samples), `file` (py-spy raw output, relative to the log's directory: `ext/stacks/...`) |
 
 Phases: `start` and `teardown` are the `start` and `stop` calls; the calls in between take the phase of the trial's last event: `setup` after ENVIRONMENT_START, `agent` after AGENT_START, `download` after AGENT_END, `grade` after VERIFICATION_START. A separate verifier environment is `grade` throughout. `exec <program>` names the first command that is not setup (`set`, `cd`, `export`, an `if [ ... ]` test, an assignment): its base name only.
 
@@ -110,6 +130,7 @@ Times are seconds since the run's start (`meta.t0_unix`), on the host clock. A v
 - `extra/sandboxes.json`, one row per sandbox: `sb`, `ro`, `trial`, `role`, `backend`, `image` (hash); `t_ask`, `t_up`, `t_ready`, `t_down0`, `t_down1`, `ok`, `err`, `n_exec`; the ready split `start_wait` (start-slot wait), `ask_up`, `ask_box` and `box_healthy` (when the box's PID 1 start falls inside the start), `up_setup`, `setup_agent`; `ready_s` and `ready_at` (asked to `agent` start, else to the `first call` answered, else to `up`); `cold` (first start of its image in the run); `phase_s`; `clk`, `clk_lo`, `clk_hi`, `clk_n`; `level`, `why`; `alive_at_end`; `n_cmd`, `n_cmd_failed`, `n_proc` (null without inside records), `n_pull`, `t_last_pull`.
 - `extra/sbcmds.json`, one row per command inside, columns `sb`, `ro`, `x`, `pid`, `ppid`, `parent` (row index of the command that started it), `depth`, `t0`, `t1`, `unc` (clock bound in seconds; 0 same clock; -1 durations only), `rc`, `u`, `s` (CPU; for bash with its children's), `name`, `src`, `open` (no end logged), `run` (the agent-run command that holds the agent process).
 - `extra/sbprocs.json`, the 64 longest processes per sandbox: `sb`, `ro`, `cmd` (row index in `sbcmds`, or null), `pid`, `ppid`, `comm`, `t0`, `t1`, `t1_hi`, `unc`, `u`, `s`, `rss`, `open`, `agent`; the rest under `folded`: `sb`, `ro`, `comm`, `count`, `wall`, `cpu`.
+- `extra/sbstacks.json`, one row per (chunk, stack): `sb`, `ro`, `pid` (box pid), `t0`, `t1` (the chunk), `cmd` (row in `sbcmds` it ran under, or null), `stack` (index into `stacks`), `n` (samples); `stacks`: lists of frame indices, root first; `frames`: frame names, run-wide. `sandboxes.json` gains `stk` (true: sampled, false: off, null: not asked), `stk_how`, `stk_why`, `stk_n` (samples in the bundle), `stk_rate`.
 - `extra/rollouts.json` gains `sb`, `sb_s` (seconds by phase), `trial`, `join` (`trial`, `same process`, `time`, or null) and `agent_split`: inside the agent-run exec, `window`, `between` (no model call in flight), `calls`, and with inside records `tools`, `agent_cpu`, `other`, `n_tools` (`approx: true` on a durations-only sandbox, where tool time is the sum of the calls' lengths).
 - Model calls become the rollout's requests (its generation lane).
 - Series `sandbox/{starting,idle,busy,stopping,waiting}` on the telemetry grid when there is one; `sandbox/cap` and `sandbox/start_cap` only when the env server had `MAX_CONCURRENT_ENVS` or `OPENENV_HARBOR_MAX_SANDBOX_STARTS` set. The viewer's lane counts from the table instead, so it needs no telemetry.
@@ -148,7 +169,8 @@ Privacy: programs and `comm` only as base names matching `[A-Za-z0-9._+-]{1,32}`
 ## Not built yet, and where this differs from the design
 
 - The install exec's facts come as their own `sbkit` record, not as a second `sbx0`: a second `sbx0` with the same `sb` would replace the first one's backend, trial and role in readers that key on `(file, sb)`.
-- Stacks (`istk`, `extra/sbstacks.json`, flames per rollout and per command) come later.
+- Stacks on HF Sandboxes use a sampler script of their own (`capture/sandbox_stacks.py`), not a verb of the kit's `rec.sh`, and their own pull exec, so the kit and the stacks stay separate files. Only the host-side runtimes (Podman, Apptainer) were run for real; the HF path ran against a local stand-in box.
+- A Python process is found by its executable's name (`python`, `python3.12`, ...); an agent started as a console script still has a Python executable, a Python embedded in another binary is not sampled.
 - `ires` (cgroup counters) is read into the model but not drawn.
 - The timeline lane counts sandboxes from the table rather than from the `sandbox/*` series, so a capture with no telemetry has it too; the series are still written when there is a telemetry grid.
 - Agent on CPU between model calls is the agent process's CPU total over its life, capped by the time left between calls: the poller gives a total, not when it was spent.

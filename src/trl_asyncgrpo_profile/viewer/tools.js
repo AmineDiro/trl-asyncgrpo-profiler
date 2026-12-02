@@ -393,6 +393,7 @@ function toolRollout(p) {
     <div class="legend" style="border:0;padding:4px 0"><span><i style="background:${cssv("--c-gen")}"></i>generating</span><span><i style="background:${hatchCss(cssv("--c-wait"))}"></i>hatched: call ${R.tl.waitWord}</span><span><i style="background:${cssv("--c-score")}"></i>solid: call running</span>${tws.length ? `<span><i style="background:${hatchCss(cssv("--c-other"))}"></i>task parked, waiting for something that is not a call</span>` : ""}${multi ? used.map((n) => `<span><i style="background:${toolColor(n)}"></i>${esc(T.names[n])}</span>`).join("") : ""}</div>
     ${sbRows.length ? `<canvas id="ro-sbx" style="width:100%;margin-top:4px"></canvas>
     <div class="legend" style="border:0;padding:4px 0">${SB_PHASES.slice(0, 6).map(([ph, l, c]) => `<span><i style="background:${ph === "start" ? hatchCss(cssv(c)) : cssv(c)}"></i>${l}</span>`).join("")}<span><i style="background:${hatchCss(cssv("--c-wait"))}"></i>waiting for a start slot</span>${sbRows.some((r) => r.kind === "cmd") ? `<span><i style="background:${cssv("--c-bwd")}"></i>command inside (indented under the one that started it)</span><span><i style="background:transparent;border-left:3px solid var(--heat3)"></i>exit code ≠ 0</span>` : ""}${sbRows.some((r) => r.kind === "proc") ? `<span><i style="background:linear-gradient(90deg, ${cssv("--c-opt")} 0 45%, transparent 45%), ${hatchCss(cssv("--c-opt"))}"></i>process: solid = share on CPU, hatched = off CPU</span><span><i style="background:linear-gradient(90deg, ${cssv("--c-opt")}, transparent)"></i>fuzzy end: gone somewhere in the fade</span>` : ""}<span><i style="background:${cssv("--c-gen")};opacity:.25"></i>model call in flight</span></div>` : ""}
+    <div id="ro-stk"></div>
     <table class="ttab"><thead><tr><th>At</th><th>What</th><th>Waited</th><th>Took</th><th>Detail</th></tr></thead><tbody id="ro-list"></tbody></table>`;
   const c = $("#ro-gantt", p), RH = 24, [ctx, w] = setupCanvas(c, lanes.length * RH + 20), L = 170;
   const X = (t) => L + ((t - a) / Math.max(1e-9, b - a)) * (w - L - 6);
@@ -420,6 +421,10 @@ function toolRollout(p) {
     ctx2.fillStyle = cssv("--muted"); ctx2.font = `10.5px ${cssv("--font-mono")}`; ctx2.fillText(fmtS(a), L, yEnd + 11); const e2 = fmtS(b); ctx2.fillText(e2, w2 - ctx2.measureText(e2).width - 6, yEnd + 11);
     c2.onmousemove = (ev) => { const bb = c2.getBoundingClientRect(), x = ev.clientX - bb.left, y = ev.clientY - bb.top; const h = hits2.find((q) => y >= q[1] && y < q[1] + q[3] && x >= q[0] - 1 && x <= q[0] + q[2] + 1); h ? showTip(ev, h[4]) : hideTip(); };
     c2.onmouseleave = hideTip;
+    // a click on a command row: the flame of that command's stacks
+    const sbs = [...sbSet];
+    c2.onclick = (ev) => { const bb = c2.getBoundingClientRect(), y = ev.clientY - bb.top; const h = hits2.find((q) => q[5] != null && y >= q[1] && y < q[1] + q[3]); if (h) sbStacksPane($("#ro-stk", p), Ro.id[k], sbs, h[5]); };
+    sbStacksPane($("#ro-stk", p), Ro.id[k], sbs, null);
   }
   const ev = [];
   for (let j = 0; j < gen.length; j += 2) ev.push([gen[j], `<tr><td class="mono">${fmtS(gen[j])}</td><td>${SW(cssv("--c-gen"))}generation turn ${j / 2 + 1}${multi ? ` · ${esc(R.tl.taskLabel(Ro.id[k], gsub[j / 2]))}` : ""}</td><td>–</td><td class="mono">${fmtS(gen[j + 1] - gen[j])}</td><td></td></tr>`]);

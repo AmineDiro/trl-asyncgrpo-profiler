@@ -16,6 +16,7 @@ profiles/qwen-4gpu/
   rollout.jsonl
   ext/envsrv-<pid>.jsonl  an env server under `agprof exec --out`: sandboxes, trials, model calls, and what its
                           sandboxes' in-box kit read back (commands, processes, clock brackets) (docs/SANDBOX.md)
+  ext/stacks/*.txt        py-spy chunks of sampled sandboxes (AGPROF_SANDBOX_STACKS), named by the `istk` records
   telemetry.jsonl         sidecar: GPU, process, host, vLLM samples
   health_probe.jsonl      sidecar: /health probe
   processes.jsonl         sidecar: pid -> role, each time the process set changes
@@ -64,7 +65,7 @@ kernels.json              GPU kernel view
 extra/<key>.json          other parts of the run, e.g. extra/health_probes.json, extra/tools.json, extra/rollouts.json,
                           extra/waits.json (waits grouped by what was waited on), extra/http_errors.json,
                           extra/task_waits.json, extra/task_samples.json (columns of each: docs/TOOLS.md, "In the bundle"),
-                          extra/sandboxes.json, extra/sbcmds.json, extra/sbprocs.json (docs/SANDBOX.md, "In the bundle")
+                          extra/sandboxes.json, extra/sbcmds.json, extra/sbprocs.json, extra/sbstacks.json (docs/SANDBOX.md, "In the bundle")
 findings.json             optional, hand-written findings (a findings.json in the capture dir is picked up by the build)
 ```
 
