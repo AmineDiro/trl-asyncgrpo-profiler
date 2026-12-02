@@ -253,9 +253,9 @@ def test_hook_command_text_only_on_opt_in(kit):
     assert "TOKEN" not in raw and "private" not in raw
     subprocess.run(["bash", "-c", secret + " >/dev/null"], env=env_with(kit, args=True), check=True)
     time.sleep(TICK)
-    off, on = by_kind(pull(sp.new_state(kit, args=True))[0], "icmd")
+    off, on = sorted(by_kind(pull(sp.new_state(kit, args=True))[0], "icmd"), key=lambda r: r["t0"])  # records come in the order the commands ended
     assert "args" not in off and on["args"] == secret[:120]
-    assert "args" not in by_kind(pull(sp.new_state(kit))[0], "icmd")[1]  # the host did not opt in: dropped
+    assert all("args" not in r for r in by_kind(pull(sp.new_state(kit))[0], "icmd"))  # the host did not opt in: dropped
 
 
 # ---------------------------------------------------------------- Python hook
