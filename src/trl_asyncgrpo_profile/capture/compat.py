@@ -33,6 +33,8 @@ LOOP_ATTRS = {
 SANDBOX_MODULES = {
     "harbor.environments.factory": {"factory": ["EnvironmentFactory.create_environment_from_config"]},
     "harbor.trial.trial": {"trial": ["Trial.run", "Trial.add_hook"]},
+    # which agents run inside the sandbox (the kit's hooks go only to those)
+    "harbor.agents.installed.base": {"installed_agent": ["BaseInstalledAgent"]},
     "harbor.trial.hooks": {"trial_events": ["TrialEvent.AGENT_START", "TrialEvent.AGENT_END", "TrialEvent.ENVIRONMENT_START",
                                             "TrialEvent.VERIFICATION_START", "TrialEvent.END"]},  # fmt: skip
     "huggingface_hub._sandbox": {"hub": ["Sandbox.run"]},
@@ -48,8 +50,11 @@ MODEL_ROUTES = ("/chat/completions", "/completions", "/messages", "/responses")
 # alone), the names the trial and session records are made from.
 SANDBOX_ENV_METHODS = ("start", "stop", "exec", "upload_file", "upload_dir", "download_file", "download_dir")
 SANDBOX_READS = {
-    "environment": ["session_id", "type", "task_env_config.docker_image"],
-    "trial": ["config.trial_name", "config.agent.name", "config.agent.env", "config.agent.kwargs", "task.name"],
+    # scoped_exec_env: Harbor's public overlay of env vars on an environment's execs (AgentConfig.env goes through it
+    # and overrides the per-exec env); the kit's vars go through it too when the agent config sets PYTHONPATH
+    "environment": ["session_id", "type", "task_env_config.docker_image", "scoped_exec_env"],
+    "trial": ["config.trial_name", "config.agent.name", "config.agent.env", "config.agent.kwargs", "task.name", "agent",
+              "agent_environment"],  # fmt: skip
     "session result": ["trial_name", "session_id", "ok", "exception_type"],
     "hub result": ["duration_ms"],
     "ASGI scope": ["type", "path", "headers"],

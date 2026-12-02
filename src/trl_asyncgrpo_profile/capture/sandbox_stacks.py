@@ -51,7 +51,10 @@ MAX_PROCS = 4  # processes sampled at once per sandbox, oldest first (the in-box
 ANC = 8  # ancestors kept per process
 INSIDE_BACKENDS = ("hf-sandbox",)  # remote boxes where py-spy runs inside
 PULL_S = 30.0
-EXEC_S = 5.0  # bound on each exec of the inside sampler; `stop` waits at most this long
+EXEC_S = 5.0  # bound on each exec of the inside sampler
+START_S = 8.0  # bound on the whole inside start (sampler script, py-spy upload, start exec), on the sandbox's start path
+FINAL_S = 3.0  # bound on the inside sampler's last pull, which `stop` waits for
+FAILS = 3  # the inside puller gives up after this many failed pulls in a row (the box is gone)
 MAX_PULL = 4 << 20  # bytes of chunk files per pull
 _PY = re.compile(r"python[0-9.]*")
 _STACK = re.compile(r"(.{1,8000}) (\d{1,9})")
@@ -196,17 +199,20 @@ class HostSampler:
     def _launch(self, key, bpid, anc, k):
         name = f"{self.prefix}-p{bpid}-{key[1]}-{k}.txt"
         path = os.path.join(self.dir, name)
-        p = subprocess.Popen(self._cmd(key[0], path), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                             start_new_session=True)  # fmt: skip
+        with open(path + ".err", "wb") as err:  # a file, not a pipe: py-spy never blocks on a full pipe
+            p = subprocess.Popen(self._cmd(key[0], path), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err,
+                                 start_new_session=True)  # fmt: skip
         self.running[key] = [p, time.time(), bpid, anc, k, name]
 
     def _harvest(self, key):
         p, t0, bpid, anc, k, name = self.running.pop(key)
-        err = p.stderr.read(4096).decode("utf-8", "replace") if p.stderr else ""
-        if p.stderr:
-            p.stderr.close()
         t1 = time.time()
         path = os.path.join(self.dir, name)
+        err = (_read(path + ".err") or "")[:4096]
+        try:
+            os.remove(path + ".err")
+        except OSError:
+            pass
         n = 0
         try:
             with open(path) as f:
@@ -232,7 +238,7 @@ class HostSampler:
     def _run(self):
         try:
             os.makedirs(self.dir, exist_ok=True)
-            while not self.stop_ev.is_set() and self.why is None:
+            while not self.stop_ev.is_set() and self.why is None and not self.log._closed:
                 for key in [key for key, r in self.running.items() if r[0].poll() is not None]:
                     k = self._harvest(key)
                     if key not in self.done and self.why is None and not self.stop_ev.is_set():
@@ -326,7 +332,7 @@ run)
   printf '%s\n' "$$" > "$S/pid"
   tck=$(getconf CLK_TCK 2>/dev/null || echo 100)
   [ "$(id -u)" = 0 ] || { echo 'not root inside' > "$S/off"; exit 0; }
-  while [ ! -e "$S/stop" ] && [ ! -e "$S/off" ]; do
+  while [ ! -e "$S/stop" ] && [ ! -e "${S%/*}/stop" ] && [ ! -e "$S/off" ]; do  # or the kit's final pull
     read -r up _ < /proc/uptime; up=${up%.*}
     for d in /proc/[0-9]*; do
       p=${d#/proc/}
@@ -445,7 +451,7 @@ class Inside:
         out = await _box_exec(self.env, f"mkdir -p {S} && cat > {S}/stk.sh <<'__AGPROF_STK__'\n{STK_SH}__AGPROF_STK__\necho ok", EXEC_S, user="root")
         if "ok" not in (out.stdout or ""):
             return "could not write the sampler"
-        await asyncio.wait_for(type(self.env).upload_file(self.env, binary, f"{self.S}/py-spy"), 60)
+        await type(self.env).upload_file(self.env, binary, f"{self.S}/py-spy")
         cmd = (f"chmod 755 {S}/py-spy && {S}/py-spy --version >/dev/null 2>&1 || {{ echo nobin; exit 0; }}; "
                f"setsid sh {S}/stk.sh run {self.rate} {int(round(self.chunk_s))} {MAX_PROCS} </dev/null >/dev/null 2>&1 & echo ok")  # fmt: skip
         out = await _box_exec(self.env, cmd, EXEC_S, user="root")
@@ -458,16 +464,20 @@ class Inside:
 
     async def _puller(self):
         period = float(os.environ.get("AGPROF_SANDBOX_PULL_S") or PULL_S)
-        while not self.done:
+        fails = 0
+        while not self.done and fails < FAILS and T._LOG is self.log:
             await asyncio.sleep(period)
-            await self.pull(False)
+            fails = 0 if await self.pull(False) else fails + 1
 
     async def pull(self, final):
+        """One pull of the sampler's chunks; True when it worked."""
+        ok = False
         async with self.lock:
             if self.done:
-                return
+                return False
             try:
-                out = await _box_exec(self.env, f"sh {shlex.quote(self.S)}/stk.sh pull {self.off}" + (" final" if final else ""), EXEC_S, user="root")
+                out = await _box_exec(self.env, f"sh {shlex.quote(self.S)}/stk.sh pull {self.off}" + (" final" if final else ""),
+                                      FINAL_S if final else EXEC_S, user="root")  # fmt: skip
                 text = out.stdout or ""
                 index, chunks, why, _ = parse_pull(text)
                 m = re.search(r"^== index (\d+) (\d+)$", text, re.M)
@@ -487,6 +497,7 @@ class Inside:
                     self.samples += n
                     self.log.rec("istk", sb=self.box.sb, pid=r["pid"], anc=r["anc"], t0=r["t0"], t1=r["t1"], clk="sb", n=n,
                                  file=f"stacks/{name}")  # fmt: skip
+                ok = True
             except asyncio.TimeoutError:
                 self.why = self.why or ("final pull timed out" if final else None)
             except Exception as e:  # noqa: BLE001
@@ -494,6 +505,7 @@ class Inside:
             if final:
                 self.done = True
                 self.log.rec("sbstk", sb=self.box.sb, t=time.time(), chunks=self.chunks, samples=self.samples, why=self.why)
+        return ok
 
     async def stop(self):
         if self.task is not None:
@@ -530,7 +542,7 @@ async def start(env, box, info):
                 why = "not root inside"
             else:
                 run = Inside(env, box, info["d"], rate, chunk_s, log)
-                why = await run.begin(binary)
+                why = await asyncio.wait_for(run.begin(binary), START_S)
                 if why is None:
                     how = "inside"
                     _RUNS[_key(box)] = run
@@ -565,6 +577,19 @@ async def stop(env, box):
         if isinstance(run, HostSampler):
             run.stop()
         else:
-            await asyncio.wait_for(run.stop(), EXEC_S + 1)
+            await asyncio.wait_for(run.stop(), FINAL_S)
     except Exception:  # noqa: BLE001
         pass
+
+
+def stop_all():
+    """At the end of the profile: stop every sampler still running (its sandbox was never stopped while profiled)."""
+    for run in list(_RUNS.values()):
+        try:
+            if isinstance(run, HostSampler):
+                run.stop()
+            elif run.task is not None:
+                run.task.get_loop().call_soon_threadsafe(run.task.cancel)
+        except Exception:  # noqa: BLE001
+            pass
+    _RUNS.clear()

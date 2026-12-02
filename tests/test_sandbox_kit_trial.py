@@ -48,7 +48,7 @@ def fast_pulls(monkeypatch):
     monkeypatch.setenv("PROXY_URL", "http://127.0.0.1:9")  # the scripted agent makes no model call
 
 
-def run_trial(tmp_path, box="sbx_box:LocalBox", die_after=-1, name="oe-kit-0000abcd"):
+def run_trial(tmp_path, box="sbx_box:LocalBox", die_after=-1, name="oe-kit-0000abcd", env=None):
     from harbor.models.trial.config import AgentConfig, EnvironmentConfig, TaskConfig, TrialConfig, VerifierConfig
     from harbor.trial.trial import Trial
     from sbx_box import make_task
@@ -58,7 +58,7 @@ def run_trial(tmp_path, box="sbx_box:LocalBox", die_after=-1, name="oe-kit-0000a
     write_agent(os.environ["KIT_AGENT"], die_after)
     config = TrialConfig(
         task=TaskConfig(path=make_task(tmp_path / name)),
-        agent=AgentConfig(import_path="sbx_kit_box:ScriptedAgent", model_name="openai/stub"),
+        agent=AgentConfig(import_path="sbx_kit_box:ScriptedAgent", model_name="openai/stub", env=env or {}),
         environment=EnvironmentConfig(import_path=box, delete=True),
         verifier=VerifierConfig(),
         trial_name=name,
@@ -102,9 +102,9 @@ def test_kit_records_every_tool_call(tmp_path):
     assert all(r["sb"] == sbx["sb"] for r in py)
     sh = [r for r in kinds(recs, "icmd") if r["src"] == "sh"]
     agent = next(r for r in sh if r["name"] == "set")  # the agent exec itself, as Harbor sends it
-    assert agent["rc"] == 0
-    tools_ = [r for r in sh if r is not agent]
-    assert [(r["name"], r["rc"]) for r in tools_] == [("grep", 0), ("false", 1), ("sleep", 7)]
+    assert agent["rc"] is None and agent["t1_hi"] >= max(r["t1"] for r in py)  # ended, seen by the poller
+    tools_ = sorted((r for r in sh if r is not agent), key=lambda r: r["t0"])
+    assert [(r["name"], r["rc"]) for r in tools_] == [("grep", None), ("false", None), ("sleep", None)]
     assert [r["pid"] for r in tools_] == [r["pid"] for r in py[4:7]]  # the same bash, seen from both sides
     busy = py[3]
     row = next(r for r in kinds(recs, "iproc") if r["pid"] == busy["pid"])
@@ -131,6 +131,27 @@ def test_kit_changes_nothing_the_agent_sees(tmp_path):
     recs = cap.close()
     assert on == off and off[2] == 0 and "err line" in off[0]
     assert kinds(recs, "sbkit")[0]["ok"] and len(kinds(recs, "icmd")) >= 8
+
+
+def test_agent_config_pythonpath_and_bash_env(tmp_path):
+    # Harbor puts AgentConfig.env over the per-exec env (a scope): the kit's PYTHONPATH is composed with the config's
+    lib = tmp_path / "agent-lib"
+    lib.mkdir()
+    cap = Capture(tmp_path / "cap")
+    _, out = run_trial(tmp_path, name="oe-kit-pp", env={"PYTHONPATH": str(lib)})
+    st = sandbox.summary()["status"]
+    recs = cap.close()
+    assert out[2] == 0 and len([r for r in kinds(recs, "icmd") if r["src"] == "py"]) == 8
+    assert "kit_bash_env" not in st and st["trial_reads"] == "ok" and st["installed_agent"] == "ok"
+    # the config's own BASH_ENV wins: the bash hook is off for that trial, with a status line
+    img = tmp_path / "agent_env.sh"
+    img.write_text("AGENT_ENV=1\n")
+    cap = Capture(tmp_path / "cap2")
+    _, out = run_trial(tmp_path, name="oe-kit-be", env={"BASH_ENV": str(img)})
+    st = sandbox.summary()["status"]
+    recs = cap.close()
+    assert out[2] == 0 and st["kit_bash_env"].startswith("off:")
+    assert [r for r in kinds(recs, "icmd") if r["src"] == "sh"] == [] and len(kinds(recs, "icmd")) == 8
 
 
 def test_unwritable_tmp_and_home_leave_the_kit_out(tmp_path):

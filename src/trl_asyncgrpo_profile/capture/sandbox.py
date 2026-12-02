@@ -34,6 +34,7 @@ Python agent) to the agent-run exec only; `kit_pull` reads the new bytes every 3
 
 import asyncio
 import atexit
+import contextlib
 import contextvars
 import functools
 import hashlib
@@ -49,7 +50,7 @@ import time
 
 from . import auto, sandbox_parse, sandbox_stacks
 from . import tools as T
-from .compat import MODEL_ROUTES, SANDBOX_ENV_METHODS, SANDBOX_MODULES, resolves
+from .compat import MODEL_ROUTES, SANDBOX_ENV_METHODS, SANDBOX_MODULES, SANDBOX_READS, resolves
 
 
 # the phase a trial's calls get after each of its events (start and stop are always "start" and "teardown")
@@ -66,6 +67,7 @@ _cap: contextvars.ContextVar = contextvars.ContextVar("agprof_sbx_cap", default=
 
 _STATE = None
 _SB = itertools.count()
+_TASKS = set()  # the kit pullers still running: `restore` cancels them
 
 
 def h8(v):
@@ -259,6 +261,12 @@ def restore():
                 setattr(cls, attr, old)
         except Exception:
             pass
+    for task in list(_TASKS):
+        try:
+            task.get_loop().call_soon_threadsafe(task.cancel)
+        except RuntimeError:  # its loop is closed
+            pass
+    sandbox_stacks.stop_all()
     return st
 
 
@@ -332,7 +340,8 @@ class Box:
 
 
 KIT_INSTALL_S = 5.0  # bound on the install exec (it returns in well under a second)
-KIT_PULL_S = 10.0  # bound on a pull exec; the final one must never hold up `stop` for longer
+KIT_PULL_S = 10.0  # bound on a periodic pull exec
+KIT_FINAL_S = 3.0  # bound on the final pull, which holds up `stop` (it waits up to 1.5 s for the poller's last tick)
 KIT_FAILS = 3  # the puller gives up after this many failed pulls in a row (the box is gone)
 
 
@@ -358,19 +367,23 @@ async def kit_install(env, box):
     except Exception as e:  # noqa: BLE001
         why = f"install failed: {type(e).__name__}"
     box.in_state = ("full" if info["cg_own"] else "no-cgroup") if info else f"not-installed:{why}"
-    facts = {k: info[k] for k in ("pidns", "in_pid1", "btime", "cg_own", "in_clk", "rec")} if info else {}
+    facts = {k: info[k] for k in ("pidns", "in_pid1", "btime", "cg_own", "in_clk", "in_res", "rec")} if info else {}
     _rec("sbkit", sb=box.sb, trial=box.trial, t0=t0, t1=time.time(), ok=info is not None, in_state=box.in_state, **facts)
     if info is None:
         return
     box.kit = {"info": info, "state": sandbox_parse.new_state(info, args=os.environ.get("AGPROF_SANDBOX_ARGS") == "1"),
                "lock": asyncio.Lock(), "pulls": 0, "fails": 0, "done": False, "task": None}  # fmt: skip
-    box.kit["task"] = contextvars.Context().run(asyncio.ensure_future, _puller(env, box))  # belongs to no trial
+    box.kit["task"] = task = contextvars.Context().run(asyncio.ensure_future, _puller(env, box))  # belongs to no trial
+    _TASKS.add(task)
+    task.add_done_callback(_TASKS.discard)
 
 
 async def _puller(env, box):
     period = float(os.environ.get("AGPROF_SANDBOX_PULL_S") or 30)
     while not box.kit["done"] and box.kit["fails"] < KIT_FAILS:
         await asyncio.sleep(period)
+        if not _active():  # the profile ended
+            return
         try:
             await kit_pull(env, box, False)
         except Exception:
@@ -392,19 +405,21 @@ def kit_env(box):
 
 def _with_kit_env(base, extra):
     """The exec's env with the kit's on top. The caller's own `PYTHONPATH` stays after the kit's directory (the
-    hook puts it back at once); a caller that sets its own `BASH_ENV` keeps it, and the bash hook is off."""
+    hook puts it back at once); a caller that sets its own `BASH_ENV` keeps it, and the bash hook is off (status
+    `kit_bash_env`)."""
     base = dict(base or {})
     out = {**base, **extra}
     if "PYTHONPATH" in extra and base.get("PYTHONPATH"):
         out["PYTHONPATH"] = extra["PYTHONPATH"].split(os.pathsep, 1)[0] + os.pathsep + base["PYTHONPATH"]
     if base.get("BASH_ENV"):
         out["BASH_ENV"] = base["BASH_ENV"]
+        _STATE.status["kit_bash_env"] = "off: the agent's exec sets BASH_ENV, the bash hook is off for it"
     return out
 
 
 async def kit_pull(env, box, final):
     """One pull exec of the kit's new bytes: `icmd`, `iproc`, `ires` records at once and one `sbpull`. `final` (before
-    the original `stop`) also reads the processes still running and stops the poller; it waits at most `KIT_PULL_S`.
+    the original `stop`) also reads the processes still running and stops the poller; it waits at most `KIT_FINAL_S`.
     A failed pull leaves the records already written and moves `in_state` to `partial:<why>` or `lost:<why>`."""
     kit = box.kit
     if kit is None:
@@ -416,7 +431,7 @@ async def kit_pull(env, box, final):
             return
         state, t0, recs, pull, why = kit["state"], time.time(), [], {}, None
         try:
-            out = await _box_exec(env, sandbox_parse.pull_command(state, final), KIT_PULL_S)
+            out = await _box_exec(env, sandbox_parse.pull_command(state, final), KIT_FINAL_S if final else KIT_PULL_S)
             recs, pull = sandbox_parse.parse_pull(state, out.stdout or "", final)
             if not pull["ok"]:
                 why = f"pull cut (rc={out.return_code})"
@@ -430,7 +445,7 @@ async def kit_pull(env, box, final):
         for r in recs:
             _rec(r.pop("kind"), sb=box.sb, **r)
         box.in_bytes += pull.get("bytes", 0)
-        _rec("sbpull", sb=box.sb, t0=t0, t1=t1, in_clk=pull.get("in_clk"), bytes=pull.get("bytes", 0), ok=why is None,
+        _rec("sbpull", sb=box.sb, t0=t0, t1=t1, in_clk=pull.get("in_clk"), in_res=pull.get("in_res"), bytes=pull.get("bytes", 0), ok=why is None,
              final=final, rec=pull.get("rec"), bad=pull.get("bad"), n=len(recs), err=why)  # fmt: skip
         if why is None:
             kit["pulls"] += 1
@@ -530,19 +545,23 @@ def _wrap_exec(env, box, meth, orig):
     async def exec(*a, **kw):
         if not _active():
             return await orig(*a, **kw)
-        name = "exec ?"
+        name, scope = "exec ?", contextlib.nullcontext()
         try:
             box.n_exec += 1
             name = "exec " + program(a[0] if a else kw.get("command", ""))
             extra = kit_env(box)
-            if extra:  # merged over the caller's own env for this exec
+            scoped = ((_STATE.trials.get(box.trial) or {}).get("env") or {}) if extra else {}
+            if scoped:  # the agent config's env is a Harbor scope over the per-exec env: ours goes in a scope inside it
+                scope = env.scoped_exec_env(_with_kit_env({**((a[2] if len(a) >= 3 else kw.get("env")) or {}), **scoped}, extra))
+            elif extra:  # merged over the caller's own env for this exec
                 if len(a) >= 3:
                     a = (a[0], a[1], _with_kit_env(a[2], extra), *a[3:])
                 else:
                     kw["env"] = _with_kit_env(kw.get("env"), extra)
         except Exception:
             _err()
-        return await _timed(box, name, box.phase, orig, a, kw)
+        with scope:
+            return await _timed(box, name, box.phase, orig, a, kw)
 
     return functools.update_wrapper(exec, orig)
 
@@ -577,14 +596,10 @@ def _wrap_stop(env, box, meth, orig):
         if not _active():
             return await orig(*a, **kw)
         box.t_down0 = time.time()
-        try:
-            await sandbox_stacks.stop(env, box)
-        except Exception:
-            _err()
-        try:
-            await kit_pull(env, box, True)
-        except Exception:
-            _err()
+        # the stacks' last pull and the kit's final pull at once: `stop` waits for the slower one only (<= 3 s)
+        for r in await asyncio.gather(sandbox_stacks.stop(env, box), kit_pull(env, box, True), return_exceptions=True):
+            if isinstance(r, Exception):
+                _err()
         ok, err = False, None
         try:
             out = await _timed(box, "stop", "teardown", orig, a, kw, tq=box.t_down0)
@@ -666,6 +681,8 @@ def _trial_begin(st, trial):
     th = h8(trial.config.trial_name)
     for ev in TrialEvent:
         trial.add_hook(ev, functools.partial(_on_event, th, ev.value, trial))
+    missing = [p for p in SANDBOX_READS["trial"] if not resolves(trial, p)]
+    st.status["trial_reads"] = "missing: " + ", ".join(missing) if missing else "ok"
     agent = trial.config.agent
     values = [*(agent.env or {}).values(), *(agent.kwargs or {}).values()]
     keys = sorted({h8(v) for v in values if isinstance(v, str) and v})
@@ -683,7 +700,8 @@ def _trial_begin(st, trial):
             name = _label(trial.agent.name())
         except Exception:
             pass
-    st.trials[th] = {"agent": name, "installed": installed}
+    # the agent config's PYTHONPATH and BASH_ENV: Harbor puts them over every agent exec, so the kit's are composed
+    st.trials[th] = {"agent": name, "installed": installed, "env": {k: v for k, v in (agent.env or {}).items() if k in ("PYTHONPATH", "BASH_ENV")}}
     st.counts["trials"] += 1
     _rec("trial", trial=th, task=h8(trial.task.name), agent=name, installed=installed, keys=keys, ro=ro, t=time.time())
     _heartbeat(st)
@@ -841,5 +859,5 @@ def _patch_session(mod):
     _replace(cls, "wait_for_completion", functools.update_wrapper(wait_for_completion, orig))
 
 
-_PATCH = {"factory": _patch_factory, "trial": _patch_trial, "trial_events": lambda mod: None, "hub": _patch_hub,
+_PATCH = {"factory": _patch_factory, "trial": _patch_trial, "trial_events": lambda mod: None, "installed_agent": lambda mod: None, "hub": _patch_hub,
           "proxy_in": _patch_asgi, "model_http": _patch_httpx, "session": _patch_session}  # fmt: skip
