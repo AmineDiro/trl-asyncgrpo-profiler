@@ -153,7 +153,7 @@ function renderDrill() {
     for (const k of flameKeys(id)) T("cpu:" + k, `CPU: ${k.replace(/_\d+$/, "").replace("vllm_", "")}`, (p) => paneCpu(p, k));
     T("res", "Resources", (p) => paneResources(p, id));
   } else if (id === "rollout") {
-    title = "Rollout worker"; desc = "Spawned child process running an asyncio loop: sends prompts to vLLM, gathers groups, computes rewards and advantages, drops stale samples, pushes to the queue.";
+    title = "Rollout worker"; desc = R.trainers.length || R.vllms.length || R.lanes.rollout ? "Spawned child process running an asyncio loop: sends prompts to vLLM, gathers groups, computes rewards and advantages, drops stale samples, pushes to the queue." : "No trainer, rollout worker or vLLM in this capture (an env server profiled on its own): its rollouts, model calls and sandboxes are under Tools.";
     T("req", "Requests", (p) => paneRequests(p, null));
     if (R.tl) T("tools", "Tools", paneTools);
     T("wall", "Wall-time flame", (p) => paneWall(p, id));
