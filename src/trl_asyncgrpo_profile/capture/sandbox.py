@@ -425,6 +425,8 @@ async def kit_pull(env, box, final):
         except Exception as e:  # noqa: BLE001
             why = f"pull failed: {type(e).__name__}"
         t1 = time.time()
+        if final and why is not None:  # the box is gone: what was seen starting comes out open, up to its last sighting
+            recs += sandbox_parse.parse_pull(state, b"", True)[0]
         for r in recs:
             _rec(r.pop("kind"), sb=box.sb, **r)
         box.in_bytes += pull.get("bytes", 0)

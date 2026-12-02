@@ -116,6 +116,8 @@ def test_kit_records_every_tool_call(tmp_path):
     (g,) = m.boxes
     built = sorted((c["name"], c["rc"], c["src"]) for c in Inside(m, g).cmds if c["name"] == "bash")
     assert built == [("bash", 0, "py"), ("bash", 1, "py"), ("bash", 7, "py")]
+    (poller,) = [r for r in kinds(recs, "iproc") if r["pid"] == kit["rec"]]  # the poller's own row: its cost
+    assert poller["comm"] == "sh" and poller["open"] and poller["u"] + poller["s"] > 0
     rows = [r for r in kinds(recs, "tool") if (r.get("a") or {}).get("src") == "sandbox"]
     assert not [r for r in rows if "rec.sh" in r["name"] or "agprof" in r["name"]]  # the kit's execs are not the trial's
     text = " ".join(json.dumps(r) for r in recs)
@@ -153,4 +155,6 @@ def test_a_box_that_dies_keeps_what_was_pulled(tmp_path):
     assert sbx["in_state"].startswith("partial:")
     py = [r for r in kinds(recs, "icmd") if r["src"] == "py"]
     assert [(r["name"], r["rc"]) for r in py[:3]] == [("ls", 0), ("cat", 0), ("exit", 3)]  # pulled before it died
+    run = [r for r in kinds(recs, "icmd") if r["src"] == "sh" and r["name"] == "set"]
+    assert run and run[-1]["noend"] and run[-1]["t1"] is None  # the agent run, seen starting, comes out open
     assert sbx["t_down1"] - sbx["t_down0"] < sandbox.KIT_PULL_S + 2
