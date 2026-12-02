@@ -28,7 +28,8 @@ rc=0
 cd tests
 run() { uv run --no-project --with playwright==1.55.0 --with numpy python sbx_view_check.py "$@" || rc=1; }
 run $W/shots/server $W/server.agprof --min-cmds 0 --cap 0 --calls "start,exec solve.sh,upload_dir,stop,phase=agent,phase=grade,phase=teardown"
-run $W/shots/inside $W/inside.agprof --ro 0 --cap 4
+run $W/shots/inside $W/inside.agprof --ro 0 --cap 4 --stacks
+run $W/shots/inside-hf $W/inside.agprof --ro 3 --cap 4 --stacks
 run $W/shots/inside-ext $W/inside-ext.agprof --cap 4
 echo "viewer rc=$rc"
 exit $rc

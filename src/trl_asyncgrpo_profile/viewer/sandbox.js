@@ -1,6 +1,7 @@
 // ---------------------------------------------------------------- sandboxes: what a rollout's sandbox did, inside and out
 // R.sandboxes: one row per sandbox (columns). R.sbcmds: commands run inside (nested by parent pid), on the host clock.
-// R.sbprocs: processes seen inside (the longest per sandbox; the rest folded by name). docs/SANDBOX.md has the columns.
+// R.sbprocs: processes seen inside (the longest per sandbox; the rest folded by name). R.sbstacks: py-spy samples of the
+// Python processes inside sampled sandboxes, one row per (chunk, stack), frames interned. docs/SANDBOX.md has the columns.
 // Nothing here draws a value the bundle does not have: a sandbox with no inside records has no command rows.
 const SB_PHASES = [["start", "starting", "--c-collate"], ["setup", "setup", "--c-opt"], ["agent", "agent", "--c-score"], ["download", "download", "--c-xfer"],
   ["grade", "grade", "--c-fwd"], ["teardown", "teardown", "--c-other"], ["exec", "exec", "--c-bwd"]];
@@ -10,7 +11,7 @@ const sbCol = (o, k, i) => (o && o[k] ? o[k][i] : undefined);
 function prepSandbox() {
   const S = R.sandboxes;
   if (!S?.sb?.length) { R.sbx = null; return; }
-  const X = (R.sbx = { S, C: R.sbcmds || null, P: R.sbprocs || null, row: new Map(), cmds: new Map(), kids: new Map(), procs: new Map(), loose: new Map(), calls: new Map() });
+  const X = (R.sbx = { S, C: R.sbcmds || null, P: R.sbprocs || null, K: R.sbstacks || null, row: new Map(), cmds: new Map(), kids: new Map(), procs: new Map(), loose: new Map(), calls: new Map(), stk: new Map() });
   S.sb.forEach((g, i) => X.row.set(g, i));
   const C = X.C, P = X.P;
   if (C) for (let i = 0; i < C.sb.length; i++) {
@@ -22,6 +23,7 @@ function prepSandbox() {
     const m = P.cmd[i] == null ? X.loose : X.procs, k = P.cmd[i] == null ? P.sb[i] : P.cmd[i];
     if (!m.has(k)) m.set(k, []); m.get(k).push(i);
   }
+  if (X.K) for (let i = 0; i < X.K.sb.length; i++) { const g = X.K.sb[i]; if (!X.stk.has(g)) X.stk.set(g, []); X.stk.get(g).push(i); }
   // host calls per sandbox (start, exec, upload, stop), from the tool table
   if (R.tl) { const { T, A } = R.tl; for (let i = 0; i < R.tl.n; i++) { const a = A(i); if (a.src !== "sandbox" || a.sb == null) continue; if (!X.calls.has(a.sb)) X.calls.set(a.sb, []); X.calls.get(a.sb).push(i); } }
   X.caps = R.meta?.summary?.sandbox?.caps || {};
@@ -44,7 +46,14 @@ const LEVEL_TXT = { full: "everything", "no-cgroup": "commands and processes, no
   host: "host-side calls only", open: "still running when the capture ended", partial: "inside records cut", lost: "inside records lost" };
 function sbNote(i) {
   const S = R.sbx.S, n = S.n_cmd?.[i];
-  return `sandbox ${S.sb[i]} · ${S.backend[i] || "?"} · level <b>${esc(S.level[i])}</b>${S.why[i] ? ` (${esc(S.why[i])})` : ""}${n != null ? ` · ${n} commands, ${S.n_proc[i]} processes inside · ${sbClock(i)}` : ""}`;
+  return `sandbox ${S.sb[i]} · ${S.backend[i] || "?"} · level <b>${esc(S.level[i])}</b>${S.why[i] ? ` (${esc(S.why[i])})` : ""}${n != null ? ` · ${n} commands, ${S.n_proc[i]} processes inside · ${sbClock(i)}` : ""}${sbStkNote(i)}`;
+}
+// stacks: not asked for this sandbox -> nothing; on -> how many samples; off -> why
+function sbStkNote(i) {
+  const S = R.sbx.S, on = S.stk?.[i];
+  if (on == null) return "";
+  if (!on || !S.stk_n[i]) return ` · stacks off: ${esc(S.stk_why[i] || "no samples came back")}`;
+  return ` · stacks: ${fmtI(S.stk_n[i])} samples at ${S.stk_rate[i]} Hz${S.stk_why[i] ? ` (then off: ${esc(S.stk_why[i])})` : ""}`;
 }
 
 // ---------------------------------------------------------------- One rollout: a sandbox lane, its commands, their processes
@@ -100,7 +109,7 @@ function drawSbRows(ctx, rows, y0, X, L, w, a, b, hits) {
       if (C.open[c]) { const g = ctx.createLinearGradient(x1 - 12, 0, x1, 0); g.addColorStop(0, col); g.addColorStop(1, "transparent"); ctx.fillStyle = g; ctx.fillRect(x1 - 12, y + 2, 12, r.h - 4); }
       if (fail) { ctx.fillStyle = cssv("--heat3"); ctx.fillRect(x0 - 1, y + 1, 3, r.h - 2); ctx.strokeStyle = cssv("--heat3"); ctx.lineWidth = 1; ctx.strokeRect(x0 + 0.5, y + 1.5, Math.max(1, x1 - x0 - 1), r.h - 3); }
       if (dur) { ctx.strokeStyle = cssv("--ink"); ctx.setLineDash([2, 2]); ctx.strokeRect(x0 + 0.5, y + 1.5, Math.max(1, x1 - x0 - 1), r.h - 3); ctx.setLineDash([]); }
-      hits.push([x0, y, x1 - x0, r.h, sbCmdTip(c, r.i)]);
+      hits.push([x0, y, x1 - x0, r.h, sbCmdTip(c, r.i), c]);
     } else if (r.kind === "proc") {
       const p = r.p, ind = r.loose ? 9 : (Math.min(C?.depth[P.cmd[p]] ?? 0, 8) + 1) * 9;
       ctx.font = `11px ${cssv("--font-mono")}`; ctx.fillStyle = cssv("--muted");
@@ -135,6 +144,48 @@ function sbCmdTip(c, i) {
 function sbProcTip(p, i) {
   const P = R.sbx.P, cpu = P.u[p] != null ? (P.u[p] || 0) + (P.s[p] || 0) : null, t0 = P.t0[p], t1 = P.t1[p];
   return `${SW(cssv("--c-opt"))}<b>process ${esc(P.comm[p] || "?")}</b>${P.agent[p] ? " <span class=\"muted\">the agent</span>" : ""}<br>${t0 != null && t1 != null ? `ran <b>${fmtS(t1 - t0)}</b>${P.t1_hi[p] != null ? ` to ${fmtS(P.t1_hi[p] - t0)} (it was last seen alive at the first time, gone by the second)` : P.open[p] ? " (still running at the last pull)" : ""}` : "seen once"}${cpu != null ? `<br>on CPU <b>${fmtS(cpu)}</b> (solid share); off CPU the rest (hatched)` : ""}${P.rss[p] ? `, peak memory ${fmtN(P.rss[p] / 1048576)} MB` : ""}<br><span class="muted">pid ${P.pid[p]}, parent ${P.ppid[p]}</span>`;
+}
+
+// ---------------------------------------------------------------- One rollout: a flame of its sandboxes' stacks
+// `cmd` null: every sample of the rollout's sandboxes; else the samples of that command and the commands under it.
+// Each stack is put under its process (comm and pid, from the process rows when the poller saw it).
+function sbStkRows(gs, cmd) {
+  const X = R.sbx, K = X.K; if (!K) return [];
+  let keep = null;
+  if (cmd != null) { keep = new Set(); const walk = (c, d) => { keep.add(c); if (d < 64) for (const k of X.kids.get(c) || []) walk(k, d + 1); }; walk(cmd, 0); }
+  const out = [];
+  for (const g of gs) for (const j of X.stk.get(g) || []) if (!keep || (K.cmd[j] != null && keep.has(K.cmd[j]))) out.push(j);
+  return out;
+}
+function sbProcName(g, pid) {
+  const P = R.sbx.P; if (!P) return `pid ${pid}`;
+  for (let i = 0; i < P.sb.length; i++) if (P.sb[i] === g && P.pid[i] === pid) return `${P.comm[i] || "?"} ${pid}${P.agent[i] ? " (the agent)" : ""}`;
+  return `pid ${pid}`;
+}
+function sbStacksPane(el, ro, gs, cmd) {
+  const X = R.sbx, K = X?.K; if (!el) return;
+  const rows = K ? sbStkRows(gs, cmd) : [];
+  const S = X.S, asked = gs.filter((g) => S.stk?.[X.row.get(g)] != null);
+  if (!asked.length) { el.innerHTML = ""; return; }
+  const C = X.C, what = cmd == null ? `rollout ${ro}` : `command <b class="mono">${esc(C.name[cmd])}</b> and the commands under it`;
+  if (!rows.length) {
+    el.innerHTML = `<h4 class="th">Stacks inside <span class="small">${cmd == null ? asked.map((g) => sbStkNote(X.row.get(g)).replace(/^ · /, "")).join("; ") : `no samples fell in ${what} (a Python process is sampled once it has run 1 s)`}</span></h4>${cmd != null ? `<button class="stk-all">Whole rollout</button>` : ""}`;
+  } else {
+    const stacks = {}, procs = new Map(), names = new Map();
+    let tot = 0;
+    for (const j of rows) {
+      const g = K.sb[j], key = `${g}/${K.pid[j]}`;
+      if (!names.has(key)) names.set(key, sbProcName(g, K.pid[j]) + (gs.length > 1 ? ` · sandbox ${g}` : ""));
+      const st = names.get(key) + ";" + K.stacks[K.stack[j]].map((f) => K.frames[f]).join(";");
+      stacks[st] = (stacks[st] || 0) + K.n[j]; tot += K.n[j]; procs.set(key, (procs.get(key) || 0) + K.n[j]);
+    }
+    const rate = Math.max(1, ...asked.map((g) => S.stk_rate[X.row.get(g)] || 0));
+    el.innerHTML = `<h4 class="th">Stacks inside <span class="small">${what}: py-spy, ${fmtI(tot)} samples at ${rate} Hz (${fmtS(tot / rate)} of process time) in ${procs.size} Python process${procs.size === 1 ? "" : "es"}, idle threads included. ${cmd == null ? "Click a command above for its own flame." : ""} Hatched red frames are blocking calls (waits, sleeps, socket reads).</span></h4>${cmd != null ? `<button class="stk-all">Whole rollout</button>` : ""}
+      <div class="crumbs"></div><canvas class="flame"></canvas>`;
+    const root = stacksToTree(stacks, cmd == null ? `rollout ${ro}` : C.name[cmd]);
+    new Flame($("canvas", el), root, { color: (n) => cssv(KIND_COL[frameKind(n.name)]), hatch: (n) => frameKind(n.name) === "block", kind: (n) => (n.name.includes(" (") ? KIND_LABEL[frameKind(n.name)] : "a process inside the sandbox"), fmt: (v) => `${fmtN(v)} samples (${fmtS(v / rate)})`, onZoom: (a, f) => crumbs($(".crumbs", el), a, f) });
+  }
+  const b = $(".stk-all", el); if (b) b.onclick = () => sbStacksPane(el, ro, gs, null);
 }
 
 // ---------------------------------------------------------------- Tools -> Overview blocks
