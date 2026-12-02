@@ -163,6 +163,7 @@ function toolOverview(p) {
   }
   if (sh && sh.req > sh.genS * 1.05) h += `<p class="small" style="margin-top:6px">These rollouts run several requests at once: <b>${(sh.req / sh.genS).toFixed(2)}</b> in flight on average while a rollout generates. "Generating" is the time with at least one request in flight, and each second of a rollout is counted once (generating, else a tool running, else a call waiting).</p>`;
   h += taskTimeHtml();
+  h += sbOverviewHtml();
   const TS = R.task_samples;
   if (TS?.rows?.length) {
     h += `<h4 class="th">Sampled task states <span class="small">the sampler's raw counts, once a second over the whole run: ${fmtN(TS.samples)} samples, ${TS.mean_tasks} tasks on average. A place is the innermost frame of the task that is not library code.</span></h4><table class="ttab"><thead><tr><th>Where</th><th>Share of sampled states</th><th>Tasks there on average</th></tr></thead><tbody>${TS.rows.slice(0, 10).map((r) => `<tr><td class="mono">${esc(r.where)}</td><td class="mono">${pct(r.share, 1)}</td><td class="mono">${r.mean_tasks}</td></tr>`).join("")}</tbody></table>`;
@@ -179,7 +180,7 @@ function toolOverview(p) {
   // records the automatic capture did not write: say so next to the numbers they are missing from
   const ac = R.meta?.summary?.auto_capture?.counts, lost = ac ? (ac.dropped_rate_cap || 0) + (ac.dropped_global_cap || 0) : 0;
   if (lost || ac?.hook_errors) h += `<p class="small" style="margin-top:10px"><b class="r">Incomplete:</b> ${lost ? `${fmtN(lost)} automatic records were dropped by the rate cap (${fmtN(ac.dropped_rate_cap || 0)} per name, ${fmtN(ac.dropped_global_cap || 0)} overall), so calls and waits below are undercounted where the same call ran more than ${fmtN(R.meta.summary.auto_capture.max_records_per_s || 500)} times a second. ` : ""}${ac?.hook_errors ? `${fmtN(ac.hook_errors)} records were lost to errors inside the capture hooks.` : ""}</p>`;
-  if (!R.tl.n) { p.innerHTML = h + `<p class="small" style="margin-top:12px">No tool call was recorded in this run: no stock tool call, no thread-pool call inside a rollout, and no <code>tool_span</code>. A tool that is a plain function called inside a custom rollout loop is not seen without a <code>tool_span</code>.</p><h4 class="th">Slowest rollouts in the window</h4><div id="tool-slow"></div>`; tipify(p); slowestRollouts(p); return; }
+  if (!R.tl.n) { p.innerHTML = h + `<p class="small" style="margin-top:12px">No tool call was recorded in this run: no stock tool call, no thread-pool call inside a rollout, and no <code>tool_span</code>. A tool that is a plain function called inside a custom rollout loop is not seen without a <code>tool_span</code>.</p><h4 class="th">Slowest rollouts in the window</h4><div id="tool-slow"></div>`; tipify(p); sbWire(p); slowestRollouts(p); return; }
   h += `<h4 class="th">By tool <span class="small">${fmtN(idx.length)} calls in the window. Hatched = ${R.tl.waitWord}, solid = running. The last column is the calls' seconds over the task-seconds of the rollouts in the window${tpr > 1.05 ? ` (${tpr.toFixed(1)} tasks per rollout)` : ""}.</span></h4><table class="ttab"><thead><tr><th>Tool</th><th>Calls</th><th>Failed</th><th>Wait p50</th><th>Wait p90</th><th>Wait max</th><th>Run p50</th><th>Run p90</th><th>Run max</th><th style="width:30%">Share of task time</th></tr></thead><tbody>`;
   T.names.forEach((nm, k) => {
     const b = by[k]; if (!b.run.length) return;
@@ -196,6 +197,7 @@ function toolOverview(p) {
   h += `<h4 class="th">Slowest rollouts in the window <span class="small">click one to read it turn by turn</span></h4><div id="tool-slow"></div>`;
   p.innerHTML = h;
   tipify(p);
+  sbWire(p);
   const view = R.tl.limit ? slotView($("#tool-slots", p), p.parentElement) : null;
   if (R.tl.anyWait) longestWaits($("#tool-waits", p), view);
   slowestRollouts(p);
@@ -237,7 +239,7 @@ function slowestRollouts(p) {
 // data-tip holds plain text (tool names come from the bundle). The browser decodes the attribute, and showTip assigns
 // HTML, so the text is escaped again here.
 // attributes of a call the viewer gives no meaning to, as "key=value" text (a tool_span may carry anything)
-const KNOWN_ATTRS = new Set(["db", "fp", "q", "rows", "outcome", "pool", "slots", "nested", "outer", "inner", "inner_wait_s", "src", "tool", "error"]);
+const KNOWN_ATTRS = new Set(["db", "fp", "q", "rows", "outcome", "pool", "slots", "nested", "outer", "inner", "inner_wait_s", "src", "tool", "error", "x"]);
 function otherAttrs(a) { return Object.entries(a).filter(([k]) => !KNOWN_ATTRS.has(k)).map(([k, v]) => `${k}=${String(v).slice(0, 80)}`).join(" "); }
 function tipify(root) { $$("[data-tip]", root).forEach((e) => { e.onmousemove = (ev) => showTip(ev, esc(e.dataset.tip)); e.onmouseleave = hideTip; }); }
 function callTip(i) {
@@ -366,7 +368,10 @@ function toolRollout(p) {
   if (!Ro?.t0?.length) { p.innerHTML = `<p class="small">Rollouts were not recorded in this run.</p>`; return; }
   let k = Ro.id.indexOf(TOOLS.ro);
   if (k < 0) { let best = -1; for (let i = 0; i < Ro.t0.length; i++) if (Ro.t1[i] >= S.w0 && Ro.t0[i] <= S.w1 && (best < 0 || Ro.t1[i] - Ro.t0[i] > Ro.t1[best] - Ro.t0[best])) best = i; k = Math.max(0, best); TOOLS.ro = Ro.id[k]; }
-  const a = Ro.t0[k], b = Ro.t1[k], gen = Ro.gen?.[k] || [], calls = (R.tl.byRo.get(Ro.id[k]) || []).slice().sort((x, y) => T.tq[x] - T.tq[y]);
+  const a = Ro.t0[k], b = Ro.t1[k], gen = Ro.gen?.[k] || [], allCalls = (R.tl.byRo.get(Ro.id[k]) || []).slice().sort((x, y) => T.tq[x] - T.tq[y]);
+  // the calls to this rollout's sandboxes are drawn on its sandbox lanes below, not as tools
+  const sbSet = new Set(R.sbx ? Ro.sb?.[k] || [] : []), onSb = (i) => A(i).src === "sandbox" && sbSet.has(A(i).sb), calls = allCalls.filter((i) => !onSb(i));
+  const sbRows = sbRolloutRows(Ro.id[k], a, b);
   // A rollout that runs several tasks at once (a team of agents): one lane per task, with its generation turns and its
   // calls on it. Otherwise one lane for generation and one per tool.
   const gsub = Ro.gen_sub?.[k] || [], subs = [...new Set(gsub)].sort((x, y) => x - y), multi = subs.length > 1;
@@ -383,9 +388,11 @@ function toolRollout(p) {
   const genRow = (j) => (multi ? subs.indexOf(gsub[j / 2]) : 0);
   const callRow = (i) => { const r = lanes.findIndex((l) => l[2] === (multi ? "s" + subOf(i) : T.name[i])); return r < 0 ? lanes.length - 1 : r; };
   p.innerHTML = `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:6px"><label class="small">Rollout <input id="ro-id" type="number" value="${Ro.id[k]}" style="width:90px"></label><button id="ro-prev">‹ previous</button><button id="ro-next">next ›</button><button id="ro-show">Show on the timeline</button>
-    <span class="small">group ${Ro.g[k]} · ${fmtS(a)} → ${fmtS(b)} (${fmtS(b - a)}) · ${gen.length / 2} generation turn${gen.length === 2 ? "" : "s"} (${fmtS(Ro.gen_s[k])}${multi ? ` with a request in flight, ${subs.length} tasks` : ""}) · ${calls.length} tool calls (waited ${fmtS(Ro.wait_s[k])}, ran ${fmtS(Ro.run_s[k])})${tws.length ? ` · ${tws.length} task waits` : ""}</span></div>
+    <span class="small">group ${Ro.g[k]} · ${fmtS(a)} → ${fmtS(b)} (${fmtS(b - a)}) · ${gen.length / 2} ${sbSet.size ? "model call" : "generation turn"}${gen.length === 2 ? "" : "s"} (${fmtS(Ro.gen_s[k])}${multi ? ` with a request in flight, ${subs.length} tasks` : ""}) · ${calls.length} tool calls (waited ${fmtS(Ro.wait_s[k])}, ran ${fmtS(Ro.run_s[k])})${tws.length ? ` · ${tws.length} task waits` : ""}${sbSet.size ? ` · ${sbSet.size} sandbox${sbSet.size > 1 ? "es" : ""}, ${allCalls.length - calls.length} calls to ${sbSet.size > 1 ? "them" : "it"}${Ro.join?.[k] === "time" ? " · <b>joined to its trial by time</b> (its result was lost)" : ""}` : ""}</span></div>
     <canvas id="ro-gantt" style="width:100%"></canvas>
     <div class="legend" style="border:0;padding:4px 0"><span><i style="background:${cssv("--c-gen")}"></i>generating</span><span><i style="background:${hatchCss(cssv("--c-wait"))}"></i>hatched: call ${R.tl.waitWord}</span><span><i style="background:${cssv("--c-score")}"></i>solid: call running</span>${tws.length ? `<span><i style="background:${hatchCss(cssv("--c-other"))}"></i>task parked, waiting for something that is not a call</span>` : ""}${multi ? used.map((n) => `<span><i style="background:${toolColor(n)}"></i>${esc(T.names[n])}</span>`).join("") : ""}</div>
+    ${sbRows.length ? `<canvas id="ro-sbx" style="width:100%;margin-top:4px"></canvas>
+    <div class="legend" style="border:0;padding:4px 0">${SB_PHASES.slice(0, 6).map(([ph, l, c]) => `<span><i style="background:${ph === "start" ? hatchCss(cssv(c)) : cssv(c)}"></i>${l}</span>`).join("")}<span><i style="background:${hatchCss(cssv("--c-wait"))}"></i>waiting for a start slot</span>${sbRows.some((r) => r.kind === "cmd") ? `<span><i style="background:${cssv("--c-bwd")}"></i>command inside (indented under the one that started it)</span><span><i style="background:transparent;border-left:3px solid var(--heat3)"></i>exit code ≠ 0</span>` : ""}${sbRows.some((r) => r.kind === "proc") ? `<span><i style="background:linear-gradient(90deg, ${cssv("--c-opt")} 0 45%, transparent 45%), ${hatchCss(cssv("--c-opt"))}"></i>process: solid = share on CPU, hatched = off CPU</span><span><i style="background:linear-gradient(90deg, ${cssv("--c-opt")}, transparent)"></i>fuzzy end: gone somewhere in the fade</span>` : ""}<span><i style="background:${cssv("--c-gen")};opacity:.25"></i>model call in flight</span></div>` : ""}
     <table class="ttab"><thead><tr><th>At</th><th>What</th><th>Waited</th><th>Took</th><th>Detail</th></tr></thead><tbody id="ro-list"></tbody></table>`;
   const c = $("#ro-gantt", p), RH = 24, [ctx, w] = setupCanvas(c, lanes.length * RH + 20), L = 170;
   const X = (t) => L + ((t - a) / Math.max(1e-9, b - a)) * (w - L - 6);
@@ -406,10 +413,24 @@ function toolRollout(p) {
   ctx.fillStyle = cssv("--muted"); ctx.font = `10.5px ${cssv("--font-mono")}`; ctx.fillText(fmtS(a), L, lanes.length * RH + 10); const e = fmtS(b); ctx.fillText(e, w - ctx.measureText(e).width - 6, lanes.length * RH + 10);
   c.onmousemove = (ev) => { const bb = c.getBoundingClientRect(), x = ev.clientX - bb.left, row = Math.floor((ev.clientY - bb.top) / RH); const h = hits.find((q) => q[1] === row && x >= q[0] - 1 && x <= q[0] + q[2] + 1); h ? showTip(ev, h[3]) : hideTip(); };
   c.onmouseleave = hideTip;
+  if (sbRows.length) {
+    const c2 = $("#ro-sbx", p), H2 = sbRows.reduce((s, r) => s + r.h, 0) + 16, [ctx2, w2] = setupCanvas(c2, H2), X2 = (t) => L + ((t - a) / Math.max(1e-9, b - a)) * (w2 - L - 6), hits2 = [];
+    for (let j = 0; j < gen.length; j += 2) { ctx2.fillStyle = cssv("--c-gen"); ctx2.globalAlpha = 0.1; ctx2.fillRect(X2(gen[j]), 0, Math.max(1, X2(gen[j + 1]) - X2(gen[j])), H2 - 16); ctx2.globalAlpha = 1; }   // model calls, faint, through every row
+    const yEnd = drawSbRows(ctx2, sbRows, 0, X2, L, w2, a, b, hits2);
+    ctx2.fillStyle = cssv("--muted"); ctx2.font = `10.5px ${cssv("--font-mono")}`; ctx2.fillText(fmtS(a), L, yEnd + 11); const e2 = fmtS(b); ctx2.fillText(e2, w2 - ctx2.measureText(e2).width - 6, yEnd + 11);
+    c2.onmousemove = (ev) => { const bb = c2.getBoundingClientRect(), x = ev.clientX - bb.left, y = ev.clientY - bb.top; const h = hits2.find((q) => y >= q[1] && y < q[1] + q[3] && x >= q[0] - 1 && x <= q[0] + q[2] + 1); h ? showTip(ev, h[4]) : hideTip(); };
+    c2.onmouseleave = hideTip;
+  }
   const ev = [];
   for (let j = 0; j < gen.length; j += 2) ev.push([gen[j], `<tr><td class="mono">${fmtS(gen[j])}</td><td>${SW(cssv("--c-gen"))}generation turn ${j / 2 + 1}${multi ? ` · ${esc(R.tl.taskLabel(Ro.id[k], gsub[j / 2]))}` : ""}</td><td>–</td><td class="mono">${fmtS(gen[j + 1] - gen[j])}</td><td></td></tr>`]);
-  for (const i of calls) { const at = A(i); ev.push([T.tq[i], `<tr><td class="mono">${fmtS(T.tq[i])}</td><td>${SW(toolColor(T.name[i]))}${esc(T.names[T.name[i]])}${multi && subOf(i) >= 0 ? ` · ${esc(R.tl.taskLabel(Ro.id[k], subOf(i)))}` : ""}</td><td class="mono">${fmtS(T.t0[i] - T.tq[i])}</td><td class="mono">${fmtS(T.t1[i] - T.t0[i])}</td><td class="q mono" title="${esc(String(at.q ?? at.fp ?? ""))}">${at.db ? esc(String(at.db)) + " · " : ""}${esc(R.tl.outcome(i))}${at.rows != null ? ` · ${fmtI(at.rows)} rows` : ""}${at.fp ? " · " + esc(String(at.fp)) : ""}${otherAttrs(at) ? " · " + esc(otherAttrs(at)) : ""}</td></tr>`]); }
+  for (const i of allCalls) { const at = A(i); ev.push([T.tq[i], `<tr><td class="mono">${fmtS(T.tq[i])}</td><td>${SW(toolColor(T.name[i]))}${esc(T.names[T.name[i]])}${multi && subOf(i) >= 0 ? ` · ${esc(R.tl.taskLabel(Ro.id[k], subOf(i)))}` : ""}</td><td class="mono">${fmtS(T.t0[i] - T.tq[i])}</td><td class="mono">${fmtS(T.t1[i] - T.t0[i])}</td><td class="q mono" title="${esc(String(at.q ?? at.fp ?? ""))}">${at.db ? esc(String(at.db)) + " · " : ""}${esc(R.tl.outcome(i))}${at.rows != null ? ` · ${fmtI(at.rows)} rows` : ""}${at.fp ? " · " + esc(String(at.fp)) : ""}${otherAttrs(at) ? " · " + esc(otherAttrs(at)) : ""}</td></tr>`]); }
   for (const i of tws) ev.push([TW.t0[i], `<tr><td class="mono">${fmtS(TW.t0[i])}</td><td>${SW(cssv("--c-other"))}parked at ${esc(TW.sites[TW.site[i]])}${multi ? ` · ${esc(R.tl.taskLabel(Ro.id[k], TW.sub[i]))}` : ""}</td><td class="mono">${fmtS(TW.t1[i] - TW.t0[i])}</td><td>–</td><td class="q mono">${TW.src[i] ? "sampled" : "span"}${TW.attr[i] ? " · " + esc(otherAttrs(TW.attrs[TW.attr[i] - 1] || {})) : ""}</td></tr>`]);
+  const SC = R.sbx?.C;
+  if (SC) for (const g of sbSet) for (const i of sbTree(g).slice(0, 400)) {
+    if (SC.t0[i] == null) continue;
+    const cpu = SC.u[i] != null || SC.s[i] != null ? (SC.u[i] || 0) + (SC.s[i] || 0) : null, fail = SC.rc[i] != null && SC.rc[i] !== 0;
+    ev.push([SC.t0[i], `<tr><td class="mono">${fmtS(SC.t0[i])}</td><td>${SW(cssv(fail ? "--heat3" : "--c-bwd"))}<span style="padding-left:${Math.min(SC.depth[i], 8) * 10}px" class="mono">${esc(SC.name[i])}</span> <span class="small">inside sandbox ${g}${SC.run[i] ? ", the agent run" : ""}</span></td><td>–</td><td class="mono">${SC.t1[i] != null ? fmtS(SC.t1[i] - SC.t0[i]) : "no end"}</td><td class="q mono">${SC.rc[i] != null ? (fail ? `<b class="r">exit ${SC.rc[i]}</b>` : "exit 0") : ""}${cpu != null ? ` · CPU ${fmtS(cpu)}` : ""}</td></tr>`]);
+  }
   $("#ro-list", p).innerHTML = ev.sort((x, y) => x[0] - y[0]).map((x) => x[1]).join("");
   const go = (id) => { if (Ro.id.includes(id)) { TOOLS.ro = id; toolRollout(p); } };
   $("#ro-id", p).onchange = (e2) => go(+e2.target.value);

@@ -77,6 +77,8 @@ let lastFrame = 0;
 // ---------------------------------------------------------------- data prep
 function prep(run) {
   R = run;
+  run.series ||= {};   // a capture with no telemetry (an env server profiled on its own) has no series at all
+  run.series.proc ||= {};
   R.T = run.meta.duration_s;
   R.lanes = {};
   for (const s of run.spans) (R.lanes[s.lane] ||= []).push(s);
@@ -107,6 +109,7 @@ function prep(run) {
   R.gpuMeta = Object.fromEntries((run.meta.gpus || []).map((g) => [String(g.index), g]));
   R.procIds = Object.keys(run.series?.proc || {});
   prepTools();
+  prepSandbox();
   // requests carry no engine index when they go through one endpoint: split them evenly over the engines
   R.noServer = R.vllms.length > 1 && R.reqs.every((r) => r[3] == null);
   // /health probes -> "a request sent at this tick waited this long", on the sample grid
