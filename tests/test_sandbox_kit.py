@@ -513,17 +513,30 @@ def test_parser_reads_good_lines():
     recs, p = sp.parse_pull(fake_state(), dump(GOOD_CMD, b"s 20 5 1050.1 grep\ne 20 1050.2 -9 0.01 -\n", GOOD_PROC))
     assert p == {"ok": True, "in_clk": 1050.0, "in_res": 1e-6, "bytes": p["bytes"], "rec": True, "bad": 0}
     py, proc, res, cmd, cmd_proc, cat = recs
-    # seen alive by the poller (its pid, born before its start line): last seen, then seen gone
-    assert cmd == {"kind": "icmd", "src": "sh", "pid": 10, "ppid": 1, "t0": 1050.000001, "name": "ls", "t1": 1050.0,
-                   "t1_hi": 1050.5, "rc": None, "u": 0.01, "s": 0.02}  # fmt: skip
+    # seen alive by the poller (its pid, born before its start line): last seen (not before its start), then seen gone
+    assert cmd == {"kind": "icmd", "src": "sh", "pid": 10, "ppid": 1, "t0": 1050.000001, "name": "ls", "t1": 1050.000001,
+                   "t1_hi": 1050.51, "rc": None, "u": 0.01, "s": 0.02}  # fmt: skip
     assert cmd_proc["kind"] == "iproc" and cmd_proc["pid"] == 10
     # never seen: gone at the first tick after its start
-    assert cat == {"kind": "icmd", "src": "sh", "pid": 12, "ppid": 1, "t0": 1050.2, "name": "cat", "t1": 1050.2, "t1_hi": 1050.52,
+    assert cat == {"kind": "icmd", "src": "sh", "pid": 12, "ppid": 1, "t0": 1050.2, "name": "cat", "t1": 1050.2, "t1_hi": 1050.53,
                    "rc": None, "u": None, "s": None}  # fmt: skip
     assert py["rc"] == -9 and py["u"] == 0.01 and py["s"] is None and py["src"] == "py"
-    assert proc == {"kind": "iproc", "pid": 11, "ppid": 10, "comm": "sleep", "t0": 1039.0, "t1": 1045.0, "t1_hi": 1045.5,
+    assert proc == {"kind": "iproc", "pid": 11, "ppid": 10, "comm": "sleep", "t0": 1039.0, "t1": 1045.0, "t1_hi": 1045.51,
                     "u": 1.2, "s": 0.07, "rss": 300 * 4096}  # fmt: skip
     assert res == {"kind": "ires", "t": 1045.0, "cpu": 2.0, "thr": 0.5, "nthr": 3, "mem": 1048576, "peak": 2097152, "oom": 1}
+
+
+def test_parser_brackets_an_end_with_the_clock_interval_edges():
+    # epoch - uptime is known to [999.99, 1000.0] and uptime is cut to 10 ms: last seen at 50.00 can mean 1049.99 at
+    # the earliest, gone by 50.50 can mean 1050.51 at the latest, so a real end anywhere in between is inside the bracket
+    state = sp.new_state({"d": "/tmp/.agprof", "clk_tck": 100, "pagesize": 4096, "_off": (999.99, 1000.0)})
+    proc = b"n 49.50 10 1 4990 sleep\nx 50.50 10 4990 50.00 0 0 30\nn 49.90 11 10 4990 cat\nx 50.40 11 4990 49.90 0 0 1\n"
+    recs, _ = sp.parse_pull(state, dump(b"s 10 1 1049.9 sleep\n", b"", proc))
+    cmd = by_kind(recs, "icmd")[0]
+    assert (cmd["t1"], cmd["t1_hi"]) == (1049.99, 1050.51)
+    # seen only at the tick it started in: its last sighting is not put before its start
+    cat = next(r for r in by_kind(recs, "iproc") if r["pid"] == 11)
+    assert cat["t1"] == cat["t0"] == 1049.895 and cat["t1_hi"] == 1050.41
 
 
 def test_parser_survives_hostile_dumps():
@@ -557,7 +570,7 @@ def test_parser_reads_incrementally():
     assert recs == [] and state["off"][0] == len(b"s 10 1 1050.0 ls\n")  # the cut line is read whole next time
     rest = b"s 11 1 1050.1 cat\n"
     recs, p = sp.parse_pull(state, dump(rest, proc=b"t 50.5 50.52\n", offs=(state["off"][0], 0, 14)))
-    assert [(r["pid"], r["t1_hi"]) for r in recs] == [(10, 1050.52), (11, 1050.52)]
+    assert [(r["pid"], r["t1_hi"]) for r in recs] == [(10, 1050.53), (11, 1050.53)]
     assert state["off"][0] == len(b"s 10 1 1050.0 ls\n") + len(rest)
     assert sp.pull_command(state) == f"sh /tmp/.agprof/rec.sh pull {state['off'][0]} 0 {state['off'][2]} {sp.MAX_PULL}"
     assert sp.pull_command(state, final=True).endswith(" final")

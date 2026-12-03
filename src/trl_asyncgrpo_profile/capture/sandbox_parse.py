@@ -259,10 +259,18 @@ def _epoch(state, t):
     return _up(state, float(t[1:]))
 
 
-def _up(state, up):
+def _up(state, up, edge=None):
+    """An uptime stamp on the epoch clock: the offset interval's middle; `edge="lo"` the earliest it can mean (a last
+    sighting), `edge="hi"` the latest (seen gone: uptime is cut to 10 ms steps), so [lo, hi] always holds the real end."""
     if state["off_clk"] is None:
         return None
-    return round(up + (state["off_clk"][0] + state["off_clk"][1]) / 2, 6)
+    lo, hi = state["off_clk"]
+    return round(up + lo if edge == "lo" else up + 0.01 + hi if edge == "hi" else up + (lo + hi) / 2, 6)
+
+
+def _after(seen, t0):
+    """A last sighting read at the clock bound's early edge, never before the start it follows."""
+    return seen if None in (seen, t0) else max(seen, t0)
 
 
 def _name(v):
@@ -318,7 +326,7 @@ def _parse_log(state, log, chunk):
                     continue
                 opened["proc"][key] = {
                     "kind": "iproc", "pid": key[0], "ppid": int(g[2]), "comm": _name(g[4]),
-                    "t0": _up(state, key[1] / tck), "seen": _up(state, float(g[0])),
+                    "t0": _up(state, key[1] / tck), "seen": _up(state, float(g[0]), "lo"),
                 }  # fmt: skip
             elif kind == "r":  # the process renamed itself (an exec, Node's process.title): keep its latest name
                 r = opened["proc"].get((int(g[1]), int(g[2])))
@@ -326,20 +334,20 @@ def _parse_log(state, log, chunk):
                     r["comm"] = _name(g[3])
             elif kind in "xl":
                 if kind == "x":
-                    key, gone, last, cpu = (int(g[1]), int(g[2])), _up(state, float(g[0])), float(g[3]), g[4:]
+                    key, gone, last, cpu = (int(g[1]), int(g[2])), _up(state, float(g[0]), "hi"), float(g[3]), g[4:]
                 else:
                     key, gone, last, cpu = (int(g[0]), int(g[1])), None, float(g[2]), g[3:]
-                c, born = opened["cmd"].get(key[0]), _up(state, key[1] / tck)
+                c, born, seen = opened["cmd"].get(key[0]), _up(state, key[1] / tck), _up(state, last, "lo")
                 if kind == "x" and c is not None and None not in (c["t0"], born) and born <= c["t0"] + 0.05:
                     del opened["cmd"][key[0]]  # the bash of a command (or what it exec'd) is gone: its end
-                    c.update(t1=_up(state, last), t1_hi=gone, rc=None, u=int(cpu[0]) / tck, s=int(cpu[1]) / tck)
+                    c.update(t1=_after(seen, c["t0"]), t1_hi=gone, rc=None, u=int(cpu[0]) / tck, s=int(cpu[1]) / tck)
                     out.append(c)
                 r = opened["proc"].pop(key, None)
                 if r is None:
                     state["bad"] += kind == "x"
                     continue
                 r.pop("seen")
-                r.update(t1=_up(state, last), t1_hi=gone, u=int(cpu[0]) / tck, s=int(cpu[1]) / tck)
+                r.update(t1=_after(seen, r["t0"]), t1_hi=gone, u=int(cpu[0]) / tck, s=int(cpu[1]) / tck)
                 r["rss"] = int(cpu[2]) * state["page"]
                 if kind == "l":
                     r["open"] = True
@@ -350,7 +358,7 @@ def _parse_log(state, log, chunk):
                 for pid, c in list(opened["cmd"].items()):
                     if tick is not None and c["t0"] is not None and c["t0"] < tick - (hi - lo) and pid not in alive:
                         del opened["cmd"][pid]
-                        c.update(t1=c["t0"], t1_hi=_up(state, float(g[1])), rc=None, u=None, s=None)
+                        c.update(t1=c["t0"], t1_hi=_up(state, float(g[1]), "hi"), rc=None, u=None, s=None)
                         out.append(c)
             elif kind == "c":  # the poller's own clock line, finer than the pull's on busybox
                 state["off_clk"] = _offset(state["off_clk"], list(g))
@@ -378,7 +386,7 @@ def _close(state):
         state["open"][log].clear()
     for r in state["open"]["proc"].values():  # seen, then neither gone nor live: last seen at its first tick
         seen = r.pop("seen")
-        r.update(t1=seen, t1_hi=None, u=None, s=None, rss=None, open=True)
+        r.update(t1=_after(seen, r["t0"]), t1_hi=None, u=None, s=None, rss=None, open=True)
         out.append(r)
     state["open"]["proc"].clear()
     return out
