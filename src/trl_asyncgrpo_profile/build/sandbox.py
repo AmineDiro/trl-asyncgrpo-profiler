@@ -295,7 +295,8 @@ class Model:
 PYSPY_RUN_S = 0.014
 PYSPY_SAMPLE_S = 0.00045
 OLD_SCAN_CORES = 0.075  # per sampled box alive
-STACKS_WARN_AT = 8  # sampled sandboxes alive at once from which the cost is worth a warning
+STACKS_WARN_AT = 8  # sampled sandboxes alive at once from which the cost may be worth a warning
+STACKS_WARN_CORES = 0.5  # ... when sampling took this many cores, or sampled agent phases ran 5 % slower than unsampled ones
 
 
 def stacks_cost(cols, ins, every):
@@ -303,7 +304,7 @@ def stacks_cost(cols, ins, every):
     up -> stop overlap), py-spy runs and samples, and py-spy's CPU from the measured per-run and per-sample costs; with
     1 sandbox in N > 1, the sampled sandboxes' agent phase p50 against the others'. CPU = runs, samples and (older captures)
     sampled box-seconds times the measured constants above. `warn` when the cost shows in
-    rollout timings (STACKS_WARN_AT sampled at once), else None."""
+    rollout timings (STACKS_WARN_AT sampled at once, and STACKS_WARN_CORES or a 5 % slower agent phase), else None."""
     on = [i for i, x in enumerate(cols.get("stk") or ()) if x]
     if not on:
         return None
@@ -327,7 +328,7 @@ def stacks_cost(cols, ins, every):
     a_on, a_off = _q(agent(on), 0.5), _q(agent(off), 0.5)
     delta = round(a_on / a_off - 1, 3) if a_on and a_off and len(agent(on)) >= 5 and len(agent(off)) >= 5 else None
     warn = None
-    if peak >= STACKS_WARN_AT:
+    if peak >= STACKS_WARN_AT and ((cores or 0) >= STACKS_WARN_CORES or (delta or 0) >= 0.05):
         which = "every sandbox" if every == 1 else f"1 sandbox in {every}" if every else f"{len(on)} sandboxes"
         hz = "/".join(f"{r:g}" for r in rates) + " Hz" if rates else "an unknown rate"
         warn = (f"stacks sampled in {which} at {hz} with up to {peak} sampled at once: sampling used about "
