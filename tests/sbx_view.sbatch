@@ -13,7 +13,7 @@ set -uo pipefail
 cd "${SLURM_SUBMIT_DIR:-.}"
 L=$(pwd)
 export PYTHONPATH=$L/src
-PY=${SBX_VENV:-/fsx/amine_dirhoussi/envs/agprof-sbx}/bin/python
+PY=${SBX_VENV:?set SBX_VENV to the venv tests/sbx_venv.sbatch builds}/bin/python
 W=$L/tests/out/sbx; rm -rf $W; mkdir -p $W
 (cd tests && $PY -m trl_asyncgrpo_profile.cli exec --out $W/server -- $PY sbx_driver.py $W 2)
 $PY -m trl_asyncgrpo_profile.cli build $W/server | head -3

@@ -4,19 +4,19 @@
 # in, after the agent window opened (stacks sample only processes an agent-phase exec started).
 #   sbatch -p <cpu partition> -c 8 --mem=20G tests/stacks_real.sbatch
 #   RUNTIMES: which of `podman apptainer` to run (default both)
-#   SIF: an image with python3 (default: the termgrade base image); APPTAINER_ENV: script that puts apptainer on PATH
+#   SIF: an image with python3; APPTAINER_ENV: script that puts apptainer on PATH; CONTAINERS_REGISTRIES_CONF: optional
 #SBATCH --job-name=agprof-sbx-stacks-real
 #SBATCH --time=00:30:00
 #SBATCH --output=tests/logs/%x-%j.out
 set -uo pipefail
 cd "${SLURM_SUBMIT_DIR:-.}"
 L=$(pwd)
-PY=${SBX_VENV:-/fsx/amine_dirhoussi/envs/agprof-sbx}/bin/python
+PY=${SBX_VENV:?set SBX_VENV to the venv tests/sbx_venv.sbatch builds}/bin/python
 export PYTHONPATH=$L/src:$L/tests
 SCR=${SCRATCH_DIR:-/scratch}/agprof-stk-$SLURM_JOB_ID
 mkdir -p $SCR/{storage,run,tmp,xdg,vol}
 export TMPDIR=$SCR/tmp XDG_RUNTIME_DIR=$SCR/xdg; chmod 700 $XDG_RUNTIME_DIR
-export CONTAINERS_REGISTRIES_CONF=${CONTAINERS_REGISTRIES_CONF:-/fsx/amine_dirhoussi/stable-bench-src/container-tools/registries.conf}
+[ -n "${CONTAINERS_REGISTRIES_CONF:-}" ] && export CONTAINERS_REGISTRIES_CONF
 POD="podman --root=$SCR/storage --runroot=$SCR/run --storage-driver=vfs --cgroup-manager=cgroupfs"
 cleanup() { $POD rm -fa >/dev/null 2>&1; podman unshare rm -rf $SCR 2>/dev/null; rm -rf $SCR 2>/dev/null; }
 trap cleanup EXIT
@@ -52,9 +52,9 @@ $PY tests/stacks_real.py $OUT/podman --name podman \
 fi
 if [[ " $RUNTIMES " == *" apptainer "* ]]; then
 echo "=== apptainer $(date -u +%T)"
-source ${APPTAINER_ENV:-/fsx/amine_dirhoussi/stable-bench-src/container-tools/apptainer-env.sh} > $SCR/ap-env.log 2>&1; tail -1 $SCR/ap-env.log
+source ${APPTAINER_ENV:?set APPTAINER_ENV} > $SCR/ap-env.log 2>&1; tail -1 $SCR/ap-env.log
 export LD_LIBRARY_PATH=${AP_LIBS:-} APPTAINER_CACHEDIR=$SCR/apcache APPTAINER_TMPDIR=$SCR/tmp
-SIF=${SIF:-/fsx/amine_dirhoussi/stable-bench-src/container-tools/images/termgrade-base.sif}
+SIF=${SIF:?set SIF to an image with python3}
 cp $SIF $SCR/img.sif
 apptainer --version
 $PY tests/stacks_real.py $OUT/apptainer --name apptainer \
