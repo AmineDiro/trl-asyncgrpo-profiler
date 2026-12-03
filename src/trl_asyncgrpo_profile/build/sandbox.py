@@ -395,7 +395,6 @@ def _idle(frames):
 _THREAD = re.compile(r"^thread \((?:0x)?[0-9A-Fa-f]{1,16}\)(?:: ?(.*))?$")
 IDLE_FRAME = "event loop idle (waiting for I/O)"
 NO_PY_FRAME = "(no Python frame)"  # a sample of the loop's thread outside Python code (py-spy saw no frame)
-SRV_KEEP = 0.0002  # stacks kept in an env server's flame: its loop runs many short stacks, which the vLLM cut (0.2 %) would drop by the quarter
 
 
 def loop_flame(path):
@@ -455,7 +454,7 @@ def build_envsrv(m, T0, END):
             stacks, idle = loop_flame(path) if path.startswith(os.path.normpath(d) + os.sep) else ({}, 0)
             total = sum(stacks.values())
             if total:
-                kept = {st: n for st, n in stacks.items() if n >= SRV_KEEP * total}
+                kept = stacks  # every stack: the loop runs many short ones, which the vLLM flames' 0.2 % cut would drop by a quarter
                 flames[key] = {"window": [round(done["t0"] - T0, 3), round(done["t1"] - T0, 3)], "rate_hz": done.get("rate"),
                                "total_samples": total, "kept_samples": sum(kept.values()), "stacks": kept, "thread": "event loop",
                                "idle_samples": idle}  # fmt: skip

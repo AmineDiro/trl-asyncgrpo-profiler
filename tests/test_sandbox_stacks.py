@@ -11,6 +11,7 @@ where py-spy is uploaded and runs inside. The agent is a Python process that sta
 import asyncio
 import json
 import os
+import time
 
 import pytest
 
@@ -223,6 +224,10 @@ def test_failures_turn_stacks_off_with_a_reason(log, tmp_path):
             await stk.stop(env, Box(sb, "a1", "env"))  # nothing to stop: returns at once
 
     asyncio.run(main())
+    for _ in range(100):  # a box seen from the host gets its record from its sampler thread, once /proc was walked
+        if len({r["sb"] for r in records(log) if r["k"] == "sbstk"}) == 5:
+            break
+        time.sleep(0.1)
     why = {r["sb"]: r["why"] for r in records(log) if r["k"] == "sbstk"}
     assert all(not r["on"] for r in records(log) if r["k"] == "sbstk")
     assert why == {0: "the sandbox shares the env server's pid namespace", 1: "no pid namespace from the install exec",
