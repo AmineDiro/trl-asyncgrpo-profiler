@@ -37,7 +37,7 @@ All are read by the env server (or the rollout child, for Harbor inside it), fro
 
 | Variable | Default | What it does | What it costs |
 |---|---|---|---|
-| `AGPROF_SANDBOX_STACKS` | unset (off) | `N`: CPU stacks of the agent's Python processes in one agent sandbox in N; `1` samples every one (recommended) | at 10 Hz, about 4.5 ms of CPU a second per sampled process plus 14 ms per py-spy start, and at most one `/proc` walk a second per box during its agent phase; on HF Sandboxes an 8 MB py-spy upload on each sampled box's start path (bounded to 8 s). See [Cost of stacks](#cost-of-stacks) |
+| `AGPROF_SANDBOX_STACKS` | unset (off) | `N`: CPU stacks of the agent's Python processes in one agent sandbox in N; `1` samples every one (recommended) | at 10 Hz, about 4.5 ms of CPU a second per sampled process plus 14 ms per py-spy start, and one shared `/proc` walk at most every 0.5 s for all sampled boxes, in the samplers' threads; on HF Sandboxes an 8 MB py-spy upload on each sampled box's start path (bounded to 8 s). See [Cost of stacks](#cost-of-stacks) |
 | `AGPROF_SANDBOX_STACKS_RATE` | `10` (Hz, 1-200) | py-spy's sampling rate | py-spy's CPU grows with it: 20 Hz cost +2.5 % rollout wall with every box sampled on the CPU bench |
 | `AGPROF_SANDBOX_STACKS_CHUNK_S` | `2` (s, 1-60) | the length of the windows samples are cut into (one `istk` record each, the finest time a flame can be cut to) | shorter windows, more rows in `extra/sbstacks.json` |
 | `AGPROF_SANDBOX_PULL_S` | `30` (s) | how often the in-box kit's records (and, on HF Sandboxes, the stacks files) are pulled; also how long one py-spy run lasts before a new one starts | one exec into the box per pull; a longer period loses more of a box that dies between pulls |
@@ -88,7 +88,7 @@ The Harbor/OpenEnv env server runs every sandbox's start, commands, file copies 
 
 py-spy needs ptrace on the server, which the `agprof exec` prefix already allows. If py-spy is missing or fails, the section says why in one line (`no py-spy binary (set AGPROF_PYSPY)`, or py-spy's own last line), as do `agprof check` and the flame status.
 
-**What the profiler itself runs on that loop.** Only what has to: wrapping each call and writing its record. Everything else runs in the profiler's own threads: the box-stacks sampler finds a box in `/proc` (its pid namespace, then its new processes) in that box's sampler thread, the in-box kit's and the HF stacks sampler's pulls are parsed and their records and stack files written in a pool of two `agprof-io` threads (not the loop's default executor, which the server's own work fills), the kit's files are read once per process, the py-spy binary is looked up once, and the agent marker's clock is `CLOCK_BOOTTIME`, not a read of `/proc/uptime`. Measured on the CPU repro below ([Cost of stacks](#cost-of-stacks)).
+**What the profiler itself runs on that loop.** Only what has to: wrapping each call and writing its record. Everything else runs in the profiler's own threads: the box-stacks sampler finds a box in `/proc` (its pid namespace, then its new processes) in that box's sampler thread, from one walk of `/proc` shared by every box for 0.5 s (a fresh one when a box is first looked for), the in-box kit's and the HF stacks sampler's pulls are parsed and their records and stack files written in a pool of two `agprof-io` threads (not the loop's default executor, which the server's own work fills), the kit's files are read once per process, the py-spy binary is looked up once, and the agent marker's clock is `CLOCK_BOOTTIME`, not a read of `/proc/uptime`. Measured on the CPU repro below ([Cost of stacks](#cost-of-stacks)).
 
 ## Making sandboxes start fast
 
@@ -182,6 +182,17 @@ What this says, part by part:
 | 585466 `gpu-full-stacks-lite` | **new, every box, 10 Hz** | 169 | **9.88 / 13.95 s** | 6.10 s | 2.74 s | 161.5 s | 53.1 s | 0.03 / 0.29 / 0.49 % |
 
 Job 584692 is not a measure of stacks. It ran with the default `SPLIT_DIR` (`demo/tasks/easy`, the base SIF), so every box ran `apt-get update` and the pip bootstrap of Harbor's exec server, and agent install was not baked in. That is the 11-25 s start and install it showed. With the same unpacked image as 584437 (585331), sampling every box the old way cost +18 % rollout wall p50 (+38 % p90). The new design at 10 Hz came in at 9.88 s, -5 % against 584437 sampling one box in four, with all 169 agent sandboxes holding flames of the agent process (14,692 samples, 85 per sandbox p50, `extra/sbstacks.json` 38 KB compressed). No stacks-off GPU run was made: the node is shared with other users' jobs, and how many rollouts finish in 5 steps varies (169 to 205 here). The GPU numbers back the CPU bench's ranking but cannot resolve differences much under a second.
+
+**At 96 sandboxes at once** (`agprof-sandbox/envsrv/scripts/repro.sbatch`, job 593212: the CPU repro of `after-stop/cpu-repro/`, `openenv harbor serve` under `agprof exec --out`, the stub model, 96 sessions at once, 480 rollouts, the `pkill` shim, one node with 32 CPUs, the arms one after the other). Each sampled box used to walk `/proc` on the env server's event loop when it started, and then once a second from its thread; with 96 boxes that is about 96 walks a second, and a thread walking `/proc` holds the GIL as much as the loop would. Now the first walk runs in the sampler's thread and one walk serves every box for 0.5 s:
+
+| arm | rollouts/min | rollout wall p50 / p90 | env server loop stalls (total, max) | box stacks' frames on the loop thread |
+|---|---|---|---|---|
+| box stacks off | 235 | 24.8 / 27.6 s | 60.4 s, 0.85 s | none |
+| box stacks on, before (40d87b9) | 201 (-14 %) | 29.0 / 32.5 s | 78.7 s, 1.05 s | 8 % of its samples |
+| box stacks on, now | 229 (-3 %) | 25.0 / 29.9 s | 62.1 s, 1.01 s | 0 % |
+| box stacks on, now, with the server's own py-spy (100 Hz for 60 s) | 227 | 26.0 / 28.7 s | 63.5 s, 0.95 s | 0 % |
+
+An earlier run of the same arms with the first walk off the loop but a walk per box (job 592766) gave 211 against 235 rollouts/min: moving the work to threads alone did not help, the shared walk did. Runs of one arm differ by a few percent between jobs (the stacks-off arm gave 235 in both).
 
 **Choosing N and the rate.** Use N=1 at 10 Hz. Raise the rate to 20 Hz only for a few sandboxes (N=4 or more): with every box sampled it cost +2.5 % rollout wall on the CPU bench (16 boxes), and the windows are 2 s anyway. Each sampled agent process costs about 4.5 ms of CPU a second at 10 Hz, plus 14 ms once; 32 at once is about 0.15 cores, plus the env server's walks (about 0.3 cores at 16 boxes). Python tools that live under 1 s are never sampled. In the GPU run, none of the `python3` tool calls was sampled.
 

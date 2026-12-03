@@ -13,7 +13,7 @@ the command that ran it. Who runs py-spy depends on where the box is:
   namespace (the kit's install exec reports `pidns`); a host pid maps to its box pid through the last field of
   `/proc/<pid>/status` `NSpid`. When the box's root is a FUSE mount the host cannot read (Apptainer), py-spy runs as
   `nsenter -U --preserve-credentials -t <pid> py-spy ...`. Every walk of /proc (finding the box, then its new
-  processes) runs in that thread, never on the env server's event loop.
+  processes) runs in that thread, never on the env server's event loop, and one walk serves every box for 0.5 s.
 - an HF Sandbox (dedicated: root, ptrace allowed): the static py-spy binary is uploaded with the environment's public
   `upload_file`, a small `sh` sampler runs in the box (public `exec`) and writes one file per py-spy run; they come
   back with an exec of the same script every `AGPROF_SANDBOX_PULL_S` seconds and once at `stop`. The agent phase
@@ -178,13 +178,25 @@ def _uptime():
     return time.clock_gettime(time.CLOCK_BOOTTIME)
 
 
-def box_processes(pidns):
-    """Host pids of the processes in the pid namespace `pidns` (`pid:[N]`)."""
-    out = []
-    for d in os.listdir("/proc"):
-        if d.isdigit() and _ns(d) == pidns:
-            out.append(int(d))
-    return out
+NS_MAX_AGE_S = 0.5  # one walk of /proc serves every box's sampler for this long
+_NS_WALK = [0.0, {}]  # [monotonic time of the last walk, {pid namespace: host pids}]
+_NS_LOCK = threading.Lock()
+
+
+def box_processes(pidns, fresh=False):
+    """Host pids of the processes in the pid namespace `pidns` (`pid:[N]`). One walk of /proc (a readlink per process)
+    serves every sampler for NS_MAX_AGE_S: with many boxes sampled at once, a walk per box held the GIL from the env
+    server's event loop. `fresh`: walk again unless the last walk is under 50 ms old (a box that just came up)."""
+    with _NS_LOCK:
+        if time.monotonic() - _NS_WALK[0] > (0.05 if fresh else NS_MAX_AGE_S):
+            by = {}
+            for d in os.listdir("/proc"):
+                if d.isdigit():
+                    ns = _ns(d)
+                    if ns is not None:
+                        by.setdefault(ns, []).append(int(d))
+            _NS_WALK[:] = [time.monotonic(), by]
+        return list(_NS_WALK[1].get(pidns, ()))
 
 
 def is_python(pid):
@@ -441,7 +453,7 @@ def _host_mode(pidns):
         return None, "no pid namespace from the install exec"
     if pidns == _ns("self"):
         return None, "the sandbox shares the env server's pid namespace"
-    pids = box_processes(pidns)
+    pids = box_processes(pidns, fresh=True)
     if not pids:
         return None, "the sandbox's processes are not visible from the host"
     try:
