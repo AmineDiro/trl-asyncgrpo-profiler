@@ -116,7 +116,7 @@ function sbxOpen(id, cmd) {
   return true;
 }
 // from the timeline's sandboxes lane: the rollouts alive at t
-function sbxAlive(t) { SBV.at = t; SBV.all = false; sbxShow("all"); }
+function sbxAlive(t) { SBV.at = t; SBV.page = 0; sbxShow("all"); }
 function sbxRender() {
   if (!R.sbx || selNode !== "sandboxes") return;
   SBV.w = innerWidth;   // a resize that keeps the width (a taller window) does not redraw
@@ -154,7 +154,9 @@ function sbxAll(el) {
     + `${alive ? `<span class="chip warn">${alive} left running at the end</span>` : ""}${lost ? `<span class="chip warn">${lost} with inside records cut or lost</span>` : ""}${opens ? `<span class="chip warn">${opens} command${opens === 1 ? "" : "s"} with no end recorded</span>` : ""}${sbxCapNote()}</div>`;
   h += sbxWhere(ros);
   // ---- all rollouts
-  const list = sbxList(), shown = SBV.all ? list : list.slice(0, 200), mx = arrMax(ros.map((r) => r.end - r.base), 1e-9);
+  const list = sbxList(), PAGE = 50, pages = Math.max(1, Math.ceil(list.length / PAGE));
+  SBV.page = Math.min(Math.max(0, SBV.page || 0), pages - 1);
+  const shown = list.slice(SBV.page * PAGE, (SBV.page + 1) * PAGE), mx = arrMax(ros.map((r) => r.end - r.base), 1e-9);
   const step = niceStep(mx, 380), ticks = []; for (let t = 0; t <= mx + 1e-9; t += step) ticks.push(t);
   const p50x = (100 * quant(ros.map((r) => r.t1 - r.base), 0.5)) / mx;
   const cols = [["start", (r) => r.ph.start + r.ph.wait], ["setup", (r) => r.ph.setup], ["agent", (r) => r.ph.agent], ["grade", (r) => r.ph.grade], ["wall", (r) => r.wall], ["cmd", (r) => r.nCmd], ["model", (r) => r.nModel]];
@@ -170,7 +172,7 @@ function sbxAll(el) {
       + `<td${shade("cmd", r.nCmd)}>${r.nCmd ?? "–"}</td><td class="n">${r.nFail == null ? "–" : r.nFail ? `<b class="fl">${r.nFail}</b>` : `<span class="faint">0</span>`}${r.nOpen ? ` <span class="small" data-tip="${r.nOpen} command(s) with no end recorded">+${r.nOpen}?</span>` : ""}</td><td${shade("model", r.nModel)}>${r.nModel}</td></tr>`;
   }
   h += `</tbody><tfoot><tr><td></td><td></td><td class="pb"><div class="pax"><span class="p50l" style="left:${p50x}%">p50 ${fmtS((p50x / 100) * mx)}</span></div></td><td colspan="8"></td></tr></tfoot></table></div>`;
-  if (shown.length < list.length) h += `<button class="sbx-more" style="margin-top:6px">Show all ${list.length} rollouts</button>`;
+  if (pages > 1) h += `<div class="sbx-pager" style="display:flex;gap:8px;align-items:center;margin-top:6px"><button class="sbx-pg" data-p="${SBV.page - 1}" ${SBV.page > 0 ? "" : "disabled"}>‹ previous</button><span class="small">rollouts <b>${SBV.page * PAGE + 1}–${SBV.page * PAGE + shown.length}</b> of ${list.length} · page ${SBV.page + 1} of ${pages}</span><button class="sbx-pg" data-p="${SBV.page + 1}" ${SBV.page < pages - 1 ? "" : "disabled"}>next ›</button></div>`;
   h += `<div class="legend sbx-leg"><b>Phase</b>${SB_PH.map((p) => `<span><i style="background:var(--ph-${p})"></i>${SB_PH_LABEL[p]}</span>`).join("")}${S.start_wait.some((v) => v > 0.01) ? `<span><i class="hw"></i>waiting for a start slot</span>` : ""}<span><i style="background:var(--slow-bg);border:1px solid var(--line)"></i>at or above the run's p90</span><span>${LEVEL_ICON["no-cgroup"]} ◌ ● capture level, hover a chip above</span></div>`;
   h += sbxCommands();
   h += `<details class="sbx-det"><summary>Details: start breakdown, programs, host calls${alive ? ", left running" : ""}</summary>${sbxDetails()}</details>`;
@@ -179,10 +181,10 @@ function sbxAll(el) {
   tipify(el);
   $$("tr[data-ro]", el).forEach((tr) => (tr.onclick = () => sbxOpen(+tr.dataset.ro)));
   $$("tr[data-c]", el).forEach((tr) => (tr.onclick = () => sbxOpen(+tr.dataset.r, +tr.dataset.c)));
-  $$("th.sortable", el).forEach((t) => (t.onclick = () => { if (SBV.sort === t.dataset.s) SBV.desc = !SBV.desc; else { SBV.sort = t.dataset.s; SBV.desc = t.dataset.s !== "id"; } sbxAll(el); }));
-  $$(".sbx-lvlb", el).forEach((b) => (b.onclick = () => { SBV.lvl = SBV.lvl === b.dataset.l ? null : b.dataset.l; sbxAll(el); }));
-  const cl = $(".sbx-clear", el); if (cl) cl.onclick = () => { SBV.lvl = null; SBV.at = null; sbxAll(el); };
-  const mo = $(".sbx-more", el); if (mo) mo.onclick = () => { SBV.all = true; sbxAll(el); };
+  $$("th.sortable", el).forEach((t) => (t.onclick = () => { if (SBV.sort === t.dataset.s) SBV.desc = !SBV.desc; else { SBV.sort = t.dataset.s; SBV.desc = t.dataset.s !== "id"; } SBV.page = 0; sbxAll(el); }));
+  $$(".sbx-lvlb", el).forEach((b) => (b.onclick = () => { SBV.lvl = SBV.lvl === b.dataset.l ? null : b.dataset.l; SBV.page = 0; sbxAll(el); }));
+  const cl = $(".sbx-clear", el); if (cl) cl.onclick = () => { SBV.lvl = null; SBV.at = null; SBV.page = 0; sbxAll(el); };
+  $$(".sbx-pg", el).forEach((b) => (b.onclick = () => { SBV.page = +b.dataset.p; sbxAll(el); }));
   $$("a[data-ro]", el).forEach((a) => (a.onclick = (e) => { e.preventDefault(); sbxOpen(+a.dataset.ro); }));
 }
 function sbxCapNote() {
@@ -443,7 +445,7 @@ function sbxRollout(el) {
     <div class="sbx-zoom"><span class="seg"><button data-z="all" aria-pressed="${!SBV.range}">Whole rollout</button>${X.ext.get(r.g)?.agent ? `<button data-z="agent">Agent run</button>` : ""}</span><span class="small">${SBV.range ? `showing +${fmtS(SBV.range[0] - r.base)} → +${fmtS(SBV.range[1] - r.base)} · ` : ""}drag across the time track to zoom in, double-click it to reset · click a row for its details and CPU stacks, its ▸ to fold</span></div>
     <div class="wfwrap" id="sbw"></div>
     <div class="legend sbx-leg" id="sbw-leg"></div></div></div>`;
-  $(".sbx-back", el).onclick = () => sbxShow("all", false);
+  $(".sbx-back", el).onclick = () => { if (pos >= 0) SBV.page = Math.floor(pos / 50); sbxShow("all", false); };   // back to the page that holds this rollout
   const go = (q) => { if (list[q]) sbxOpen(list[q].id); };
   $(".sbx-prev", el).onclick = () => go(pos - 1);
   $(".sbx-next", el).onclick = () => go(pos + 1);
