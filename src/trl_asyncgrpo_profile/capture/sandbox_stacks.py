@@ -9,10 +9,11 @@ cut into `AGPROF_SANDBOX_STACKS_CHUNK_S` windows afterwards; each window keeps t
 the command that ran it. Who runs py-spy depends on where the box is:
 
 - a box on this machine whose processes the host can see (rootless Podman, Apptainer): the env server runs it from
-  the host, at most `MAX_PYSPY` at once over all boxes. The box is found by its pid namespace (the kit's install exec
-  reports `pidns`); a host pid maps to its box pid through the last field of `/proc/<pid>/status` `NSpid`. When the
-  box's root is a FUSE mount the host cannot read (Apptainer), py-spy runs as
-  `nsenter -U --preserve-credentials -t <pid> py-spy ...`.
+  the host, at most `MAX_PYSPY` at once over all boxes, from one thread per sampled box. The box is found by its pid
+  namespace (the kit's install exec reports `pidns`); a host pid maps to its box pid through the last field of
+  `/proc/<pid>/status` `NSpid`. When the box's root is a FUSE mount the host cannot read (Apptainer), py-spy runs as
+  `nsenter -U --preserve-credentials -t <pid> py-spy ...`. Every walk of /proc (finding the box, then its new
+  processes) runs in that thread, never on the env server's event loop.
 - an HF Sandbox (dedicated: root, ptrace allowed): the static py-spy binary is uploaded with the environment's public
   `upload_file`, a small `sh` sampler runs in the box (public `exec`) and writes one file per py-spy run; they come
   back with an exec of the same script every `AGPROF_SANDBOX_PULL_S` seconds and once at `stop`. The agent phase
@@ -37,7 +38,9 @@ local variables (that needs `dump --locals`), no arguments, no command lines, no
 """
 
 import asyncio
+import concurrent.futures
 import contextvars
+import functools
 import json
 import os
 import re
@@ -72,6 +75,18 @@ _INDEX = re.compile(r"k (\d{1,10}) ([0-9,]{1,120}|-) (\d{1,12}\.\d{1,9}) (\d{1,1
 _SLOTS = threading.BoundedSemaphore(MAX_PYSPY)
 
 _RUNS = {}  # (log id, sb) -> HostSampler or Inside
+_IO = []  # the profiler's own thread pool, made on first use
+_IO_LOCK = threading.Lock()
+
+
+def off_loop(fn, *a):
+    """Run `fn(*a)` in the profiler's own two threads instead of on the event loop (parsing what a box sent back,
+    writing records and stack files): an awaitable for its result. Not the loop's default executor, which the env
+    server's own work fills."""
+    with _IO_LOCK:
+        if not _IO:
+            _IO.append(concurrent.futures.ThreadPoolExecutor(2, thread_name_prefix="agprof-io"))
+    return asyncio.get_running_loop().run_in_executor(_IO[0], fn, *a)
 
 
 def every():
@@ -97,8 +112,14 @@ def _settings():
 
 
 def pyspy_binary():
-    """`AGPROF_PYSPY`, else `py-spy` on PATH, else next to this Python (the `py-spy` wheel in the same venv)."""
-    for p in (os.environ.get("AGPROF_PYSPY"), shutil.which("py-spy"), os.path.join(os.path.dirname(sys.executable), "py-spy")):
+    """`AGPROF_PYSPY`, else `py-spy` on PATH, else next to this Python (the `py-spy` wheel in the same venv). Looked
+    up once per (AGPROF_PYSPY, PATH)."""
+    return _find_pyspy(os.environ.get("AGPROF_PYSPY"), os.environ.get("PATH"))
+
+
+@functools.lru_cache(maxsize=8)
+def _find_pyspy(asked, path):
+    for p in (asked, shutil.which("py-spy", path=path), os.path.join(os.path.dirname(sys.executable), "py-spy")):
         if p and os.path.isfile(p) and os.access(p, os.X_OK):
             return p
     return None
@@ -153,10 +174,8 @@ def _start_ticks(pid):
 
 
 def _uptime():
-    try:
-        return float(_read("/proc/uptime").split()[0])
-    except (AttributeError, ValueError):
-        return None
+    """Seconds since boot, the clock of /proc/uptime and of a process's start ticks (no file read)."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
 
 
 def box_processes(pidns):
@@ -254,8 +273,9 @@ class _Writer:
 class HostSampler(_Writer):
     """py-spy from the host on the agent's Python processes in one box, in a thread of its own."""
 
-    def __init__(self, sb, pidns, binary, nsenter, rate, chunk_s, log):
-        self.sb, self.pidns, self.bin, self.nsenter, self.rate, self.chunk_s, self.log = sb, pidns, binary, nsenter, rate, chunk_s, log
+    def __init__(self, sb, pidns, binary, rate, chunk_s, log):
+        self.sb, self.pidns, self.bin, self.rate, self.chunk_s, self.log = sb, pidns, binary, rate, chunk_s, log
+        self.nsenter = None
         self.run_s = float(os.environ.get("AGPROF_SANDBOX_PULL_S") or PULL_S)
         self.dir = os.path.join(log.out, "stacks")
         self.prefix = f"{log.lane}-sb{sb}"
@@ -320,7 +340,25 @@ class HostSampler(_Writer):
         if not alive or (not n and p.returncode not in (0, None)):
             self.done.add(key)
 
+    def _find_box(self):
+        """Find the box from the host and write the start `sbstk` record; False when stacks are off for it."""
+        how, why = None, None
+        try:
+            how, pids = _host_mode(self.pidns)
+            if how is None:
+                why = pids
+            elif how == "host-nsenter":
+                self.nsenter = shutil.which("nsenter")
+                if self.nsenter is None:
+                    how, why = None, "nsenter missing"
+        except Exception as e:  # noqa: BLE001
+            how, why = None, f"start failed: {type(e).__name__}"
+        self.log.rec("sbstk", sb=self.sb, t=time.time(), on=how is not None, how=how, why=why, rate=self.rate, chunk_s=self.chunk_s, pid=None)
+        return how is not None
+
     def _run(self):
+        if not self._find_box():
+            return
         try:
             os.makedirs(self.dir, exist_ok=True)
             while not self.stop_ev.is_set() and self.why is None and not self.log._closed:
@@ -606,15 +644,7 @@ class Inside(_Writer):
             try:
                 out = await _box_exec(self.env, f"sh {shlex.quote(self.S)}/stk.sh pull {self.off}" + (" final" if final else ""),
                                       FINAL_S if final else EXEC_S, user="root")  # fmt: skip
-                text = out.stdout or ""
-                index, chunks, why, _ = parse_pull(text)
-                m = re.search(r"^== index (\d+) (\d+)$", text, re.M)
-                if m:
-                    self.off = int(m.group(1)) + int(m.group(2))
-                self.why = self.why or why
-                for r in index:
-                    self.runs += 1
-                    self.write(r["pid"], r["anc"], r["t0"], r["t1"], "sb", chunks.get(f"c.{r['pid']}.{r['k']}") or "")
+                await off_loop(self._take, out.stdout or "")
                 ok = True
             except asyncio.TimeoutError:
                 self.why = self.why or ("final pull timed out" if final else None)
@@ -625,6 +655,17 @@ class Inside(_Writer):
                 self.log.rec("sbstk", sb=self.box.sb, t=time.time(), chunks=self.chunks, samples=self.samples, runs=self.runs,
                              why=self.why)  # fmt: skip
         return ok
+
+    def _take(self, text):
+        """One pull's output: its chunks become stack files and `istk` records (in the profiler's thread)."""
+        index, chunks, why, _ = parse_pull(text)
+        m = re.search(r"^== index (\d+) (\d+)$", text, re.M)
+        if m:
+            self.off = int(m.group(1)) + int(m.group(2))
+        self.why = self.why or why
+        for r in index:
+            self.runs += 1
+            self.write(r["pid"], r["anc"], r["t0"], r["t1"], "sb", chunks.get(f"c.{r['pid']}.{r['k']}") or "")
 
     async def stop(self):
         if self.task is not None:
@@ -643,7 +684,9 @@ def _backend(env):
 
 async def start(env, box, info):
     """Start sampling one sandbox. `info`: the kit's install facts (`pidns`, `uid`, `d`), or None when the kit is not
-    installed. Writes one `sbstk` record saying whether stacks are on and, when not, why. Never raises."""
+    installed. Writes one `sbstk` record saying whether stacks are on and, when not, why (for a box seen from the host,
+    its sampler thread writes it once it has looked for the box in /proc). Never raises, and does no file or /proc
+    work on the event loop."""
     log = T._LOG
     if log is None:
         return
@@ -666,19 +709,10 @@ async def start(env, box, info):
                     how, pid = "inside", run.pid
                     _RUNS[_key(box)] = run
         else:
-            how, pids = _host_mode((info or {}).get("pidns"))
-            if how is None:
-                why = pids
-            else:
-                ns = None
-                if how == "host-nsenter":
-                    ns = shutil.which("nsenter")
-                    if ns is None:
-                        how, why = None, "nsenter missing"
-                if how is not None:
-                    run = HostSampler(box.sb, info["pidns"], binary, ns, rate, chunk_s, log)
-                    _RUNS[_key(box)] = run
-                    run.start()
+            run = HostSampler(box.sb, (info or {}).get("pidns"), binary, rate, chunk_s, log)
+            _RUNS[_key(box)] = run
+            run.start()
+            return
     except asyncio.TimeoutError:
         how, why = None, "upload or start timed out"
     except Exception as e:  # noqa: BLE001

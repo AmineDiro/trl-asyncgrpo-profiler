@@ -12,7 +12,8 @@ While a capture is active these are patched in the rollout child (and only there
   where they were created and how many permits they started with; each task's held permits are tracked, so a thread
   call started while holding permits is attributed to that semaphore as its pool (`pool`, `slots`), and the wait for
   those permits counts as the call's waiting time.
-- `lag`: a heartbeat task writes a `lag` record each time the event loop wakes it late.
+- `lag`: a heartbeat task writes a `lag` record each time the event loop wakes it late (in an env server also an
+  `lcpu` record a second: the CPU time of the loop's thread).
 - `http` (opt-in): `aiohttp.ClientSession._request` and `httpx.AsyncClient.send`, one record per request to a host
   other than the vLLM server.
 - `subprocess` (opt-in): `asyncio.create_subprocess_exec/shell`, one record per subprocess, until it exits.
@@ -751,10 +752,12 @@ def wrap_loop_objects(loop):
 
 
 # ------------------------------------------------------------------------------------------------ loop lag
-async def heartbeat(period=0.1):
+async def heartbeat(period=0.1, cpu_every=None):
     """How late the event loop wakes a sleeping task: time the loop was blocked by code that did not yield. Each late
-    wake-up is written as a `lag` record covering the time the loop was blocked."""
+    wake-up is written as a `lag` record covering the time the loop was blocked. `cpu_every` (seconds): also an `lcpu`
+    record that often, the CPU time the loop's thread used (`cpu`) between `t0` and `t1`."""
     st = _STATE
+    c0, w0 = time.thread_time(), time.time()
     while _STATE is st and st is not None:
         t = time.perf_counter()
         await asyncio.sleep(period)
@@ -766,6 +769,10 @@ async def heartbeat(period=0.1):
             if lag >= LAG_THRESHOLD_S and log is not None:
                 now = time.time()
                 log.rec("lag", t0=now - lag, t1=now)
+            if cpu_every is not None and log is not None and time.time() - w0 >= cpu_every:
+                c1, w1 = time.thread_time(), time.time()
+                log.rec("lcpu", t0=w0, t1=w1, cpu=round(c1 - c0, 4))
+                c0, w0 = c1, w1
         except Exception:
             _err(st)
 

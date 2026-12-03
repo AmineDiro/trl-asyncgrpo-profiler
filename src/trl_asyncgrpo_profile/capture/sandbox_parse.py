@@ -13,6 +13,7 @@ Records are dicts with `kind` in `icmd`, `iproc`, `ires`, times in the box's epo
 bytes. The caller adds `sb`.
 """
 
+import functools
 import os
 import re
 import shlex
@@ -61,6 +62,12 @@ _INSTALL = {
 }
 
 
+@functools.lru_cache(maxsize=None)
+def _kit(name):
+    """A kit file's text, read once per process (install_command runs on the env server's loop at every start)."""
+    return (KIT / name).read_text()
+
+
 def install_command(d=None, tag=None):
     """
     One `sh` script for one exec, as root, right after the sandbox starts: writes the kit into `d` (default
@@ -75,13 +82,13 @@ def install_command(d=None, tag=None):
         assert _EOF not in text
         return f"cat {mode} \"$D/{dest}\" <<'{_EOF}'\n{text}{'' if text.endswith(chr(10)) else chr(10)}{_EOF}\n"
 
-    head, mark, tail = (KIT / "hook.sh").read_text().partition(_CHAIN)
+    head, mark, tail = _kit("hook.sh").partition(_CHAIN)
     assert mark
     return f"""umask 022
 D=
 for c in {dirs}; do mkdir -p "$c/py" 2>/dev/null && [ -w "$c" ] && D=$c && break; done
 [ -n "$D" ] || {{ echo 'agprof no-dir'; exit 0; }}
-{cat("py/sitecustomize.py", (KIT / "sitecustomize.py").read_text())}{cat("rec.sh", (KIT / "rec.sh").read_text())}{cat("hook.sh", head + mark)}chain=
+{cat("py/sitecustomize.py", _kit("sitecustomize.py"))}{cat("rec.sh", _kit("rec.sh"))}{cat("hook.sh", head + mark)}chain=
 if [ -n "${{BASH_ENV-}}" ] && [ "$BASH_ENV" != "$D/hook.sh" ]; then
   case $BASH_ENV in *"'"*) ;; *) chain=$BASH_ENV ;; esac
 fi

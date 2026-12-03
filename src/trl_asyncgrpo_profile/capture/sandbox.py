@@ -29,7 +29,13 @@ bookkeeping sits in try/except and only bumps a counter.
 The in-box kit (`sandbox_kit/`, read by `sandbox_parse`): `kit_install` runs one exec right after a successful `start`
 that writes the kit and starts its poller, then a puller task; `kit_env` adds `BASH_ENV` (and `PYTHONPATH` for a
 Python agent) to the agent-run exec only; `kit_pull` reads the new bytes every 30 s and once before the original
-`stop`. The kit's own execs go through the environment class's public `exec` and are not `tool` records.
+`stop`, and parses them and writes their records in the profiler's own threads, off the event loop. The kit's own
+execs go through the environment class's public `exec` and are not `tool` records.
+
+The env server itself (under `agprof exec --out`): its event loop's lag (`lag` records) and the CPU time of the loop's
+thread (`lcpu`, one a second), and py-spy on its own process once (`srvstk`, `ext/flame_envsrv-<pid>.txt`): over the
+trainer's py-spy window when the capture has a trainer that samples (`pyspy_go` to `pyspy_stop` in OUT), else for
+`AGPROF_ENVSRV_PYSPY=S:D` (default 30:60) D seconds from S seconds after its first trial; `0` turns it off.
 """
 
 import asyncio
@@ -44,6 +50,8 @@ import json
 import os
 import re
 import shlex
+import signal
+import subprocess
 import sys
 import threading
 import time
@@ -58,6 +66,9 @@ EVENT_PHASE = {"environment-start": "setup", "agent-start": "agent", "agent-end"
                "end": "teardown"}  # fmt: skip
 PY_AGENTS = ("mini-swe-agent",)  # agents verified to be Python and to start their tools with subprocess
 COUNT_PERIOD_S = 2.0
+SRV_PYSPY_RATE = 100  # Hz, as the vLLM processes are sampled
+SRV_PYSPY_MAX_S = 600  # the longest trainer window, as the sidecar's
+SRV_WINDOW = (30.0, 60.0)  # default fixed window: from 30 s after the first trial, for 60 s
 
 # True during a trial's agent phase (set by the AGENT_START hook in the trial's own task): kit_env reads it
 agent_phase: contextvars.ContextVar = contextvars.ContextVar("agprof_sbx_agent_phase", default=False)
@@ -86,6 +97,7 @@ class _State:
         self.boxes = {}  # trial hash -> its sandboxes
         self.trials = {}  # trial hash -> {"agent": name, "installed": bool} (WP2b decides on env injection with it)
         self.loops = set()  # event loops with a lag heartbeat (env server)
+        self.t_trial0 = None  # when the first trial began (env server): the fixed py-spy window counts from it
         self.finder = None
         self.lock = threading.Lock()
 
@@ -126,7 +138,8 @@ def program(command):
     setup (`set -o pipefail`, `cd`, `export`, an `if [ ... ]` test, an assignment), else the first word at all.
     Never the arguments. A name that is not a plain file name (a variable, a quoted string) is '?'."""
     try:
-        lex = shlex.shlex(str(command), posix=True, punctuation_chars=";&|()<>")
+        # the first 4 KB: the program is near the start, and a long heredoc would only cost the event loop time
+        lex = shlex.shlex(str(command)[:4096], posix=True, punctuation_chars=";&|()<>")
         lex.whitespace_split = True
         toks = list(lex)
     except ValueError:  # unbalanced quotes
@@ -300,14 +313,96 @@ def _open_server_log(st):
             if summ is not None:
                 log.rec("auto", **summ)
 
+    spy_stop = threading.Event()
+    spy = threading.Thread(target=_server_stacks, args=(st, log, spy_stop), daemon=True, name="agprof-envsrv-spy")
+
     def close():
+        spy_stop.set()  # py-spy writes what it has, and its record goes in before the log closes
+        spy.join(15)
         summ = auto.summary()
         if summ is not None:
             log.rec("auto", **summ)
         log.close()
 
     threading.Thread(target=counts, daemon=True, name="agprof-sbx-counts").start()
+    spy.start()
     atexit.register(close)
+
+
+def server_window():
+    """(S, D) from `AGPROF_ENVSRV_PYSPY=S:D`: the env server samples itself D seconds from S seconds after its first
+    trial when no trainer window comes; None for `0`. Default `SRV_WINDOW`."""
+    v = os.environ.get("AGPROF_ENVSRV_PYSPY", "").strip()
+    if v == "0":
+        return None
+    a, _, b = v.partition(":")
+    try:
+        return max(0.0, float(a)), min(float(SRV_PYSPY_MAX_S), max(1.0, float(b)))
+    except ValueError:
+        return SRV_WINDOW
+
+
+def _trainer_samples(out):
+    """True when the capture's trainer runs py-spy (profile(pyspy=...)): its window will come as OUT/pyspy_go."""
+    try:
+        with open(os.path.join(out, "capture.json")) as f:
+            return bool((json.load(f).get("collectors") or {}).get("pyspy"))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _server_stacks(st, log, stop):
+    """py-spy on this process, once, in its own thread: `--idle --threads` at SRV_PYSPY_RATE Hz into
+    `ext/flame_<lane>.txt`, over the trainer's py-spy window (OUT/pyspy_go until OUT/pyspy_stop or OUT/stop) when the
+    capture has a trainer that samples, else the fixed window of `server_window()`. One `srvstk` record when it starts
+    (or why it does not) and one when it ends, with the window and the file."""
+    try:
+        out, t_open, fixed = st.out, time.time(), server_window()
+        binary = sandbox_stacks.pyspy_binary()
+        if fixed is None or binary is None:
+            log.rec("srvstk", t=time.time(), on=False, why="off (AGPROF_ENVSRV_PYSPY=0)" if fixed is None else "no py-spy binary (set AGPROF_PYSPY)")
+            return
+
+        def new(name):  # a marker the trainer wrote while this server ran (not one left from an earlier run)
+            try:
+                return os.path.getmtime(os.path.join(out, name)) >= t_open - 1
+            except OSError:
+                return False
+
+        how = None
+        while how is None and not stop.wait(1.0):
+            if new("pyspy_go"):
+                how = "trainer"
+            elif st.t_trial0 is not None and time.time() >= st.t_trial0 + fixed[0] and not _trainer_samples(out):
+                how = "fixed"
+        if how is None:
+            return
+        name = f"flame_{log.lane}.txt"
+        path = os.path.join(out, "ext", name)
+        dur = fixed[1] if how == "fixed" else SRV_PYSPY_MAX_S
+        cmd = [binary, "record", "--pid", str(os.getpid()), "--rate", str(SRV_PYSPY_RATE), "--duration", str(int(round(dur))),
+               "--format", "raw", "--idle", "--threads", "--nonblocking", "-o", path]  # fmt: skip
+        t0 = time.time()
+        with open(path + ".log", "wb") as err:  # a file, not a pipe: py-spy never blocks on a full pipe
+            p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err, start_new_session=True)
+        log.rec("srvstk", t=t0, on=True, how=how, rate=SRV_PYSPY_RATE)
+        end = t0 + dur + 5
+        while p.poll() is None:
+            if stop.wait(0.5) or (how == "trainer" and (new("pyspy_stop") or new("stop"))) or time.time() > end:
+                p.send_signal(signal.SIGINT)  # py-spy writes its output on Ctrl-C
+                try:
+                    p.wait(10)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+        t1 = time.time()
+        why = None
+        if not os.path.exists(path) or not os.path.getsize(path):
+            tail = open(path + ".log", errors="replace").read().strip().splitlines()[-1:] if os.path.exists(path + ".log") else []
+            why = ("py-spy: " + tail[0][:160]) if tail else f"py-spy wrote nothing (rc={p.returncode})"
+        log.rec("srvstk", t=t1, how=how, t0=t0, t1=t1, rate=SRV_PYSPY_RATE, rc=p.returncode, file=None if why else name, why=why)
+    except Exception as e:  # noqa: BLE001
+        log.rec("srvstk", t=time.time(), on=False, why=f"failed: {type(e).__name__}")
 
 
 def _heartbeat(st):
@@ -319,7 +414,8 @@ def _heartbeat(st):
         if loop in st.loops:
             return
         st.loops.add(loop)
-    contextvars.Context().run(asyncio.ensure_future, auto.heartbeat())  # in an empty context: it belongs to no trial
+    # in an empty context: it belongs to no trial. With the loop thread's CPU time once a second (`lcpu` records)
+    contextvars.Context().run(asyncio.ensure_future, auto.heartbeat(cpu_every=1.0))
 
 
 # ------------------------------------------------------------------------------------------------ sandboxes
@@ -429,24 +525,21 @@ async def kit_pull(env, box, final):
     async with kit["lock"]:
         if kit["done"]:
             return
-        state, t0, recs, pull, why = kit["state"], time.time(), [], {}, None
+        state, t0, text, rc, why = kit["state"], time.time(), None, None, None
         try:
             out = await _box_exec(env, sandbox_parse.pull_command(state, final), KIT_FINAL_S if final else KIT_PULL_S)
-            recs, pull = sandbox_parse.parse_pull(state, out.stdout or "", final)
-            if not pull["ok"]:
-                why = f"pull cut (rc={out.return_code})"
+            text, rc = out.stdout or "", out.return_code
         except asyncio.TimeoutError:
             why = "pull timed out"
         except Exception as e:  # noqa: BLE001
             why = f"pull failed: {type(e).__name__}"
         t1 = time.time()
-        if final and why is not None:  # the box is gone: what was seen starting comes out open, up to its last sighting
-            recs += sandbox_parse.parse_pull(state, b"", True)[0]
-        for r in recs:
-            _rec(r.pop("kind"), sb=box.sb, **r)
+        pull, n = await sandbox_stacks.off_loop(_pull_records, box, state, text, final)
+        if why is None and not pull["ok"]:
+            why = f"pull cut (rc={rc})"
         box.in_bytes += pull.get("bytes", 0)
         _rec("sbpull", sb=box.sb, t0=t0, t1=t1, in_clk=pull.get("in_clk"), in_res=pull.get("in_res"), bytes=pull.get("bytes", 0), ok=why is None,
-             final=final, rec=pull.get("rec"), bad=pull.get("bad"), n=len(recs), err=why)  # fmt: skip
+             final=final, rec=pull.get("rec"), bad=pull.get("bad"), n=n, err=why)  # fmt: skip
         if why is None:
             kit["pulls"] += 1
             kit["fails"] = 0
@@ -462,6 +555,17 @@ async def kit_pull(env, box, final):
                 box.in_state = f"partial:{why}"
         if final:
             kit["done"] = True
+
+
+def _pull_records(box, state, text, final):
+    """Parse one pull's output (`text` None: the pull exec failed) and write its records, in the profiler's thread.
+    Returns (the pull's facts, records written)."""
+    recs, pull = ([], {"ok": False}) if text is None else sandbox_parse.parse_pull(state, text, final)
+    if final and not pull["ok"]:  # the box is gone: what was seen starting comes out open, up to its last sighting
+        recs += sandbox_parse.parse_pull(state, b"", True)[0]
+    for r in recs:
+        _rec(r.pop("kind"), sb=box.sb, **r)
+    return pull, len(recs)
 
 
 def adopt(env):
@@ -690,6 +794,8 @@ def _trial_begin(st, trial):
     from harbor.trial.hooks import TrialEvent
 
     th = h8(trial.config.trial_name)
+    if st.t_trial0 is None:
+        st.t_trial0 = time.time()
     for ev in TrialEvent:
         trial.add_hook(ev, functools.partial(_on_event, th, ev.value, trial))
     missing = [p for p in SANDBOX_READS["trial"] if not resolves(trial, p)]
