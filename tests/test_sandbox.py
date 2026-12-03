@@ -11,6 +11,7 @@ import asyncio
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import zipfile
@@ -167,6 +168,9 @@ def test_trial_in_a_local_box(cap, tmp_path):
     agent = next(r for r in rows if r["name"] == "exec solve.sh")
     assert all(agent["t0"] <= p["t0"] and p["t1"] <= agent["t1"] for p in preq)
     text = " ".join(json.dumps(r) for r in recs)
+    # the kit's pulls were parsed in the profiler's threads, and the threads layer recorded none of it as a call
+    assert [r for r in recs if r["k"] == "sbpull"] and "agprof-io" not in text
+    assert not [r for r in recs if r["k"] == "tool" and r["name"].startswith("trl_asyncgrpo_profile")]
     assert "oe-count-files" not in text and "sess-0001" not in text and "answer.txt" not in text  # names hashed, no command text
 
 
@@ -242,7 +246,7 @@ def test_env_server_under_agprof_exec(tmp_path):
     assert p.returncode == 0, p.stderr[-3000:]
     assert "rewards {'reward': 1.0}" in p.stdout
     files = os.listdir(out / "ext")
-    assert len([f for f in files if f.startswith("envsrv-") and f.endswith(".jsonl")]) == 1, files
+    assert len([f for f in files if f.startswith(f"envsrv-{socket.gethostname()}-") and f.endswith(".jsonl")]) == 1, files  # the host in the name
     path, manifest, _ = bundle.build_bundle(str(out), str(tmp_path / "out.agprof"))
     e = entries(path)
     t = e["extra/tools.json"]

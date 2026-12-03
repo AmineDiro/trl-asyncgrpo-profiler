@@ -11,6 +11,8 @@ where py-spy is uploaded and runs inside. The agent is a Python process that sta
 import asyncio
 import json
 import os
+import subprocess
+import threading
 import time
 
 import pytest
@@ -250,3 +252,71 @@ def test_pull_parser_is_strict():
     assert index == [{"pid": 12, "anc": [7, 1], "t0": 100.5, "t1": 102.5, "k": 0, "rc": 0},
                      {"pid": 13, "anc": [], "t0": 101.0, "t1": 103.0, "k": 0, "rc": 0}]  # fmt: skip
     assert chunks == {"c.12.0": "main (a.py:3);work (b.py:9) 17\nnot a stack line", "c.13.0": "\x01bin 4"}
+
+
+def _server_run(tmp_path, go):
+    """The env server's self-sampling thread under a trainer that samples (capture.json says so): with `go`, the
+    trainer's window opens 1 s in and closes 3 s later while the main thread spins; without, it never opens and the
+    server stops after 2 s. Returns the srvstk records and the capture directory. The thread is started by hand: under
+    `agprof exec` it starts with the server's log, and the trainer's window cannot be timed from a test."""
+    from trl_asyncgrpo_profile.capture import sandbox
+    from trl_asyncgrpo_profile.capture.ptrace import allow_ptrace
+
+    allow_ptrace()  # as `agprof exec` does: py-spy, a child, may read this process
+    out = tmp_path / "srv"
+    (out / "ext").mkdir(parents=True)
+    (out / "capture.json").write_text(json.dumps({"collectors": {"pyspy": {"steps": [2, 3]}}}))
+    slog = SpanLog(str(out / "ext"), "envsrv-node-a-1")
+    stop = threading.Event()
+    th = threading.Thread(target=sandbox._server_stacks, args=(sandbox._State(str(out)), slog, stop), daemon=True)
+    th.start()
+    time.sleep(1.0)
+    if go:
+        (out / "pyspy_go").touch()
+
+        def spin_in_the_loop():
+            t = time.time()
+            while time.time() - t < 3.0:
+                pass
+
+        time.sleep(1.5)  # py-spy is started on the next 1 s tick, and needs a moment to attach
+        spin_in_the_loop()
+        (out / "pyspy_stop").touch()
+    else:
+        time.sleep(1.0)
+        stop.set()
+    th.join(30)
+    slog.close()
+    recs = [json.loads(x) for x in (out / "ext" / "envsrv-node-a-1.jsonl").read_text().splitlines()]
+    return [r for r in recs if r["k"] == "srvstk"], out
+
+
+def test_env_server_samples_itself_over_the_trainers_window(tmp_path):
+    recs, out = _server_run(tmp_path, go=True)
+    assert recs[0]["on"] is True and recs[0]["how"] == "trainer" and recs[0]["rate"] == 100, recs
+    end = recs[-1]
+    assert end["file"] == "flame_envsrv-node-a-1.txt" and end["why"] is None and end["t1"] - end["t0"] < 15, end
+    flame = (out / "ext" / end["file"]).read_text()
+    assert "spin_in_the_loop" in flame and "MainThread" in flame
+
+
+def test_env_server_says_when_the_trainers_window_never_came(tmp_path):
+    recs, _ = _server_run(tmp_path, go=False)
+    assert [(r.get("on"), r.get("why")) for r in recs] == [(False, "the trainer's py-spy window did not come while this server ran")]
+
+
+def test_one_proc_walk_serves_every_box_for_half_a_second():
+    """A process started right after a walk of /proc is not seen until the walk is NS_MAX_AGE_S old: one walk serves
+    every box's sampler for that long, whatever namespace each asks for."""
+    ns = os.readlink("/proc/self/ns/pid")
+    time.sleep(stk.NS_MAX_AGE_S + 0.1)
+    assert os.getpid() in stk.box_processes(ns)  # a fresh walk
+    p = subprocess.Popen(["sleep", "5"])
+    try:
+        stk.box_processes("pid:[1]")  # another box, from the same walk
+        assert p.pid not in stk.box_processes(ns)
+        time.sleep(stk.NS_MAX_AGE_S + 0.1)
+        assert p.pid in stk.box_processes(ns)
+    finally:
+        p.kill()
+        p.wait()

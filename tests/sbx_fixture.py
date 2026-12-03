@@ -226,20 +226,28 @@ SRV_STACKS = [  # the env server's loop thread: idle in the selector, a blocking
 ]  # fmt: skip
 
 
-def server_loop():
+def server_loop(name="envsrv-100"):
     """The env server's own records: loop stalls, loop-thread CPU, its py-spy run; and its flame file's text."""
     recs = [{"k": "lag", "t0": T + 0.5 + 1.5 * i, "t1": T + 0.58 + 1.5 * i} for i in range(40)]
     recs.append({"k": "lag", "t0": T + 13.0, "t1": T + 14.2})
     recs += [{"k": "lcpu", "t0": T + i, "t1": T + i + 1, "cpu": 0.9 if 12 <= i < 15 else 0.4} for i in range(60)]
     recs += [{"k": "srvstk", "t": T + 20, "on": True, "how": "fixed", "rate": 100},
-             {"k": "srvstk", "t": T + 50, "how": "fixed", "t0": T + 20, "t1": T + 50, "rate": 100, "rc": 0, "file": "flame_envsrv-100.txt", "why": None}]  # fmt: skip
+             {"k": "srvstk", "t": T + 50, "how": "fixed", "t0": T + 20, "t1": T + 50, "rate": 100, "rc": 0, "file": f"flame_{name}.txt", "why": None}]  # fmt: skip
     text = "".join(f"thread (100): MainThread;{st} {n}\n" for st, n in SRV_STACKS)
     text += "thread (101): ThreadPoolExecutor-0_0;Thread._bootstrap (threading.py:1032);_worker (concurrent/futures/thread.py:89);Queue.get (queue.py:171) 1000\n"
     return recs, text
 
 
-def write(path, ext_only=False, servers=1):
-    """Write the capture into `path` (a new directory); return the expected facts the tests check."""
+def server_name(k, hosts):
+    """Server k's log name: `envsrv-<pid>` (older captures), or with `hosts` `envsrv-<host>-<pid>` on two hosts, node-a
+    and node-b, in turn, so servers 0 and 1 have the same pid on different hosts."""
+    return f"envsrv-node-{'ab'[k % 2]}-{100 + k // 2}" if hosts else f"envsrv-{100 + k}"
+
+
+def write(path, ext_only=False, servers=1, hosts=False):
+    """Write the capture into `path` (a new directory); return the expected facts the tests check. `servers`: env
+    servers, each with its cap of 4 sandboxes; `hosts`: logs named with their host (see server_name), and server 1 runs
+    trials 3-5 (server 0 the rest) and has a flame of its own."""
     os.makedirs(os.path.join(path, "ext"), exist_ok=True)
     srv = [{"k": "pid", "pid": 100, "ppid": 1}, {"k": "sbsrv", "t": T, "caps": {"MAX_CONCURRENT_ENVS": 4}, "stacks_every": 3}]
     trials = [_h(i, "a") for i in range(6)]
@@ -254,32 +262,39 @@ def write(path, ext_only=False, servers=1):
         dict(t=T + 20, backend="singularity", image="11111111", start_s=1.1, calls=5, stop=False),
         dict(t=T + 40, backend="hf-sandbox", image="33333333", start_s=4.0, off=5.0, calls=4, jump=True, rtt=0.015),
     ]  # fmt: skip
-    pre = []
+    pre, moved = [], []
     os.makedirs(os.path.join(path, "ext", "stacks"), exist_ok=True)
     for sb, (th, cap, spec) in enumerate(zip(trials, caps, specs)):
         recs = []
         box = Box(recs, sb, th, cap, **spec)
-        pre += recs
+        (moved if hosts and servers > 1 and sb >= 3 else pre).extend(recs)
         for name, text in box.files.items():
             with open(os.path.join(path, "ext", "stacks", name), "w") as f:
                 f.write(text)
-    loop, flame = server_loop()
-    with open(os.path.join(path, "ext", "flame_envsrv-100.txt"), "w") as f:
+    when = lambda r: r.get("t", r.get("t0", r.get("tq", r.get("t_down1", 0)))) or 0  # noqa: E731
+    loop, flame = server_loop(server_name(0, hosts))
+    with open(os.path.join(path, "ext", f"flame_{server_name(0, hosts)}.txt"), "w") as f:
         f.write(flame)
-    srv += sorted(pre + loop, key=lambda r: r.get("t", r.get("t0", r.get("tq", r.get("t_down1", 0)))) or 0)
-    with open(os.path.join(path, "ext", "envsrv-100.jsonl"), "w") as f:
+    srv += sorted(pre + loop, key=when)
+    with open(os.path.join(path, "ext", f"{server_name(0, hosts)}.jsonl"), "w") as f:
         f.write("\n".join(json.dumps(r) for r in srv) + "\n")
     for k in range(1, servers):  # another server: 20 stalls of 0.1 s * k, its loop thread at 0.2
-        other = [{"k": "pid", "pid": 100 + k, "ppid": 1}, *({"k": "lag", "t0": T + 1 + 3 * i, "t1": T + 1.1 + 3 * i + 0.1 * (k - 1)} for i in range(20)),
+        other = [{"k": "pid", "pid": 100 + k, "ppid": 1}, {"k": "sbsrv", "t": T, "caps": {"MAX_CONCURRENT_ENVS": 4}, "stacks_every": 3},
+                 *({"k": "lag", "t0": T + 1 + 3 * i, "t1": T + 1.1 + 3 * i + 0.1 * (k - 1)} for i in range(20)),
                  *({"k": "lcpu", "t0": T + i, "t1": T + i + 1, "cpu": 0.2} for i in range(60))]  # fmt: skip
-        with open(os.path.join(path, "ext", f"envsrv-{100 + k}.jsonl"), "w") as f:
+        if k == 1 and hosts:  # the other host's first server: trials 3-5, and it sampled itself too
+            loop1, flame1 = server_loop(server_name(1, hosts))
+            with open(os.path.join(path, "ext", f"flame_{server_name(1, hosts)}.txt"), "w") as f:
+                f.write(flame1)
+            other = other[:2] + sorted(other[2:] + moved + [r for r in loop1 if r["k"] == "srvstk"], key=when)
+        with open(os.path.join(path, "ext", f"{server_name(k, hosts)}.jsonl"), "w") as f:
             f.write("\n".join(json.dumps(r) for r in other) + "\n")
     if ext_only:
         return {"trials": trials}
     # the rollout child: five TRL rollouts, one per trial 0-4; rollout 4 lost its result (transport failure)
     ro = []
     ends = {}
-    for r in srv:
+    for r in srv + moved:
         if r["k"] in ("tev",) and r["ev"] in ("end", "agent-end"):
             ends[r["ro"]] = max(ends.get(r["ro"], 0), r["t"])
     for i in range(5):
@@ -305,5 +320,6 @@ def write(path, ext_only=False, servers=1):
 
 
 if __name__ == "__main__":
-    write(sys.argv[1], ext_only="--ext-only" in sys.argv, servers=int(sys.argv[sys.argv.index("--servers") + 1]) if "--servers" in sys.argv else 1)
+    write(sys.argv[1], ext_only="--ext-only" in sys.argv, servers=int(sys.argv[sys.argv.index("--servers") + 1]) if "--servers" in sys.argv else 1,
+          hosts="--hosts" in sys.argv)
     print("wrote", sys.argv[1])

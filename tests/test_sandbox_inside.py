@@ -6,16 +6,21 @@ caps only when real, and a capture cut while sandboxes were still running. Needs
     sbatch -p <cpu partition> tests/sandbox.sbatch
 """
 
+import asyncio
 import collections
 import json
 import os
+import threading
+import time
 import zipfile
 
 import pytest
 
 from trl_asyncgrpo_profile.build import bundle
-from trl_asyncgrpo_profile.build.sandbox import clock_bounds, clock_of, pair_by_time, timeline_text
+from trl_asyncgrpo_profile.build.sandbox import IDLE_FRAME, clock_bounds, clock_of, loop_flame, pair_by_time, timeline_text
 from trl_asyncgrpo_profile.bundlefile import check_bundle
+from trl_asyncgrpo_profile.capture import auto, sandbox_stacks, tools
+from trl_asyncgrpo_profile.capture.spanlog import SpanLog
 
 import sbx_fixture
 
@@ -418,7 +423,7 @@ def test_env_server_loop_and_stacks(tmp_path, ext_only):
     assert manifest["sections"]["flames"]["envsrv_0"]["rate_hz"] == 100
     assert manifest["capture"]["collectors"]["flames"]["envsrv_0"] == {"ok": True, "samples": 1000}
     assert (srv["trials"], srv["sandboxes"], srv["model_calls"]) == (6, 6, manifest["meta"]["summary"]["sandbox"]["model_calls"])
-    assert manifest["meta"]["summary"]["sandbox"]["envsrv"] == [{k: srv[k] for k in ("i", "span_s", "lag_n", "lag_s", "lag_max_s", "cpu_share", "trials", "sandboxes", "model_calls", "stacks")}]
+    assert manifest["meta"]["summary"]["sandbox"]["envsrv"] == [{k: srv[k] for k in ("i", "host", "caps", "span_s", "lag_n", "lag_s", "lag_max_s", "cpu_share", "trials", "sandboxes", "model_calls", "stacks")}]
     notes = check_bundle(str(tmp_path / "cap.agprof"))[1]
     assert "env server 0: event loop blocked 4.4 s over 41 stalls, max 1.20 s; loop thread on CPU 42%; stacks: 1000 samples, loop busy 70%" in notes
 
@@ -447,3 +452,128 @@ def test_env_server_without_stacks_says_why(tmp_path):
     assert e["extra/envsrv.json"]["servers"][0]["stacks"] == {"how": None, "why": "no py-spy binary (set AGPROF_PYSPY)"}
     assert manifest["capture"]["collectors"]["flames"]["envsrv_0"]["ok"] is False
     assert any(n.endswith("; no stacks: no py-spy binary (set AGPROF_PYSPY)") for n in check_bundle(str(tmp_path / "cap.agprof"))[1])
+
+
+def test_env_servers_on_two_hosts_with_the_same_pid(tmp_path):
+    """Two env servers with pid 100 on hosts node-a and node-b (`envsrv-<host>-<pid>` logs in one OUT), server 1
+    running trials 3-5: each gets its own sessions, sandboxes and model calls, its own cap; the hosts are indices, and
+    no host name reaches the bundle. The sandboxes lane's cap is the sum of the two."""
+    raw = str(tmp_path / "cap")
+    sbx_fixture.write(raw, servers=2, hosts=True)
+    path, manifest, _ = bundle.build_bundle(raw, str(tmp_path / "cap.agprof"))
+    assert manifest["capture"]["build_problems"] == {} and check_bundle(path)[0] == []
+    S = entries(path)["extra/envsrv.json"]["servers"]
+    summ = manifest["meta"]["summary"]["sandbox"]
+    assert [(s["name"], s["host"], s["pid"], s["trials"], s["sandboxes"]) for s in S] == [("envsrv-h0-100", 0, 100, 3, 3), ("envsrv-h1-100", 1, 100, 3, 3)]
+    assert all(s["model_calls"] > 0 for s in S) and sum(s["model_calls"] for s in S) == summ["model_calls"]
+    assert [s["caps"] for s in S] == [{"MAX_CONCURRENT_ENVS": 4}] * 2
+    assert summ["caps"] == {"MAX_CONCURRENT_ENVS": 8} and summ["caps_by"] == {"MAX_CONCURRENT_ENVS": [4, 4]}
+    assert summ["sandboxes"] == 6 and S[0]["stacks"]["samples"] == 1000
+    with zipfile.ZipFile(path) as z:
+        assert not any(b"node-a" in z.read(n) or b"node-b" in z.read(n) for n in z.namelist())
+
+
+# py-spy's raw lines of an idle uvicorn server (tests: review probes on hopper-cpu): with uvloop the wait is native, so
+# the innermost Python frame is the loop runner, which differs by Python version
+UVLOOP_310 = "thread (0x7861C96FC740): MainThread;<module> (<string>:1);run (uvicorn/main.py:632);run (uvicorn/server.py:86);asyncio_run (uvicorn/_compat.py:60) 299"
+UVLOOP_311 = ("thread (3674898): MainThread;<module> (<string>:1);run (uvicorn/main.py:643);Server.run (uvicorn/server.py:86);asyncio_run (uvicorn/_compat.py:30)"
+              ";Runner.run (asyncio/runners.py:118) 299")  # fmt: skip
+UVLOOP_PLAIN = "thread (0x1): MainThread;<module> (srv.py:9);run (asyncio/runners.py:44) 50"  # asyncio.run(...) under uvloop's policy, 3.10
+ASYNCIO_312 = ("thread (3676471): MainThread;<module> (<string>:1);run (uvicorn/main.py:643);Server.run (uvicorn/server.py:86);run (asyncio/runners.py:195)"
+               ";Runner.run (asyncio/runners.py:118);BaseEventLoop.run_until_complete (asyncio/base_events.py:678);BaseEventLoop.run_forever (asyncio/base_events.py:645)"
+               ";BaseEventLoop._run_once (asyncio/base_events.py:1961);EpollSelector.select (selectors.py:468) 298")  # fmt: skip
+BUSY_310 = "thread (0x7861C96FC740): MainThread;<module> (<string>:1);run (uvicorn/main.py:632);run (uvicorn/server.py:86);asyncio_run (uvicorn/_compat.py:60);handle (app.py:7) 1"
+WORKER = "thread (0x2): ThreadPoolExecutor-0_0;Thread._bootstrap (threading.py:1032);_worker (concurrent/futures/thread.py:89);Queue.get (queue.py:171) 5000"
+
+
+@pytest.mark.parametrize("lines,busy", [([UVLOOP_310, BUSY_310], 1), ([UVLOOP_311], 0), ([UVLOOP_PLAIN], 0), ([ASYNCIO_312], 0)],
+                         ids=["uvloop-py3.10", "uvloop-py3.11", "uvloop-asyncio-run", "asyncio-py3.12"])  # fmt: skip
+def test_an_idle_loop_is_idle_on_every_loop_and_python(tmp_path, lines, busy):
+    """An idle event loop is idle whatever runs it, and the loop's thread is found by its loop frames, not by being
+    the busiest (a pool thread with more samples is left out)."""
+    f = tmp_path / "flame.txt"
+    f.write_text("\n".join([WORKER, *(x.replace(": MainThread;", ";") for x in lines)]) + "\n")  # no thread names: py-spy may give none
+    stacks, idle = loop_flame(str(f))
+    assert sum(stacks.values()) == sum(int(x.rsplit(" ", 1)[1]) for x in lines) and not any("queue.py" in st for st in stacks)
+    assert sum(stacks.values()) - idle == busy and stacks[IDLE_FRAME] == idle
+
+
+def test_profiler_parsing_runs_off_the_loop_and_is_no_tool_call(tmp_path):
+    """off_loop runs its function in the profiler's own `agprof-io` threads, not the loop's, and the `threads` layer of
+    the rollout child records nothing of it: no tool call, no pool."""
+    auto.install(("threads",))
+    log = SpanLog(str(tmp_path / "cap"), "rollout")
+    tools._activate(log)
+    seen = []
+
+    def parse():
+        seen.append(threading.current_thread().name)
+        return 7
+
+    async def main():
+        tools.rollout_of.set(3)
+        seen.append(threading.current_thread().name)
+        assert await sandbox_stacks.off_loop(parse) == 7
+        await asyncio.get_running_loop().run_in_executor(None, time.sleep, 0)  # a user's call: recorded
+
+    try:
+        asyncio.run(main())
+    finally:
+        auto.restore()
+        log.close()
+        tools._activate(None)
+    assert seen[0] != seen[1] and seen[1].startswith("agprof-io"), seen
+    text = open(tmp_path / "cap" / "rollout.jsonl").read()
+    recs = [json.loads(x) for x in text.splitlines()]
+    names = [r["name"] for r in recs if r["k"] == "tool"]
+    assert len(names) == 1 and "sleep" in names[0] and "agprof-io" not in text, names  # the user's call only
+
+
+def test_a_cancelled_pull_finishes_its_parse_first():
+    """Cancelling a task parked in off_loop: the CancelledError reaches it only once the parse ended, so whoever
+    cancelled it (the final pull at stop) never reads state the parse is still writing."""
+    state = []
+
+    def parse():
+        time.sleep(0.4)
+        state.append("parsed")
+
+    async def main():
+        task = asyncio.ensure_future(sandbox_stacks.off_loop(parse))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return list(state)
+
+    assert asyncio.run(main()) == ["parsed"]
+
+
+def test_loop_thread_cpu_from_the_real_heartbeat(tmp_path):
+    """The env server's heartbeat with `lcpu` records: each covers its stretch of wall time with the CPU time of the
+    loop's thread; a stretch where the loop spins is near one core, one where it sleeps near zero."""
+    auto.install(("lag",))
+    log = SpanLog(str(tmp_path / "ext"), "envsrv-node-a-1")
+    tools._activate(log)
+
+    async def main():
+        hb = asyncio.ensure_future(auto.heartbeat(cpu_every=0.5))
+        await asyncio.sleep(1.2)  # idle
+        t = time.time()
+        while time.time() - t < 1.5:  # busy, yielding every 10 ms so the heartbeat still runs
+            u = time.time()
+            while time.time() - u < 0.01:
+                pass
+            await asyncio.sleep(0)
+        hb.cancel()
+
+    try:
+        asyncio.run(main())
+    finally:
+        auto.restore()
+        log.close()
+        tools._activate(None)
+    recs = [json.loads(x) for x in open(tmp_path / "ext" / "envsrv-node-a-1.jsonl")]
+    cpu = [r for r in recs if r["k"] == "lcpu"]
+    assert len(cpu) >= 4 and all(0 <= r["cpu"] <= r["t1"] - r["t0"] + 0.05 and r["t1"] - r["t0"] >= 0.5 for r in cpu), cpu
+    assert cpu[0]["cpu"] / (cpu[0]["t1"] - cpu[0]["t0"]) < 0.2 and cpu[-1]["cpu"] / (cpu[-1]["t1"] - cpu[-1]["t0"]) > 0.7, cpu

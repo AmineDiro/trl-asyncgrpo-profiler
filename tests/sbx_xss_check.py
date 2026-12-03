@@ -42,6 +42,14 @@ def poison(k, d):
         for col in ("gen_tok", "gen_st"):
             if col in d:
                 d[col] = [[PAY] * len(v) for v in d[col]]
+    elif k == "envsrv":  # the env servers: every number and name, the first stall and CPU sample of each
+        for s in d["servers"]:
+            s.update(name=PAY, key=PAY, i=PAY if s["i"] else s["i"], host=PAY, pid=PAY, caps={"MAX_CONCURRENT_ENVS": PAY, "OPENENV_HARBOR_MAX_SANDBOX_STARTS": PAY},
+                     trials=PAY, sandboxes=PAY, model_calls=PAY, span_s=PAY, lag_max_s=PAY)  # fmt: skip
+            s["lag"] = [[PAY, PAY]] + s["lag"]
+            s["cpu"] = [[PAY, 1, PAY]] + s["cpu"]
+            if s.get("stacks"):
+                s["stacks"].update(how=PAY, why=PAY, window=[PAY, PAY])
     elif k == "tools":
         for a in d["attrs"]:
             if a.get("src") == "sandbox":
@@ -58,9 +66,16 @@ with zipfile.ZipFile(src) as zi, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED)
         data = zi.read(it.filename)
         if it.filename in paths:
             data = json.dumps(poison(paths[it.filename], json.loads(data))).encode()
+        elif it.filename.startswith("flames/envsrv_"):  # an env server's loop-thread flame
+            f = json.loads(data)
+            f.update(thread=PAY, rate_hz=PAY, idle_samples=PAY, window=[PAY, PAY])
+            f["stacks"] = {PAY + k: v for k, v in f["stacks"].items()}
+            data = json.dumps(f).encode()
         elif it.filename == "manifest.json":
             m["summary"].update(steps=PAY, wall_s=PAY, sandboxes=PAY)
-            m["meta"].setdefault("summary", {}).setdefault("sandbox", {})["caps"] = {"MAX_CONCURRENT_ENVS": PAY}
+            sb = m["meta"].setdefault("summary", {}).setdefault("sandbox", {})
+            sb.update(caps={"MAX_CONCURRENT_ENVS": PAY, "OPENENV_HARBOR_MAX_SANDBOX_STARTS": PAY}, caps_by={"MAX_CONCURRENT_ENVS": [PAY, 4], "OPENENV_HARBOR_MAX_SANDBOX_STARTS": [4, PAY]},
+                      slow=[x + PAY for x in (sb.get("slow") or ["x"])])  # fmt: skip
             m["capture"] = dict(m.get("capture") or {}, hook_errors=PAY)
             data = json.dumps(m).encode()
         zo.writestr(it, data)
@@ -99,6 +114,11 @@ try:
                 for (const b of SBV.blocks || []) for (const ln of b.lines) document.querySelector('#tip').innerHTML = ln.kind === 'own' ? sbOwnTip(ln) : sbTrackTip(ln.it); } })()"""),
             ("every rollout's waterfall at phone width", """(() => { for (const r of R.sbx.ros) { if (r.id == null) continue; sbxOpen(r.id);
                 document.querySelector('#sbw').style.width = '380px'; sbxWaterfall(); } })()"""),
+            ("the env servers' lanes open, and their tips", """(() => { R.srvOpen = true; drawLanes(); for (const r of TL.rows.filter((r) => r.kind === 'envsrv'))
+                for (const t of [r.srv.lag[0]?.[0] ?? 1, 5, 50]) document.querySelector('#tip').innerHTML = srvLaneTip((c, h, b, f) => h + b + (f || ''), r, t); })()"""),
+            ("the env servers' table", "SRVV.cur = null; select('envsrv'); DRILL.tab = 'all'; renderDrill()"),
+            ("every env server's event loop and CPU stacks", """(() => { for (const s of R.srv) { srvOpen(s.i); DRILL.tab = 'loop'; renderDrill(); DRILL.tab = 'cpu:' + s.key; renderDrill(); } })()"""),
+            ("the sandboxes lane's caps, its legend, tip and chip", "drawLanes(); document.querySelector('#tip').innerHTML = sandboxLaneTip((c, t, b) => t + b, 1) + sbLaneLegend() + sbxCapNote()"),
             ("the pinned rollout's strip on the sandboxes lane and its tip", """(() => { for (const r of R.sbx.ros) { if (r.id == null) continue; TOOLS.pin = { tq: r.base, t0: r.t0, t1: r.end, ro: r.id };
                 drawLanes(); for (const it of (sbTrack(r) || { seq: [] }).seq) document.querySelector('#tip').innerHTML = sandboxLaneTip((c, t, b) => t + b, (it.t0 + it.t1) / 2); } })()"""),
         ]
