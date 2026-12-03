@@ -172,7 +172,8 @@ def test_long_runs_restart_and_keep_their_windows(log, tmp_path, monkeypatch):
     recs = records(log)
     end = [r for r in recs if r["k"] == "sbstk" and "chunks" in r][0]
     agent = sorted((r for r in recs if r["k"] == "istk" and "agent_loop" in stacks_of(log, r)), key=lambda r: r["t0"])
-    assert end["runs"] >= 4 and len(agent) >= 3, (end, agent)  # the agent lives ~5.5 s: three runs of 2 s, plus the tool's
+    # the agent is sampled for ~5 s: at least two runs of 2 s (three when the scan picks it early), plus the tool's
+    assert end["runs"] >= 3 and len(agent) >= 2, (end, agent)
     assert all(b["t0"] - a["t1"] < 0.6 for a, b in zip(agent, agent[1:]))
 
 

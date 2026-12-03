@@ -48,7 +48,7 @@ It answers: what did the agent run, in what order, which call failed, which one 
 
 ## Stacks
 
-Opt-in: `AGPROF_SANDBOX_STACKS=N` in the env server's environment samples one agent sandbox in N (by its number; verifier boxes never). Only the agent's Python processes are sampled: those started while an agent-phase exec runs (the agent and the Python tools it starts) that have lived at least 1 s, at most 4 at once per box. The box's exec server, other long-lived daemons, setup's processes (the agent install) and the verifier's are never sampled. Each sampled process gets one long-lived py-spy (`--idle --nonblocking --format chrometrace`, 20 Hz) that runs until the process exits, until `stop`, or for `AGPROF_SANDBOX_PULL_S` seconds (default 30), after which a new one starts. chrometrace stamps every stack change, so the samples are cut afterwards into windows of `AGPROF_SANDBOX_STACKS_CHUNK_S` seconds (default 2), one `istk` record each, with the process's ancestry (box pids) that ties it to the command it ran under. py-spy writes its file when its process exits, so a box that dies keeps what was sampled up to then. On the host, at most 64 py-spy processes run at once over all sandboxes of one env server (`MAX_PYSPY`); a process left out for that is counted in `capped`. `AGPROF_SANDBOX_STACKS_RATE` changes the rate. The py-spy binary is `AGPROF_PYSPY`, else `py-spy` on `PATH`, else the one next to the env server's Python (the `py-spy` wheel).
+Opt-in: `AGPROF_SANDBOX_STACKS=N` in the env server's environment samples one agent sandbox in N (by its number; verifier boxes never). Only the agent's Python processes are sampled: those started while an agent-phase exec runs (the agent and the Python tools it starts) that have lived at least 1 s, at most 4 at once per box. The box's exec server, other long-lived daemons, setup's processes (the agent install) and the verifier's are never sampled. Each sampled process gets one long-lived py-spy (`--idle --nonblocking --format chrometrace`, 10 Hz) that runs until the process exits, until `stop`, or for `AGPROF_SANDBOX_PULL_S` seconds (default 30), after which a new one starts. chrometrace stamps every stack change, so the samples are cut afterwards into windows of `AGPROF_SANDBOX_STACKS_CHUNK_S` seconds (default 2), one `istk` record each, with the process's ancestry (box pids) that ties it to the command it ran under. py-spy writes its file when its process exits, so a box that dies keeps what was sampled up to then. On the host, at most 64 py-spy processes run at once over all sandboxes of one env server (`MAX_PYSPY`); a process left out for that is counted in `capped`. `AGPROF_SANDBOX_STACKS_RATE` changes the rate. The py-spy binary is `AGPROF_PYSPY`, else `py-spy` on `PATH`, else the one next to the env server's Python (the `py-spy` wheel).
 
 | Runtime | Who runs py-spy | How | Tested |
 |---|---|---|---|
@@ -62,6 +62,51 @@ A non-Python agent (pi is Node) is never sampled, and its Python tools and the i
 What py-spy records: function names, file names shortened to the module path or base name (its default) and line numbers; the builder cuts any path left to the module path or base name. No local variables (that needs `py-spy dump --locals`), no arguments, no command lines, no environment. A file's base name can still say something about the task (`solve_parser.py`): bundles with stacks show the agent's and its tools' own file names.
 
 Measured on hopper-cpu (`tests/stacks.sbatch`, jobs 580332 and 580347; a box in its own namespaces sampled from the host): a CPU-bound loop's rate moved by -0.1 % and +0.5 % at 20 Hz and by -0.6 % and +1.1 % at 100 Hz, inside the 0.1-0.8 % two unsampled runs differ by, so no slowdown is measurable; py-spy itself used 0.5 % of a core per sampled process at 20 Hz and 2 % at 100 Hz. An agent-like process sampled for 300 s (model calls over HTTP, parsing stdlib files between calls, Python and shell tools; 75 chunks, 15,555 samples, 103 KB of raw py-spy files) added 2.7 KB compressed to the bundle (`extra/sbstacks.json`: 442 rows, 57 stacks, 58 frames). A real agent has more distinct frames (mini-swe-agent with litellm and httpx: hundreds), which is what grows; the target is 60 KB compressed per sampled rollout.
+
+## Cost of stacks
+
+Recommended: `AGPROF_SANDBOX_STACKS=1` (every agent sandbox) at the default 10 Hz. On the real GPU run below it costs nothing that shows in rollout timings. Stacks stay opt-in: on HF Sandboxes each sampled box uploads the 8 MB py-spy binary on its start path (bounded to 8 s), and the cost was measured on local Apptainer boxes only.
+
+**Where the cost came from.** The first design sampled every Python process of a box (the in-box exec server included, for the box's whole life) in 5 s py-spy runs, and the env server walked `/proc` for each sampled box 4 times a second. A bench on hopper-cpu measured each part separately: the CPU demo (`openenv harbor serve`, mini-swe-agent, the stub model, local Apptainer boxes from the unpacked noapt image), 64 rollouts, 16 boxes at a time, 16 CPUs, one variant after the other on one node, with the job cgroup's CPU and PSI and every py-spy process's CPU read every 0.5 s (`agprof-sandbox/lite/bench.sbatch`, jobs 585135 and 585280). The medians are over the driver's window:
+
+| variant (every box unless said) | rollout wall p50 | busy cores | py-spy cores | env server cores | PSI cpu some | py-spy starts | samples |
+|---|---|---|---|---|---|---|---|
+| stacks off (4 runs) | 15.50, 15.78, 15.53, 16.14 s | 9.6-10.1 | 0 | 0.21 | 0.3 % | 0 | 0 |
+| old design, 20 Hz, 5 s runs (2 runs) | 16.69, 17.38 s | 10.9-11.1 | 0.33-0.34 | 1.40 | 1.9-2.4 % | 380-388 | 48,000 |
+| (a) old, exec server and older daemons left out | 17.80 s | 10.8 | 0.21 | | 2.3 % | 189 | 16,267 |
+| (b) old, 30 s runs | 16.44 s | 11.0 | 0.34 | 1.40 | 2.2 % | 182 | 50,011 |
+| (c) old, 10 Hz | 16.56 s | 11.2 | 0.20 | 1.42 | 2.0 % | 386 | 23,554 |
+| (d) old, no `--idle` | 16.57 s | 11.2 | 0.34 | 1.34 | 1.7 % | 379 | 24,639 |
+| new design, 20 Hz | 16.09 s | 10.5 | 0.22 | 0.51 | 0.6 % | 104 | 27,617 |
+| **new design, 10 Hz (the default)** | **15.34 s** | 10.5 | 0.13 | 0.51 | 0.5 % | 108 | 13,247 |
+| new design, 1 in 4 | 15.71 s | 9.9 | 0.05 | 0.25 | 0.3 % | 31 | 7,044 |
+| old design, 1 in 4 | 15.75 s | 10.5 | 0.09 | 0.44 | 0.5 % | 101 | 11,750 |
+
+What this says, part by part:
+
+- The largest cost was the env server's own sampler threads, not py-spy: about 1.2 cores above the unsampled server, from walking `/proc` (and reading every entry's pid namespace) for each box 4 times a second. Now a box is walked once a second at most, and only while an agent-phase exec runs plus 2 s after.
+- py-spy's CPU is per sample: 0.45 ms a sample with `--idle` (about 4.5 ms a second per process at 10 Hz), plus 14 ms per py-spy start (attach, symbol load, through `nsenter`). (b) The 5 s restarts were therefore small (about 0.05 cores at 16 boxes). (d) Dropping `--idle` halves the samples but not py-spy's CPU, since it still reads every thread. `--idle` stays: without it a waiting thread has no samples, so the agent's time waiting on the model is missing from its flame and chrometrace's stamps can no longer place samples in time.
+- (a) The exec server was 2/3 of all samples (it waits in `select` for the box's whole life). On the GPU run with the old design, 62,069 of 83,715 samples were not the agent's.
+- (c) The rate halves py-spy's CPU.
+
+**The new design** (`capture/sandbox_stacks.py`): only processes started by an agent-phase exec, one long-lived chrometrace py-spy per process cut into 2 s windows afterwards, and at most one `/proc` walk a second per box during the agent window. At 10 Hz that is inside the noise of the unsampled runs on this bench.
+
+**On the GPU** (hopper-dev, one H100, 48 CPUs; Qwen3-1.7B with LoRA, `demo/run_gpu.sbatch` with `CONCURRENCY=32 VLLM_MEM=0.62 MAX_STEPS=5 PROFILE=1 PYSPY_STEPS=2:3`, the unpacked noapt image through `fast/tasks/easy-noapt-dir`). Harbor's own trial times; trainer wall from its first log line to step 5; cgroup CPU and PSI every 5 s:
+
+| run | stacks | trials | rollout wall p50 / p90 | agent phase p50 | ready p50 | trainer wall | step 1 → 5 | PSI some p50 / p90 / max |
+|---|---|---|---|---|---|---|---|---|
+| 584437 `gpu-full` | old, 1 in 4, 20 Hz (+ kernels at steps 3:4) | 172 | 10.41 / 13.10 s | 6.31 s | 2.96 s | 181.4 s | 67.6 s | 0.17 / 0.79 / 1.7 % |
+| 584692 `gpu-full-stacks` | old, every box, 20 Hz, **base image** | 167 | 51.54 / 56.47 s | 14.41 s | 33.5 s | 469.5 s | 223.0 s | 1.75 / 23.27 / 29.14 % |
+| 585331 `gpu-full-stacks-old-noapt` | old, every box, 20 Hz | 180 | 12.31 / 18.07 s | 6.34 s | 3.26 s | 183.9 s | 61.8 s | 0.27 / 0.83 / 3.52 % |
+| 585205 `gpu-full-stacks-lite-v1` | new, every box, 20 Hz (4 walks/s) | 205 | 11.95 / 15.72 s | 6.64 s | 3.10 s | 192.8 s | 87.7 s | 0.25 / 0.89 / 1.44 % |
+| 585466 `gpu-full-stacks-lite` | **new, every box, 10 Hz** | 169 | **9.88 / 13.95 s** | 6.10 s | 2.74 s | 161.5 s | 53.1 s | 0.03 / 0.29 / 0.49 % |
+NOSTACKS_ROW
+
+Job 584692 is not a measure of stacks. It ran with the default `SPLIT_DIR` (`demo/tasks/easy`, the base SIF), so every box ran `apt-get update` and the pip bootstrap of Harbor's exec server, and agent install was not baked in. That is the 11-25 s start and install it showed. With the same unpacked image as 584437 (585331), sampling every box the old way cost +18 % rollout wall p50 (+38 % p90). The new design at 10 Hz came in at 9.88 s, -5 % against 584437 sampling one box in four, with all 169 agent sandboxes holding flames of the agent process (14,692 samples, 85 per sandbox p50, `extra/sbstacks.json` 38 KB compressed). Between two runs of one configuration the rollout wall moves by about ±10 % on this node (other users' jobs share it, and how many rollouts finish in 5 steps varies), so read differences under that as noise.
+
+**Choosing N and the rate.** Use N=1 at 10 Hz. Raise the rate to 20 Hz only for a few sandboxes (N=4 or more): with every box sampled it cost +2.5 % rollout wall on the CPU bench (16 boxes), and the windows are 2 s anyway. Each sampled agent process costs about 4.5 ms of CPU a second at 10 Hz, plus 14 ms once; 32 at once is about 0.15 cores, plus the env server's walks (about 0.3 cores at 16 boxes). Python tools that live under 1 s are never sampled. In the GPU run, none of the `python3` tool calls was sampled.
+
+**The warning.** The builder computes `meta.summary.sandbox.stacks_cost` from what the bundle already has: the most sampled sandboxes alive at once (their up → stop overlap), py-spy runs (`runs` from `sbstk`, or the chunk count in captures from before long-lived runs) and samples. Sampling's CPU on the env server's node is estimated as runs × 14 ms + samples × 0.45 ms, plus, for old captures, 0.075 cores per sampled box alive (their `/proc` walks). With 1 sandbox in N > 1, it also compares the sampled sandboxes' agent phase p50 with the unsampled ones'. `agprof check` (a `WARNING` line) and the viewer (All rollouts) show the warning when 8 or more sampled sandboxes were alive at once and the estimate is 0.5 cores or more, or the sampled agent phase was 5 % slower. Rebuilt with this builder, 584692 reads "stacks sampled in 190 sandboxes at 20 Hz with up to 32 sampled at once: sampling used about 1.4 cores of the env server's node while they ran (1,575 py-spy runs, 255,096 samples); rollout timings include that load". 585331 reads the same with 1.3 cores. The new-design run (0.08 cores) and 584437 get no warning.
 
 ## Levels
 
