@@ -89,6 +89,7 @@ def test_trl_subclass_is_profiled(tmp_path):
     out, r = run_script(tmp_path, SFT)
     assert r.returncode == 0
     assert "agprof: profiling SFTTrainer.train() into" in r.stderr
+    assert "is off" not in r.stderr and "rollout loop" not in r.stderr  # the AsyncGRPO-only hooks are off quietly
     check_capture(out, 4)
 
 

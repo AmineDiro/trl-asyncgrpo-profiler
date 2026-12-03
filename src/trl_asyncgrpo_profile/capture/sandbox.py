@@ -227,7 +227,7 @@ def _on_import(name, module):
             st.status[comp] = "ok"
         except Exception as e:  # noqa: BLE001
             st.status[comp] = f"off: {e!r}"
-    # Harbor itself runs only in an env server; a trainer under `agprof exec --out` imports `harbor_env` (the client)
+    # Harbor itself runs only in an OpenEnv server; a trainer under `agprof exec --out` imports `harbor_env` (the client)
     if st.out is not None and name.startswith("harbor."):
         try:
             _open_server_log(st)

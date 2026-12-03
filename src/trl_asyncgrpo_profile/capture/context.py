@@ -161,11 +161,15 @@ def profile(trainer, out, *, vllm_url=None, pyspy=None, kernels=None, cuda_sync=
                         vllm_url=vllm_url or getattr(trainer.args, "vllm_server_base_url", None))
 
     status = probe(trainer, TRAINER_NAMES)
+    # Another Trainer (SFT, plain transformers) has no rollout queue, weight sync or rollout loop: those hooks are off
+    # with no warning
+    agt = sys.modules.get("trl.trainer.async_grpo_trainer")
+    is_async = agt is not None and isinstance(trainer, agt.AsyncGRPOTrainer)
     wt = getattr(trainer, "weight_transfer", None)
     for hook, method in WEIGHT_TRANSFER_NAMES.items():
         status[hook] = "off: no weight transfer on this rank" if wt is None else "ok" if hasattr(wt, method) else f"missing: weight_transfer.{method}"
     for hook, state in status.items():
-        if state.startswith("missing"):
+        if state.startswith("missing") and is_async:
             logger.warning(f"trl-asyncgrpo-profile: hook '{hook}' is off ({state})")
 
     allow_ptrace()
@@ -185,7 +189,8 @@ def profile(trainer, out, *, vllm_url=None, pyspy=None, kernels=None, cuda_sync=
                 status["rollout_loop"] = "ok"
             else:
                 status["rollout_loop"] = "missing: rollout_worker._loop_cls"
-                logger.warning("trl-asyncgrpo-profile: the rollout loop is not profiled (rollout_worker._loop_cls not found)")
+                if is_async:
+                    logger.warning("trl-asyncgrpo-profile: the rollout loop is not profiled (rollout_worker._loop_cls not found)")
             vllm_url = cfg.vllm_url
             with open(os.path.join(out, "capture.json"), "w") as f:
                 meta = {**(meta or {}), "tool_frames": [*DEFAULT_TOOL_FRAMES, *(tool_frames or [])]}
