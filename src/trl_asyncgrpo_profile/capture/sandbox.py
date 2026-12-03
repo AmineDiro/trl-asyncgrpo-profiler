@@ -99,6 +99,7 @@ class _State:
         self.trials = {}  # trial hash -> {"agent": name, "installed": bool} (WP2b decides on env injection with it)
         self.loops = set()  # event loops with a lag heartbeat (env server)
         self.t_trial0 = None  # when the first trial began (env server): the fixed py-spy window counts from it
+        self.loop_thread = None  # the name of the thread whose event loop runs the sandbox calls (env server)
         self.finder = None
         self.lock = threading.Lock()
 
@@ -390,7 +391,7 @@ def _server_stacks(st, log, stop):
         t0 = time.time()
         with open(path + ".log", "wb") as err:  # a file, not a pipe: py-spy never blocks on a full pipe
             p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err, start_new_session=True)
-        log.rec("srvstk", t=t0, on=True, how=how, rate=SRV_PYSPY_RATE)
+        log.rec("srvstk", t=t0, on=True, how=how, rate=SRV_PYSPY_RATE, thread=st.loop_thread)
         end = t0 + dur + 5
         while p.poll() is None:
             if stop.wait(0.5) or (how == "trainer" and (new("pyspy_stop") or new("stop"))) or time.time() > end:
@@ -408,7 +409,7 @@ def _server_stacks(st, log, stop):
                 with open(path + ".log", errors="replace") as f:
                     tail = f.read().strip().splitlines()[-1:]
             why = ("py-spy: " + tail[0][:160]) if tail else f"py-spy wrote nothing (rc={p.returncode})"
-        log.rec("srvstk", t=t1, how=how, t0=t0, t1=t1, rate=SRV_PYSPY_RATE, rc=p.returncode, file=None if why else name, why=why)
+        log.rec("srvstk", t=t1, how=how, t0=t0, t1=t1, rate=SRV_PYSPY_RATE, rc=p.returncode, file=None if why else name, why=why, thread=st.loop_thread)
     except Exception as e:  # noqa: BLE001
         log.rec("srvstk", t=time.time(), on=False, why=f"failed: {type(e).__name__}")
 
@@ -422,6 +423,8 @@ def _heartbeat(st):
         if loop in st.loops:
             return
         st.loops.add(loop)
+        if st.loop_thread is None:  # its flame is this thread's (the server can run other loops, a capture proxy's)
+            st.loop_thread = threading.current_thread().name
     # in an empty context: it belongs to no trial. With the loop thread's CPU time once a second (`lcpu` records)
     contextvars.Context().run(asyncio.ensure_future, auto.heartbeat(cpu_every=1.0))
 

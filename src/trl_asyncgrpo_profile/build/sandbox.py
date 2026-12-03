@@ -430,10 +430,11 @@ IDLE_FRAME = "event loop idle (waiting for I/O)"
 NO_PY_FRAME = "(no Python frame)"  # a sample of the loop's thread outside Python code (py-spy saw no frame)
 
 
-def loop_flame(path):
+def loop_flame(path, thread=None):
     """({stack: samples}, idle samples) of the event loop's thread in one env server's py-spy raw file (`--idle
-    --threads`): the thread with the most samples under a loop runner or `_run_once`, with an idle sample's stack
-    replaced by IDLE_FRAME."""
+    --threads`), with an idle sample's stack replaced by IDLE_FRAME. The loop's thread is `thread` (its name, from the
+    `srvstk` record) when py-spy names it, else MainThread when it runs a loop, else the thread with the most samples
+    under a loop runner or `_run_once` (a server can run several loops: its capture proxy's in a thread)."""
     by = collections.defaultdict(collections.Counter)
     try:
         with open(path, errors="replace") as f:
@@ -450,7 +451,7 @@ def loop_flame(path):
     loop = {name: sum(n for st, n in c.items() if _on_loop(st.split(";"))) for name, c in by.items()}
     if not any(loop.values()):
         return {}, 0
-    main = by[max(loop, key=loop.get)]
+    main = by[thread if loop.get(thread) else "MainThread" if loop.get("MainThread") else max(loop, key=loop.get)]
     out, idle = collections.Counter(), 0
     for st, n in main.items():
         if _idle(st.split(";")):
@@ -490,11 +491,12 @@ def build_envsrv(m, T0, END):
         flame = os.path.join(m.raw, "ext", f"flame_{name}.txt")
         if done is None and began is not None and os.path.isfile(flame):
             # the server was killed before its end record; py-spy, in a session of its own, still wrote its file
-            done = {"how": began.get("how"), "t0": began["t"], "t1": os.path.getmtime(flame), "rate": began.get("rate"), "file": f"flame_{name}.txt"}
+            done = {"how": began.get("how"), "t0": began["t"], "t1": os.path.getmtime(flame), "rate": began.get("rate"), "file": f"flame_{name}.txt",
+                    "thread": began.get("thread")}  # fmt: skip
         if done is not None and done.get("file"):
             d = os.path.join(m.raw, "ext")
             path = os.path.normpath(os.path.join(d, str(done["file"])))
-            stacks, idle = loop_flame(path) if path.startswith(os.path.normpath(d) + os.sep) else ({}, 0)
+            stacks, idle = loop_flame(path, done.get("thread")) if path.startswith(os.path.normpath(d) + os.sep) else ({}, 0)
             total = sum(stacks.values())
             if total:
                 # every stack: the loop runs many short ones, which the vLLM flames' 0.2 % cut would drop by a quarter

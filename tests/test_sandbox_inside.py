@@ -577,3 +577,13 @@ def test_loop_thread_cpu_from_the_real_heartbeat(tmp_path):
     cpu = [r for r in recs if r["k"] == "lcpu"]
     assert len(cpu) >= 4 and all(0 <= r["cpu"] <= r["t1"] - r["t0"] + 0.05 and r["t1"] - r["t0"] >= 0.5 for r in cpu), cpu
     assert cpu[0]["cpu"] / (cpu[0]["t1"] - cpu[0]["t0"]) < 0.2 and cpu[-1]["cpu"] / (cpu[-1]["t1"] - cpu[-1]["t0"]) > 0.7, cpu
+
+
+def test_the_loop_thread_is_the_one_that_runs_the_sandbox_calls(tmp_path):
+    """A server with two event loops (its own in MainThread, its capture proxy's in a thread, idler and with more
+    samples): the flame is MainThread's, or the thread `srvstk` names."""
+    f = tmp_path / "flame.txt"
+    f.write_text("\n".join([UVLOOP_311.replace(" 299", " 80"), BUSY_310.replace(" 1", " 20").replace("asyncio_run (uvicorn/_compat.py:60)", "Runner.run (asyncio/runners.py:118)"),
+                             UVLOOP_311.replace("MainThread", "Thread-1 (run)").replace("thread (3674898)", "thread (3674899)").replace(" 299", " 150")]) + "\n")  # fmt: skip
+    assert loop_flame(str(f)) == ({IDLE_FRAME: 80, "<module> (<string>:1);run (uvicorn/main.py:632);run (uvicorn/server.py:86);Runner.run (asyncio/runners.py:118);handle (app.py:7)": 20}, 80)
+    assert loop_flame(str(f), "Thread-1 (run)") == ({IDLE_FRAME: 150}, 150)

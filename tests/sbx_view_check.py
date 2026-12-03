@@ -171,6 +171,9 @@ def envsrv_check(page, sfx):
         need(seen == list(range(n)) + [0], f"next › goes through every server in the table's order and round ({seen})")
         page.locator("#d-pane .srv-prev").click(); page.wait_for_timeout(300)
         need(page.evaluate("SRVV.cur") == n - 1, "‹ previous goes back round to the last server")
+        page.locator("#d-pane .srv-back").click(); page.wait_for_timeout(300)
+        back = page.evaluate("({cur: SRVV.cur, tab: DRILL.tab, rows: document.querySelectorAll('#d-pane tr[data-srv]').length})")
+        need(back == {"cur": None, "tab": "all", "rows": n}, f"← All env servers lands on the table ({back})")
         if args.envsrv_stacks:  # previous / next from CPU stacks: the same tab on a server that has stacks, else its event loop
             page.evaluate("srvOpen(0)"); page.wait_for_timeout(300)
             page.locator('#d-tabs button[data-k="cpu:envsrv_0"]').click(); page.wait_for_timeout(400)
@@ -187,9 +190,6 @@ def envsrv_check(page, sfx):
             page.evaluate("SRVV.cur = null; select('envsrv'); DRILL.tab = 'all'; renderDrill()"); page.wait_for_timeout(300)
             cells = page.evaluate("[...document.querySelectorAll('#d-pane tr[data-srv] td:first-child')].map((t) => t.innerText)")
             need(all("host " in c and "pid " in c for c in cells) or all("host " not in c for c in cells), f"the table names each server by host index and pid ({cells})")
-        page.locator("#d-pane .srv-back").click(); page.wait_for_timeout(300)
-        back = page.evaluate("({cur: SRVV.cur, tab: DRILL.tab, rows: document.querySelectorAll('#d-pane tr[data-srv]').length})")
-        need(back == {"cur": None, "tab": "all", "rows": n}, f"← All env servers lands on the table ({back})")
     if page.evaluate("!!(R.sbx && R.sbx.ros.length)"):
         page.evaluate("sbxShow('all', false)"); page.wait_for_timeout(400)
         line = page.locator("#d-pane .sbx-srv").first
