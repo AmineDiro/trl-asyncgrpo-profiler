@@ -1,6 +1,6 @@
 # Sandboxes: a case study
 
-One setup worked through with the profiler: TRL's AsyncGRPO with the OpenEnv server (`openenv harbor serve`, the process that runs the Harbor sandboxes and the capture proxy), Harbor 0.25 on local Apptainer boxes, and mini-swe-agent in each box. It covers two things: making sandboxes start fast, and how the cost of stacks inside the boxes was brought down. The general reference is [SANDBOX.md](SANDBOX.md).
+One setup worked through with the profiler: TRL's AsyncGRPO with the OpenEnv server (`openenv harbor serve`), Harbor 0.25 on local Apptainer boxes, and mini-swe-agent in each box. It covers two things: making sandboxes start fast, and how the cost of stacks inside the boxes was brought down. The general reference is [SANDBOX.md](SANDBOX.md).
 
 GPU runs: Qwen3-1.7B with LoRA on one H100, small Harbor tasks. CPU benches: the same server and agent with a stub model in place of vLLM.
 

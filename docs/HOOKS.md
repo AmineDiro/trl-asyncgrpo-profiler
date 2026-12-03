@@ -83,7 +83,7 @@ Names as of TRL main at `39a92dee8`. "Private" means the name starts with an und
 | `forward` | wrap `trainer.compute_loss` | no |
 | `backward` | wrap `trainer.accelerator.backward` | no |
 | `clip` | wrap `trainer._clip_grad_norm` | yes |
-| `sync_pause`, `sync_transfer`, `sync_resume` | wrap `pause`, `send_weights`, `resume` on `trainer.weight_transfer` | no |
+| `sync_pause`, `sync_transfer`, `sync_resume` | wrap `pause`, `send_weights`, `resume` on `trainer.weight_transfer`. With adapter-only LoRA sync rank 0 has no `weight_transfer`: these three are off (`off: no weight transfer`) and the `sync` span is the whole sync. | no |
 | `sync`, `sync_gather` | wrap `trainer._sync_weight` and `trainer._streaming_iter` | yes |
 | logged metrics | wrap `trainer.log` | no |
 | GPU kernels | start `torch.profiler` in the `get_batch_samples` wrap of the first step, stop it in `on_step_end` of the last | no |
@@ -103,11 +103,13 @@ Names as of TRL main at `39a92dee8`. "Private" means the name starts with an und
 
 | What is recorded | How | Needs |
 |---|---|---|
-| GPU telemetry | NVML | nothing |
+| GPU telemetry | NVML: the GPUs of the trainer's job only (see below) | nothing |
 | process CPU and memory | psutil; trainer ranks and the rollout child are named from the pid files their span logs write, vLLM's processes from their process titles (`VLLM::APIServer_0`, `VLLM::EngineCore_DP0`) when they sit under the `vllm serve` launcher whose `--port` matches the URL | same node, same user |
 | vLLM load | `GET /metrics` | reachable URL |
 | health probe | `GET /health` on a new connection every 0.5 s | reachable URL |
 | CPU stacks | `py-spy record` on trainer rank 0, the child, API server 0, engine 0; started when the trainer reaches the first step of the window, stopped with SIGINT at the last (10 minutes at most) | permission to attach, see below |
+
+**vLLM in a job of its own.** The sidecar samples the GPUs NVML shows the trainer's job, and under Slurm that is only the job's own GPUs, numbered from 0. A vLLM started in another job (on another GPU of the node, or on another node) is not on that list. Start it with `agprof exec --out DIR`, DIR being the trainer's capture directory on a shared filesystem: a sampler then logs the vLLM job's GPUs to `DIR/ext/gpu-<host>-<pid>.jsonl` until the command exits. The builder keys GPUs by UUID, so each physical GPU is one lane however many jobs saw it, and when the GPUs come from several jobs each lane is named after what runs on it: `trainer r0 GPU`, `vLLM 0 GPU`, with `· h1` when they are on different hosts (hosts are numbered, never named, in a bundle).
 
 ## py-spy and permissions
 
@@ -122,8 +124,6 @@ agprof exec -- vllm serve deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B --port 8000 
 `agprof exec` only prepends a directory with a `sitecustomize.py` to `PYTHONPATH` and execs the command. That file makes the same `prctl` call in every Python process of the server (API servers and engines), re-applies it after a fork, and then loads the user's own `sitecustomize` if there is one.
 
 Without `agprof exec`, everything else still works and the vLLM flames show "not captured: no permission to attach". When vLLM runs on another host only `/metrics` and the health probe are captured, plus its GPU with `--out`.
-
-**vLLM in a job of its own.** The sidecar samples the GPUs NVML shows the trainer's job, and under Slurm that is only the job's own GPUs, numbered from 0. A vLLM started in another job (on another GPU of the node, or on another node) is not on that list. Start it with `agprof exec --out DIR`, DIR being the trainer's capture directory on a shared filesystem: a sampler then logs the vLLM job's GPUs to `DIR/ext/gpu-<host>-<pid>.jsonl` until the command exits. The builder keys GPUs by UUID, so each physical GPU is one lane however many jobs saw it, and when the GPUs come from several jobs each lane is named after what runs on it: `trainer r0 GPU`, `vLLM 0 GPU`, with `· h1` when they are on different hosts (hosts are numbered, never named, in a bundle).
 
 ## Automatic capture in the rollout child
 
@@ -143,7 +143,7 @@ Without `agprof exec`, everything else still works and the vLLM flames show "not
 | `subprocess` | off | `asyncio.create_subprocess_exec/shell` (the attributes of the `asyncio` package) | one tool record per subprocess, from just before it is started until it exits, with its return code |
 | `tasks` | off | a sampler task started in `setup()` (Python 3.12 or newer: it reads `Task.get_context`) | one `tasks` record a second: for every asyncio task that belongs to a running rollout, `generating` when it is inside a generation request, else the innermost frame of its coroutine chain that is not library code (standard library, installed packages), as `Board.idle (team.py:207)`. It sees what no patch can: a task parked on a future, an event, a sleep, or the result of another task. It sees nothing shorter than its period and nothing that runs without awaiting. |
 | `wrap` | off | the loop's `reward_funcs` list and `environment_factories` (each environment's `reset` and `get_reward`) | one tool record per call |
-| `sandbox` | on | when imported: Harbor's environment factory and `Trial.run`, `huggingface_hub.Sandbox.run`, `HarborSession.wait_for_completion`; in the OpenEnv server (`openenv harbor serve`, the process that runs the Harbor sandboxes and the capture proxy) under `agprof exec --out`, also the capture proxy's model calls | sandbox phases, sandbox life, trial events, model calls, the rollout-to-trial join ([SANDBOX.md](SANDBOX.md)) |
+| `sandbox` | on | when imported: Harbor's environment factory and `Trial.run`, `huggingface_hub.Sandbox.run`, `HarborSession.wait_for_completion`; in the OpenEnv server under `agprof exec --out`, also the capture proxy's model calls | sandbox phases, sandbox life, trial events, model calls, the rollout-to-trial join ([SANDBOX.md](SANDBOX.md)) |
 
 The patches are installed at the top of the profiled loop's `__init__`, before TRL builds its own semaphores and sessions, and removed when the loop stops or fails to build. `auto.restore()` puts back every attribute that is still the one it installed; one that another library replaced in the meantime is left alone and counted (`not_restored`). The `wrap` layer changes objects, not attributes: the wrapped reward functions and environment methods stay in place and pass straight through once the capture has ended.
 
@@ -188,6 +188,24 @@ Cost per call: `tests/test_auto.py::test_overhead_per_call` prints it. On a CPU 
 
 A thread-pool call that holds no semaphore permit gets its executor as its pool, named `thread pool <thread name prefix> (<max_workers> threads)`, so each executor is a pool of its own. Not done: TRL's own tool pool (stock tool calls are recorded by the tool wrapper, which does not name the pool). The task sampler writes counts per place and one wait per stretch a task stayed parked at one place, with its rollout and task index.
 
+### Event-loop stalls
+
+The `lag` heartbeat runs a watchdog thread per event loop (`capture/stalls.py`), in the rollout worker and in each OpenEnv server. Before each 0.1 s sleep the heartbeat tells the watchdog when it should wake. The watchdog sleeps until then and reads the loop thread's `/proc/self/task/<tid>/schedstat` (ns on CPU, ns runnable but waiting for a core) and the process's CPU time. If the heartbeat is still asleep 50 ms later, the loop is stalled: every 20 ms until the heartbeat wakes, the watchdog takes the loop thread's Python stack (`sys._current_frames()`) and the loop's running task (asyncio's own table of current tasks, which uvloop fills too). The heartbeat reads the counters again when it wakes.
+
+The watchdog needs the GIL, so a stall where C code or another thread holds it gets few samples or none. For those, every stall also gets one snapshot of every thread taken from outside the process. The first watchdog of a process starts a companion process (`capture/stalls.py` run with `python -I -S`: standard library only, it starts in tens of milliseconds). The heartbeat writes its beat number and `due` time into a 24-byte shared mmap before each sleep: a memory store, no syscall, nothing that lets go of the GIL. The companion polls it every 10 ms. When the heartbeat is 50 ms late it runs `py-spy dump --pid <process> --nonblocking`, at most once per beat and once every 0.5 s, and appends the output to `<lane>.<pid>.<n>.pyspy` next to the log. py-spy reads the process's memory without stopping it: a stack can come out garbled, but the process cannot crash. It also marks the thread that holds the GIL (`active+gil`). The process must allow the companion to ptrace it under Yama's `ptrace_scope=1`; the watchdog calls `prctl(PR_SET_PTRACER)` as the rest of the capture does. With no py-spy (`AGPROF_PYSPY`, `PATH`, or next to the Python), or in a second loop of the same process (an OpenEnv server's capture proxy), there are no dumps; `stall_dumps` in the capture's layer status says which.
+
+One `stall` record per stall; its fields are in [FORMAT.md](FORMAT.md#stall-records).
+
+Nothing in the loop is patched, so the same code works on asyncio and uvloop. asyncio's debug mode (`loop.slow_callback_duration`) names a slow handle only after it returns, captures a stack on every handle and future it creates, and uvloop's handles cannot be wrapped from Python, so it is not used.
+
+The builder (`build/stalls.py`) adds to each stall its `dump` (every thread with py-spy's status, the loop thread first), `pd` (seconds from the stall's start to py-spy's start, and how long py-spy took), and `gil` / `gst` (the thread py-spy saw holding the GIL, when it isn't the loop thread, and its stack). The viewer's stall view shows the dump, names the GIL holder, and "Blocked time by function" counts a stall with another thread holding the GIL under `[thread] its innermost frame`; a stall with no sample, under the loop thread's frame in the dump.
+
+Late wake-ups are kept per beat until the watchdog writes their record, so a watchdog that was short of the GIL while several stalls went by still writes one record for each (without samples), and those still pending when the heartbeat stops are written before the watchdog exits.
+
+Limits. The watchdog needs the GIL. While C code holds the GIL (in the loop thread or in another thread), it samples only once the GIL is let go, and a stall it never got to run in has `n` 0 and its window starts at the heartbeat's sleep instead of the stall's start (so `win` also covers up to 0.1 s before the stall). A GIL held by another thread shows as the loop thread off CPU with `oth` near the stall's length. Without schedstat (not Linux), `win`, `cpu` and `rq` are missing.
+
+Cost (`tests/test_stalls.py`, CPU nodes, Python 3.10 and 3.12, asyncio and uvloop): on an idle loop the watchdog uses about 1 ms of CPU a second and the loop thread 1 to 2 ms with the heartbeat. A loop running 40 µs callbacks ran 0.2 % to 1.5 % fewer of them. The py-spy companion uses 3.3 ms of CPU a second for its poll and nothing in the profiled process; a dump starts 51 to 58 ms into a stall and takes 30 to 52 ms.
+
 ## When TRL changes
 
 The hooks reach into private names, so they will break. The design makes that visible and limited:
@@ -200,38 +218,3 @@ The hooks reach into private names, so they will break. The design makes that vi
 ### What would make this stable (later, in TRL)
 
 Not part of this library. Listed so the dependency is known. The rollout loop already reports `rollout/backpressure_s` and `rollout/score_block_s` through `_push_metrics`; if the gauges the loop keeps for its own gate (`_concurrency`, `_rollouts_unqueued`, `_produced_tokens`, the token allowance) were reported the same way, the gauge thread would need no private attribute. Request timing uses `generate_one_turn`, which is already a documented override point.
-
-## Event-loop stalls
-
-The `lag` heartbeat runs a watchdog thread per event loop (`capture/stalls.py`), in the rollout worker and in each OpenEnv server. Before each 0.1 s sleep the heartbeat tells the watchdog when it should wake. The watchdog sleeps until then and reads the loop thread's `/proc/self/task/<tid>/schedstat` (ns on CPU, ns runnable but waiting for a core) and the process's CPU time. If the heartbeat is still asleep 50 ms later, the loop is stalled: every 20 ms until the heartbeat wakes, the watchdog takes the loop thread's Python stack (`sys._current_frames()`) and the loop's running task (asyncio's own table of current tasks, which uvloop fills too). The heartbeat reads the counters again when it wakes.
-
-The watchdog needs the GIL, so a stall where C code or another thread holds it gets few samples or none. For those, every stall also gets one snapshot of every thread taken from outside the process. The first watchdog of a process starts a companion process (`capture/stalls.py` run with `python -I -S`: standard library only, it starts in tens of milliseconds). The heartbeat writes its beat number and `due` time into a 24-byte shared mmap before each sleep: a memory store, no syscall, nothing that lets go of the GIL. The companion polls it every 10 ms. When the heartbeat is 50 ms late it runs `py-spy dump --pid <process> --nonblocking`, at most once per beat and once every 0.5 s, and appends the output to `<lane>.<pid>.<n>.pyspy` next to the log. py-spy reads the process's memory without stopping it: a stack can come out garbled, but the process cannot crash. It also marks the thread that holds the GIL (`active+gil`). The process must allow the companion to ptrace it under Yama's `ptrace_scope=1`; the watchdog calls `prctl(PR_SET_PTRACER)` as the rest of the capture does. With no py-spy (`AGPROF_PYSPY`, `PATH`, or next to the Python), or in a second loop of the same process (an OpenEnv server's capture proxy), there are no dumps; `stall_dumps` in the capture's layer status says which.
-
-An earlier design used `faulthandler.dump_traceback_later`, whose C thread walks every thread's frames without the GIL. Under threads that push and pop frames it crashed the process: every stress run on Python 3.10, and on 3.12 once it dumped often enough. It was dropped.
-
-One `stall` record per stall:
-
-| field | what |
-|---|---|
-| `t0`, `t1` | the stall, as in its `lag` record |
-| `loop` | `asyncio` or `uvloop` |
-| `win`, `cpu`, `rq` | the window the counters cover, and the loop thread's seconds on a CPU and waiting for a core in it; the rest of `win` is off CPU (sleep, blocking I/O, the GIL or a lock) |
-| `oth` | CPU seconds the process's other threads used in the window |
-| `busy` | [thread name, seconds on CPU] of the busiest other thread, from the first sample to the end |
-| `n`, `stacks` | samples, and [stack, b, f, samples] per distinct stack: frames `name (path:line)` root to leaf, `;`-separated; `b` how many outer frames are the loop's own (the frames the heartbeat runs under), so the running callback is the rest; `f` the index of the callback's innermost frame outside the standard library and this package (-1: none) |
-| `tasks` | [label, samples]: the running task's name and its coroutine chain, outermost first (`Task-12: Trial.run > Env.exec`), or `no task` for a plain callback |
-| `spy` | [py-spy file, beat]: where the companion's dump of this stall is, if it took one |
-| `lt` | the loop thread as [native id, Python ident]: py-spy prints one or the other |
-| `gc` | the garbage collector's collections per generation, from the last `due` the watchdog reached on time to the record |
-
-Nothing in the loop is patched, so the same code works on asyncio and uvloop. asyncio's debug mode (`loop.slow_callback_duration`) names a slow handle only after it returns, captures a stack on every handle and future it creates, and uvloop's handles cannot be wrapped from Python, so it is not used.
-
-The builder (`build/stalls.py`) adds to each stall its `dump` (every thread with py-spy's status, the loop thread first), `pd` (seconds from the stall's start to py-spy's start, and how long py-spy took), and `gil` / `gst` (the thread py-spy saw holding the GIL, when it isn't the loop thread, and its stack). The viewer's stall view shows the dump, names the GIL holder, and "Blocked time by function" counts a stall with another thread holding the GIL under `[thread] its innermost frame`; a stall with no sample, under the loop thread's frame in the dump.
-
-Late wake-ups are kept per beat until the watchdog writes their record, so a watchdog that was short of the GIL while several stalls went by still writes one record for each (without samples), and those still pending when the heartbeat stops are written before the watchdog exits.
-
-Limits. The watchdog needs the GIL. While C code holds the GIL (in the loop thread or in another thread), it samples only once the GIL is let go, and a stall it never got to run in has `n` 0 and its window starts at the heartbeat's sleep instead of the stall's start (so `win` also covers up to 0.1 s before the stall). A GIL held by another thread shows as the loop thread off CPU with `oth` near the stall's length. Without schedstat (not Linux), `win`, `cpu` and `rq` are missing.
-
-Cost, from `tests/test_stalls.py::test_overhead_with_no_stall` on hopper-cpu nodes over four runs (Python 3.12.12 and 3.10.19): on an idle loop the watchdog thread uses 0.7 to 1.2 ms of CPU a second (about 0.1 % of a core), and the loop thread 1.1 to 1.7 ms a second with the heartbeat included. A loop running 40 µs CPU-bound callbacks ran 0.2 % to 1.5 % fewer of them a second with the heartbeat and its watchdog than without (13,915 against 13,723 a second in one 3.12 run). During a stall the watchdog's samples take the GIL from the loop thread for well under a millisecond each, 50 times a second.
-
-The py-spy companion, from the same test and `test_a_sleeping_callback_is_off_cpu_and_named` (hopper-cpu, Python 3.12.12 and 3.10.19, asyncio and uvloop): 3.3 ms of CPU a second while nothing stalls (its 10 ms poll), and nothing more in the profiled process (one memory store per beat). A dump starts 51 to 58 ms after the stall begins (the 50 ms threshold plus the poll) and takes 30 to 52 ms; py-spy's own CPU is spent outside the process.

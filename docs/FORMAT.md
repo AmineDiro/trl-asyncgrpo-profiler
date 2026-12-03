@@ -14,7 +14,9 @@ profiles/qwen-4gpu/
   trainer_r0.jsonl        one file per process, append only (plus a .pid file each, used to name processes)
   trainer_r1.jsonl
   rollout.jsonl
-  ext/envsrv-<pid>.jsonl  an OpenEnv server under `agprof exec --out`: sandboxes, trials, model calls, and what its
+  <lane>.<pid>.<n>.pyspy  py-spy dumps of event-loop stalls, appended by each process's companion (an OpenEnv
+                          server's go under ext/)
+  ext/envsrv-<host>-<pid>.jsonl  an OpenEnv server under `agprof exec --out`: sandboxes, trials, model calls, and what its
                           sandboxes' in-box kit read back (commands, processes, clock brackets) (docs/SANDBOX.md)
   ext/gpu-<host>-<pid>.jsonl  any command under `agprof exec --out` on a GPU host: its job's GPUs (UUID, NVML
                           samples, pids), for a vLLM in a job of its own whose GPU the trainer's sidecar cannot see
@@ -40,7 +42,8 @@ Rules:
   - `tool_limit`: `pool`, `n`: the size of a pool, written when a call first uses it (`auto: true`) or by `set_tool_limit`.
   - `wait`: one wait of 5 ms or more inside a rollout: `what` (`Semaphore`, `Lock`, `Condition`, `Queue.get`, `Queue.put`), `site`, `n` (initial permits), `t0`, `t1`, `waiters`, `ro`, `g`, `turn`.
   - `lag`: `t0`, `t1`: the event loop was blocked for this long.
-  - The log of the OpenEnv server (`openenv harbor serve`, the process that runs the Harbor sandboxes and the capture proxy), `ext/envsrv-<pid>.jsonl` (docs/SANDBOX.md), has `lag` too, `lcpu` (`t0`, `t1`, `cpu`: CPU seconds of the loop's thread, once a second) and `srvstk` (its own py-spy run).
+  - `stall`: the same stall as a `lag`, from the heartbeat's watchdog thread: the loop thread's stacks and running task during the stall and how the thread spent it. Fields in [Stall records](#stall-records).
+  - The log of the OpenEnv server ([SANDBOX.md](SANDBOX.md#the-openenv-server)), `ext/envsrv-<host>-<pid>.jsonl`, has `lag` and `stall` too, `lcpu` (`t0`, `t1`, `cpu`: CPU seconds of the loop's thread, once a second) and `srvstk` (its own py-spy run).
   - `auto`: every 2 s, the automatic capture's layer status and counters (`records`, `dropped_rate_cap`, `dropped_global_cap`, `skipped_under_manual_span`, `skipped_trl_tool`, `hook_errors`, `not_restored`, ...) and `cost_s`, the time spent in its hooks. The builder keeps the last one.
   - `http_err`: one failed attempt inside TRL's `_retry`.
 - Writers buffer and flush at least every 2 s. A crash loses at most the last 2 s of one process.
@@ -49,6 +52,21 @@ Rules:
 - Not built yet: rotation for long runs (close a file and open `rollout.0003.jsonl` every 64 MB, compress closed files). Today each process writes one file for the whole run.
 
 Measured on one 60-step run (4 GPUs, about 5,400 requests, 11 minutes): the trainer log grows about 25 KB per step, the rollout log 28 KB per step, telemetry 7 KB per second. The torch.profiler trace of two steps is 25 MB and is the largest file by far. It is read by the builder and not copied into the bundle.
+
+### Stall records
+
+| field | what |
+|---|---|
+| `t0`, `t1` | the stall, as in its `lag` record |
+| `loop` | `asyncio` or `uvloop` |
+| `win`, `cpu`, `rq` | the window the counters cover, and the loop thread's seconds on a CPU and waiting for a core in it; the rest of `win` is off CPU (sleep, blocking I/O, the GIL or a lock) |
+| `oth` | CPU seconds the process's other threads used in the window |
+| `busy` | [thread name, seconds on CPU] of the busiest other thread, from the first sample to the end |
+| `n`, `stacks` | samples, and [stack, b, f, samples] per distinct stack: frames `name (path:line)` root to leaf, `;`-separated; `b` how many outer frames are the loop's own (the frames the heartbeat runs under), so the running callback is the rest; `f` the index of the callback's innermost frame outside the standard library and this package (-1: none) |
+| `tasks` | [label, samples]: the running task's name and its coroutine chain, outermost first (`Task-12: Trial.run > Env.exec`), or `no task` for a plain callback |
+| `spy` | [py-spy file, beat]: where the companion's dump of this stall is, if it took one |
+| `lt` | the loop thread as [native id, Python ident]: py-spy prints one or the other |
+| `gc` | the garbage collector's collections per generation, from the last `due` the watchdog reached on time to the record |
 
 ## Bundle: `.agprof`
 
@@ -69,7 +87,10 @@ extra/<key>.json          other parts of the run, e.g. extra/health_probes.json,
                           extra/waits.json (waits grouped by what was waited on), extra/http_errors.json,
                           extra/task_waits.json, extra/task_samples.json (columns of each: docs/TOOLS.md, "In the bundle"),
                           extra/sandboxes.json, extra/sbcmds.json, extra/sbprocs.json, extra/sbstacks.json (docs/SANDBOX.md, "In the bundle"),
-                          extra/loop_stalls.json (the rollout worker's event-loop stalls with stacks: build/stalls.py)
+                          extra/loop_stalls.json (the rollout worker's `stall` records, each with `dump` (every thread from the py-spy dump,
+                          loop thread first), `pd` (seconds from the stall's start to py-spy's start, and how long it
+                          took), `gil` and `gst` (the thread holding the GIL when it isn't the loop thread, and its
+                          stack); the OpenEnv server's are in extra/envsrv.json)
 findings.json             optional, hand-written findings (a findings.json in the capture dir is picked up by the build)
 ```
 
@@ -90,7 +111,8 @@ Everything the run index and the first screen need. Target size: under 50 KB (th
   "summary": {                       // the run's row in the index, over the steady window
     "name": "...", "label": "...", "date": "2026-12-01 10:02", "trl": "39a92dee8+pr8677", "steps": 60, "wall_s": 685,
     "step_mean": 9.5, "step_median": 8.6, "busy": 0.47, "wait": 0.44, "pause_wait": 0.004, "pause_max": 0.11,
-    "stale_tok": 0.05, "tok_s": 52000, "samples_min": 425
+    "stale_tok": 0.05, "tok_s": 52000, "samples_min": 425, "sync": "full"
+    // "sync": "lora_adapter" when the adapter is synced alone: pause_wait and pause_max then cover the whole sync
   },
   "capture": {
     "complete": true,                // false when end.json is missing
@@ -117,6 +139,8 @@ Everything the run index and the first screen need. Target size: under 50 KB (th
   "extras": {"health_probes": "extra/health_probes.json"}
 }
 ```
+
+`agprof view` and the Hub index add `sandboxes`, `rollouts` and `commands`, counted from the bundle's extras, to the row of a run with sandboxes.
 
 A section that was not captured is absent from `sections`. The viewer treats absence as "not captured".
 

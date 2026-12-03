@@ -40,12 +40,13 @@ agprof exec --out profiles/my-run --pyspy-steps 26:32 --kernel-steps 45:47 -- py
 
 `--pyspy-steps` (CPU stacks) and `--kernel-steps` (GPU kernels) are optional and take optimizer steps `FIRST:LAST`, last one excluded.
 
-Every transformers `Trainer` the command trains (`AsyncGRPOTrainer` and TRL's other trainers included) has its `train()` run inside `profile(trainer, "profiles/my-run")`. To do it in the script instead, wrap the call yourself: `with profile(trainer, "profiles/my-run", pyspy=Steps(26, 32)): trainer.train()` (`from trl_asyncgrpo_profile import Steps, profile`).
+Every transformers `Trainer` the command trains (`AsyncGRPOTrainer` and TRL's other trainers included) has its `train()` run inside `profile(trainer, "profiles/my-run")`. To do it in the script instead, wrap the call yourself: `with profile(trainer, "profiles/my-run", pyspy=Steps(26, 32)): trainer.train()` (`from trl_asyncgrpo_profile import Steps, profile`). On a trainer other than `AsyncGRPOTrainer` the profile has the trainer side only: steps, forward, backward, optimizer, GPU and process lanes, CPU stacks and GPU kernels. There is no rollout worker, queue, vLLM or weight-sync section.
 
-Start vLLM through `agprof exec` if you want its CPU stacks (everything else is captured without it):
+Start vLLM through `agprof exec` to get its CPU stacks. When vLLM runs in a job of its own (another Slurm job, another node), also give it `--out` with the trainer's capture directory (`$OUT` below), as an absolute path on a filesystem both jobs see; without it vLLM's GPU has no lane.
 
 ```bash
-agprof exec -- vllm serve deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B --port 8000 ...
+agprof exec -- vllm serve deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B --port 8000 ...              # same job as the trainer
+agprof exec --out "$OUT" -- vllm serve deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B --port 8000 ...  # a job of its own
 ```
 
 When training ends you have one file, `profiles/my-run.agprof` (under 1 MB for a 60-step run), next to the capture directory it was built from. [examples/](examples/) has a complete training script and its Slurm job.
@@ -96,44 +97,19 @@ The figures are generated in the viewer's dark theme from a real bundle by `sbat
 | [docs/GUIDE.md](docs/GUIDE.md) | How to read a profile, section by section, with a glossary |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | What has to be fixed before wider use, what comes next, a map of the code |
 | [docs/DESIGN.md](docs/DESIGN.md) | Goals, the three parts (capture, bundle, viewer), what is measured, milestones |
-| [docs/SANDBOX_QUICKSTART.md](docs/SANDBOX_QUICKSTART.md) | Sandboxed rollouts, start here: what is profiled, how the pieces fit, the commands to run, what the viewer shows, costs |
-| [docs/SANDBOX.md](docs/SANDBOX.md) | Sandboxed rollouts, the reference: setups and backends (Harbor, OpenEnv, HF Sandboxes), with `agprof exec --out` on the OpenEnv server (`openenv harbor serve`, the process that runs the Harbor sandboxes and the capture proxy); what is captured and how records join, settings, the viewer's Sandboxes section, records and bundle tables, costs, limits, privacy, hook points |
+| [docs/SANDBOX_QUICKSTART.md](docs/SANDBOX_QUICKSTART.md) | Sandboxed rollouts, start here: what is profiled, the commands, what the viewer shows |
+| [docs/SANDBOX.md](docs/SANDBOX.md) | Sandboxed rollouts, the reference: setups and backends, records, settings, viewer, costs, limits, privacy |
 | [docs/SANDBOX_CASE_STUDY.md](docs/SANDBOX_CASE_STUDY.md) | One sandbox setup worked through (Harbor on Apptainer, mini-swe-agent): faster sandbox starts, and how the cost of stacks was brought down |
-| [docs/TOOLS.md](docs/TOOLS.md) | Tool calls: what is recorded automatically in the rollout worker (stock tool calls, thread-pool calls, waits on asyncio primitives, event-loop lag, by default), `tool_span` for detail, what the profile shows |
-| [docs/HOOKS.md](docs/HOOKS.md) | How the context attaches to a trainer, every hook point in TRL, what happens when TRL changes |
+| [docs/TOOLS.md](docs/TOOLS.md) | Tool calls: what is recorded with no code, `tool_span` for detail, what the profile shows |
+| [docs/HOOKS.md](docs/HOOKS.md) | How the profiler attaches (`profile()` and `agprof exec --out`), every hook point, event-loop stalls, what happens when TRL changes |
 | [docs/FORMAT.md](docs/FORMAT.md) | The capture directory and the `.agprof` bundle |
-| [docs/VIEWER.md](docs/VIEWER.md) | CLI, publishing to a Space, how loading stays fast on long runs |
+| [docs/CHECKED.md](docs/CHECKED.md) | What was run, on which versions, and what was not checked |
+| [docs/VIEWER.md](docs/VIEWER.md) | The `view` server, publishing to a Space, how loading stays fast |
 | [docs/sketch/](docs/sketch/) | The pseudocode the implementation started from |
 | [examples/](examples/) | A real training script with `profile()` and its Slurm job; [examples/harbor_sandbox/](examples/harbor_sandbox/) profiles TRL's Harbor example with its sandboxes |
 
 ## What was checked
 
-All on Slurm, 2026-12-01, with TRL `39a92dee8` plus PR #8677, vLLM 0.34.0, torch 2.14.0+cu130.
+Two runs of one 4-GPU setup (2 trainer ranks under FSDP2, 2 vLLM engines, 60 steps), a LoRA tool-calling run with a custom loop, and a Harbor sandbox run on one H100, plus CPU tests for the builder, the CLI, the viewer and `agprof exec --out` on other trainers. Versions, numbers next to the prototype, and what was not checked: [docs/CHECKED.md](docs/CHECKED.md).
 
-- **Real run, twice** (`examples/job.sbatch`: 4 x B300, 2 trainer ranks under FSDP2, vLLM with 2 engines and 8 API servers started through `agprof exec`, DeepSeek-R1-Distill-Qwen-1.5B, 60 steps, stock `AsyncGRPOTrainer` inside `with profile(...)`). Both runs wrote a bundle on exit (0.66 and 0.70 MB). In both, all 17 hooks attached, 0 hook errors, py-spy stacks for trainer rank 0, the rollout child, API server 0 and engine 0, and the GPU kernel view. The first run named only the two trainer GPUs; that was a sidecar bug (it skipped vLLM's unnamed GPU worker processes), fixed before the second run, which names all four.
-- **Numbers next to the prototype** (same job shape and config, one run each, so differences of a few percent are run-to-run noise):
-
-  | | prototype (`ProfTrainer` subclass) | library run 1 | library run 2 |
-  |---|---|---|---|
-  | mean step | 9.50 s | 9.39 s | 9.59 s |
-  | trainer computing / starved | 47% / 44% | 48% / 42% | 46% / 45% |
-  | tokens dropped stale | 5% | 6% | 6% |
-  | generated tok/s | 52.0k | 51.3k | 51.7k |
-  | trained samples/min | 425 | 430 | 426 |
-  | span logging cost, whole run | not compared | 0.2 s rank 0, 0.5 s rollout child | 0.2 s, 0.5 s |
-
-- **Builder against the prototype's**: on the prototype's raw capture of its run, the library's builder gives the same spans, requests, steps, series, flames, kernels and all 22 summary numbers (`tests/legacy.sbatch`).
-- **Viewer**: headless Chromium opens the bundles through `agprof view`, clicks every map layer, drilldown tab and finding, zooms the timeline, switches runs without a page reload, adds a bundle through the file input (the code path drag and drop uses), reloads and finds it still listed, then forgets it. Zero console errors or warnings (`tests/view.sbatch`). Opening a run took about 150 ms to load and 100 ms to draw, served from localhost.
-- **CLI without the ML stack** (`tests/cli.sbatch`): in a fresh `uv venv` with only the base install (no torch, numpy, trl, psutil or huggingface_hub), `ls`, `check`, `annotate` and `view` work, and the viewer check passes with zero console errors on bundles annotated there: the page shows the label, the tag, the written finding and the intro. The expected failures (no bundle, not a bundle, a truncated bundle, a missing extra, bad findings) each print one line and exit 2. A taken port falls back to a free one, and in an SSH session `view` prints the `ssh -L` line.
-- **Start time of `agprof --help`**: 32.6 s before the lazy imports (median of 5, training venv on network storage, because importing the package imported torch, transformers and trl), 0.10 s after in the same venv, 0.06 s in the fresh venv.
-- **Hub** (`tests/cli.sbatch`, with the `[hub]` extra): the two real bundles pushed to a private dataset repo in two pushes, `index.json` rewritten each time (2 rows with path, label and tag), pulled back byte-identical, and opened with `agprof view --repo` in headless Chromium with zero console errors. A repo that does not exist gives a one-line error. Every entry of the pushed bundles was searched for the user name, the host name and absolute paths of the machine: none found.
-- **Publishing to a Space** (`tests/space.sbatch`, against a live private Space): `agprof push --space` created a static private Space, a second push added a run, `--remove` dropped one, and pushing both again left two. Headless Chromium on the live Space (with an Authorization header, which is not the token-in-URL iframe a browser gets for a private Space) opened both runs, the first drawn about 0.5 s after navigation. Switching runs, adding a local file and forgetting it caused no document load; every request went to the Space's own origin apart from Google Fonts; zero console errors apart from the fonts' CORS noise that the header causes in this harness. Not checked: the Space opened by a person in a browser through huggingface.co, and a public Space.
-- **Install line** (`tests/install.sbatch`): `uvx --from git+https://github.com/AmineDiro/trl-asyncgrpo-profiler agprof ...` from an empty uv cache, with the pushed main, runs `agprof`, `ls` and `check` in an environment with no torch, numpy, trl or huggingface_hub. The `uv pip install "...[capture,flames] @ git+..."` line for the training environment was not run; the real runs used the source tree on `PYTHONPATH`.
-- **A second trainer setup, with tool calls**: text-to-SQL on BIRD databases (River's recipe) with Qwen3.6-35B-A3B and with Qwen3.5-9B, LoRA r32, 2 trainer ranks under `torchrun`, a custom `loop_cls` that runs its own multi-turn episode, 2 vLLM engines started through `agprof exec`, 30 steps each. Every trainer and loop hook attached with 0 hook errors, including the weight-sync hooks under LoRA; py-spy produced stacks for the four processes plus the native-frame sampler on the rollout worker. The episode code samples through `_post` without `generate_one_turn`, so its requests are recorded by the `_post` hook. 30,036 and 38,175 tool calls were recorded. Headless Chromium went through the tool calls lane, every part of the Tools tab (slot view zoom, longest waits, paged table, flame, CPU stacks, one rollout) at 1500 and 1280 px, and the published Space, with zero console errors. One run per model.
-- **Sandboxes**: Harbor through OpenEnv on local Apptainer boxes, Qwen3-1.7B with LoRA r8, vLLM and the trainer on one H100 (hopper-dev, 2026-12-03, TRL `bcd020cab`, vLLM 0.33.0, Harbor 0.25.0, OpenEnv 0.15.0). `examples/harbor_sandbox/run.sh` as committed, with the three processes under `agprof exec` and no change to TRL's example, 4 steps at 8 rollouts in flight: one capture directory (no `.1`), a bundle with 4 trainer steps, 325 rollouts, 330 Harbor trials and 330 sandboxes (the last trials were in flight when training stopped), 2,277 model calls, the OpenEnv server's log and stacks, py-spy stacks of the trainer, the rollout worker, vLLM and the server, 0 hook errors. The costs of the in-box kit and stacks were measured on CPU benches with up to 96 boxes at once ([docs/SANDBOX_CASE_STUDY.md](docs/SANDBOX_CASE_STUDY.md)).
-- **`agprof exec --out` on other trainers** (`tests/exec_trainer.sbatch`, CPU): a plain transformers `Trainer` and TRL's `SFTTrainer` on a tiny model are profiled with no change to the script, each `train()` call into its own directory, and a script that calls `profile()` itself is not captured twice.
-- **Figures**: `tools/figures.sbatch` regenerates `figures/` from the second real run; it refuses to write if the page logs a console error.
-
-Not checked: TRL versions other than the three used (39a92dee8 with PR 8677, ed2a24972, bcd020cab); full fine-tuning of a large model; environments other than Harbor through OpenEnv; TRL's stock tool calling (the hook on `_execute_tool_calls` is written and attached, but both tool runs used a custom loop that does not call it); an interrupted run; a hook going missing; vLLM started without `agprof exec`; vLLM on another host; runs longer than 60 steps; browsers other than Chromium; reading a bundle with Range requests over a real network (the Hub path downloads whole files); a real drag-and-drop gesture; `agprof push --public`; pushing to a repo that already holds many bundles.
-
-Known effects of the profiler on the profile: with `cuda_sync=True` the trainer's CPU stacks show `torch.cuda.synchronize` and the hook wrappers as frames (17% of rank 0's samples in the run above). The two steps under torch.profiler are slower and are left out of the summary numbers.
+With `cuda_sync=True` the trainer's CPU stacks show `torch.cuda.synchronize` and the hook wrappers as frames (17% of rank 0's samples in the 4-GPU run). The two steps under torch.profiler are slower and are left out of the summary numbers.

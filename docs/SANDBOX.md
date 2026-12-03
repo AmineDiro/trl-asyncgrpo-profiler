@@ -31,28 +31,7 @@ Local boxes on Slurm have no cgroup of their own, so they reach the `no-cgroup` 
 
 ## Use
 
-Start vLLM, then the OpenEnv server, then the trainer, each under `agprof exec`, with one absolute capture directory for every process. The full commands, and why that order, are in [the quickstart](SANDBOX_QUICKSTART.md#how-to-run-it):
-
-```bash
-OUT=$PWD/profiles/my-run
-agprof exec -- vllm serve MODEL --port 8000 ...
-MAX_CONCURRENT_ENVS=5 agprof exec --out "$OUT" -- openenv harbor serve --dataset TASKS --llm-url http://127.0.0.1:8000 \
-    --model MODEL --port 8200 --capture-port 8300 --expose direct
-agprof exec --out "$OUT" -- python examples/async_grpo_harbor/async_grpo_harbor.py --server http://127.0.0.1:8200 \
-    --vllm-url http://127.0.0.1:8000 --model MODEL --split TASKS --sandbox singularity --max-concurrent-rollouts 4 ...
-```
-
-`MAX_CONCURRENT_ENVS` is the trainer's `--max-concurrent-rollouts` plus one (the client keeps one metadata session). `--expose gradio` instead of `direct` when the boxes run elsewhere (HF Sandboxes). When a launcher starts the server for you, put `agprof exec --out "$OUT" --` in front of the server command it builds. A training script can also wrap the call itself: `with profile(trainer, OUT): trainer.train()`.
-
-```bash
-agprof build "$OUT"                     # $OUT.agprof; a directory with only the OpenEnv server's records builds too
-agprof sandbox "$OUT"                   # the trials, then the first one: phases, every call with wall and exit code, model calls, commands inside
-agprof sandbox "$OUT" 1a2b              # one trial, by hash prefix or number
-agprof check "$OUT.agprof"              # problems, plus WARNING (stacks cost), SLOW (start or install) and OpenEnv server lines
-agprof view "$OUT.agprof"               # the viewer on http://127.0.0.1:8123/ (--port to change it)
-```
-
-The trainer builds a bundle when `train()` returns, while the server may still be writing: stop the server with Ctrl-C or `kill -INT`, wait for it to exit, then rebuild. `kill -9` loses its last records, and boxes still running show as open. Over SSH, `agprof view` prints the tunnel to open from your own machine (`ssh -N -L 8123:127.0.0.1:8123 <you>@<host>`), then the URL. An OpenEnv server profiled on its own opens with the drilldown on its sandboxes.
+The commands, in start order, are in [the quickstart](SANDBOX_QUICKSTART.md#how-to-run-it). Two things it doesn't show: when a launcher starts the OpenEnv server for you, put `agprof exec --out "$OUT" --` in front of the server command it builds; and `agprof sandbox "$OUT" 1a2b` prints one trial, by hash prefix or number. An OpenEnv server profiled on its own (no trainer) builds and opens with the drilldown on its sandboxes.
 
 ## What is captured
 

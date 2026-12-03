@@ -26,11 +26,13 @@ Each number is computed when the bundle is built, over that run's steady window 
 | Mean step | Mean duration of the optimizer steps in the window, on rank 0. A step runs from the moment the trainer asks for its batch to the end of its logging. |
 | Trainer computing | Time rank 0 spent in `forward`, `backward` and `optimizer`, divided by the window. |
 | Starved for rollouts | Time rank 0 spent in `waiting for data` (blocked reading the rollout queue), divided by the window. |
-| Stuck in /pause | Time rank 0 spent waiting for vLLM's reply to `/pause`, divided by the window. |
-| Worst /pause | The longest single `/pause` wait in the window. |
+| Stuck in weight sync | Time rank 0 spent held by weight syncs, divided by the window. With full weights (or a LoRA merged into them): the wait for vLLM's reply to `/pause`. With adapter-only LoRA sync, which has no weight transfer on rank 0: the whole sync (pause, adapter files, `/v1/load_lora_adapter`, resume), and the cell is tagged "LoRA adapter". |
+| Worst weight sync | The longest single one of those in the window. |
 | Tokens dropped stale | Completion tokens of requests whose sample the trainer dropped as stale, divided by the completion tokens of all requests that finished in the window. |
-| Generated tok/s | Completion tokens of requests that finished in the window, per second. |
+| Generated tok/s | Completion tokens of requests that finished in the window, per second. With agents in sandboxes, which call vLLM through the OpenEnv server's capture proxy, the completion tokens of those calls; "Tokens dropped stale" is then empty. |
 | Trained samples/min | Samples the steps in the window trained on, per minute. |
+
+A run with sandboxes adds three columns: Sandboxes, Rollouts, Commands inside. A run of an OpenEnv server profiled on its own (no trainer) has only those.
 
 Red bars are "lower is better", blue bars "higher is better". Bars are scaled to the largest value in the column, so they compare runs, not columns.
 
@@ -108,11 +110,11 @@ Every lane shares one time axis. The strip at the top is the whole run with the 
 
 **TRL rollout worker event loop.** The moments the rollout worker's asyncio loop was blocked by code that did not yield, darker the longer (1 s and more is full). The rollout worker's **Event loop** tab in the drilldown lists the stalls with the loop thread's stacks during each one, its split into on CPU, waiting for a core and off CPU, and the blocked time by function.
 
-**OpenEnv server event loop.** With the OpenEnv server (`openenv harbor serve`, the process that runs the Harbor sandboxes and the capture proxy) under `agprof exec --out`: the moments its one event loop was blocked, darker the longer, and a line for the CPU of the loop's thread. With several servers it is one summary row that a click opens into one row per server. A click on a server's row opens its view in the drilldown, with its stalls and CPU stacks. See docs/SANDBOX.md, "The OpenEnv server".
+**OpenEnv server event loop.** With the OpenEnv server ([SANDBOX.md](SANDBOX.md#the-openenv-server)) under `agprof exec --out`: the moments its one event loop was blocked, darker the longer, and a line for the CPU of the loop's thread. With several servers it is one summary row that a click opens into one row per server. A click on a server's row opens its view in the drilldown, with its stalls and CPU stacks.
 
 **API reply delay.** How long a `GET /health` on a new connection took to be answered, probed every 0.5 s. Darker is slower; the scale tops out at 10 s. It measures how responsive vLLM's API servers are, independently of the trainer.
 
-**Resource lanes.** Chosen with the buttons above the timeline: GPU utilization per GPU (default), CPU per process (100% = one core), GPU memory, or NVLink and loopback traffic. From NVML and psutil, sampled twice a second.
+**Resource lanes.** Chosen with the buttons above the timeline: GPU utilization per GPU (default), CPU per process (100% = one core), GPU memory, or NVLink and loopback traffic. From NVML and psutil, sampled twice a second. There is one GPU lane per physical GPU that runs a trainer rank or a vLLM engine, matched by UUID, so a GPU seen by two jobs is one lane. When the GPUs come from more than one job (vLLM started in its own job with `agprof exec --out`, see [HOOKS.md](HOOKS.md#outside-the-trainer-sidecar)), each lane is named after what runs on it, `trainer r0 GPU` or `vLLM 0 GPU`, with `· h0`, `· h1` when the hosts differ. Hosts are numbered, never named.
 
 ### What problems look like here
 
@@ -159,7 +161,7 @@ The row of buttons at the top picks a component; the tabs under its name pick a 
 
 **GPU kernels**: see [GPU kernels](#gpu-kernels) below. It has its own button in the component row.
 
-**CPU stacks** (when `pyspy=Steps(...)` was set). A flame graph of py-spy samples (100 per second) of that process over the profiled steps, with a table of the frames with the most self time. Frame colours:
+**CPU stacks** (with `--pyspy-steps` on `agprof exec --out`, or `pyspy=Steps(...)` in the script). A flame graph of py-spy samples (100 per second) of that process over the profiled steps, with a table of the frames with the most self time. Frame colours:
 
 | Kind | Frames |
 |---|---|
@@ -179,7 +181,7 @@ On a trainer profiled with `cuda_sync=True`, `torch.cuda.synchronize` and the ho
 
 ### GPU kernels
 
-Present when the run was profiled with `kernels=Steps(...)`. Opened from the "GPU kernels" button in the component row, or the tab of the same name under Trainer rank 0. Everything here comes from torch.profiler on rank 0 over the profiled steps (two by default), not from the current window. Those steps run slower than the others and are left out of the summary numbers.
+Present when the run was profiled with `--kernel-steps` (or `kernels=Steps(...)`). Opened from the "GPU kernels" button in the component row, or the tab of the same name under Trainer rank 0. Everything here comes from torch.profiler on rank 0 over the profiled steps (two by default), not from the current window. Those steps run slower than the others and are left out of the summary numbers.
 
 ![GPU kernels: categories, stream activity](../figures/kernels.png)
 

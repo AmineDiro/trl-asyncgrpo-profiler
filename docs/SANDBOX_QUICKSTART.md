@@ -8,7 +8,7 @@ Rollouts whose agent runs in a sandbox, with OpenEnv and Harbor (TRL's `examples
 
 - **AsyncGRPO + OpenEnv + Harbor, agent in the box.** The trainer's rollout worker opens one session per rollout on the OpenEnv server (`openenv harbor serve`, the process that runs the Harbor sandboxes and the capture proxy). The server runs a Harbor trial: it starts a sandbox, installs the agent (for example mini-swe-agent), runs it, grades, and stops the sandbox. The agent runs its own tool loop inside the box and reaches vLLM through the server's capture proxy. TRL sees one blocking call per rollout; the profiler opens it up.
 - **Harbor in the rollout child.** An `environment_factory` (the `AsyncGRPOTrainer` argument) whose environments run Harbor trials themselves, inside TRL's rollout worker, with no separate server. The same hooks attach there, with nothing to add.
-- **Backends.** Local Apptainer (Harbor's `singularity` environment), Podman and Docker boxes, sampled from the host. HF Sandboxes (`hf-sandbox`), where the kit runs inside the box and the records come back through Harbor's own exec channel; CPU stacks work on dedicated HF Sandboxes only (a box of your own, where the kit runs as root), not on pooled ones (shared boxes where the agent runs as an unprivileged user, uid 20000, and py-spy can't attach). Other remote backends (`e2b`, ...) get the kit through their `exec` but no stacks. An OpenEnv server that runs somewhere you can't start it (a Hugging Face Space behind a URL) can't be profiled: you only get the trainer side of each session. The full table is in [Setups](SANDBOX.md#setups).
+- **Backends.** Local Apptainer, Podman and Docker boxes are sampled from the host. HF Sandboxes get the kit through Harbor's exec; CPU stacks only on dedicated ones. Other remote backends (`e2b`, ...) get the kit but no stacks. An OpenEnv server you can't start yourself (a Space behind a URL) can't be profiled. Full table: [Setups](SANDBOX.md#setups).
 
 Checked against Harbor 0.25.0 and OpenEnv 0.15.0 ([Hook points](SANDBOX.md#hook-points)).
 
@@ -141,27 +141,6 @@ On a remote machine `agprof view` prints the tunnel to open from your own machin
 
 Every part of these views is described in [What the viewer shows](SANDBOX.md#what-the-viewer-shows). What each sandbox could be recorded at (full, no-cgroup, host calls only, ...) is in [Levels](SANDBOX.md#levels).
 
-## Costs
+## Costs and speed
 
-| What | Cost |
-|---|---|
-| bash hook | about +0.3 ms per `bash -c` |
-| Python hook | about +0.04 ms per subprocess call |
-| `/proc` poller | 1.5 % of a core with 10 processes in the box, 3.6 % with 200 |
-| pulls | one exec into each box every 30 s, one before `stop` |
-| py-spy, per sampled process | about 4.5 ms of CPU a second at 10 Hz, plus 14 ms per start |
-| stacks in every box, 10 Hz | inside the noise with 16 boxes at once on a CPU bench; -3 % rollouts/min at 96 boxes at once |
-| stacks on HF Sandboxes | an 8 MB upload on each sampled box's start path (bounded to 8 s) |
-
-How these were measured, and the warning `agprof check` prints when sampling gets expensive, are in [Costs](SANDBOX.md#costs).
-
-## Making sandboxes fast
-
-When a slow start or install finding shows up, check these, in order ([Making sandboxes start fast](SANDBOX.md#making-sandboxes-start-fast)):
-
-- **Check the OpenEnv server first.** If the finding names the server's event-loop stalls, the server is the limit: open its lane and its view ([The OpenEnv server](SANDBOX.md#the-openenv-server)), and spread rollouts over several servers.
-- **Bake into the image what every box redoes**: the backend's own bootstrap and the agent install.
-- **Run the image from local disk.** For Apptainer, an image unpacked to node-local disk skips the FUSE helpers each `.sif` box runs.
-- **Keep boxes warm.** A pool of started sandboxes takes start out of the rollout; that's a Harbor and OpenEnv feature, see upstream.
-
-[SANDBOX_CASE_STUDY.md](SANDBOX_CASE_STUDY.md) does each step for Harbor on Apptainer with mini-swe-agent: rollout wall went from 35.7 s to 11.2 s.
+The in-box hooks add under a millisecond per command. Stacks in every box at 10 Hz were inside the noise at 16 boxes at once and cost 3 % of rollouts/min at 96 ([Costs](SANDBOX.md#costs)). When a slow start or install finding shows up, check the OpenEnv server's event loop first, then the image ([Making sandboxes start fast](SANDBOX.md#making-sandboxes-start-fast)). [SANDBOX_CASE_STUDY.md](SANDBOX_CASE_STUDY.md) takes one setup's rollout from 35.7 s to 11.2 s.

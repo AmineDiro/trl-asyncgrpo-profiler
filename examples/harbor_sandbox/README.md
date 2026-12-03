@@ -1,6 +1,6 @@
 # Harbor sandboxes, profiled
 
-TRL's `examples/async_grpo_harbor` on one GPU, with the profiler on every part: vLLM, the OpenEnv server (`openenv harbor serve`, the process that runs the Harbor sandboxes and the capture proxy) with one local sandbox per rollout, mini-swe-agent inside each box, and the trainer. At the end you have one bundle with the trainer, the rollout worker, vLLM, the OpenEnv server and every sandbox on one timeline. How the pieces fit is in [docs/SANDBOX_QUICKSTART.md](../../docs/SANDBOX_QUICKSTART.md).
+TRL's `examples/async_grpo_harbor` on one GPU, with the profiler on every part: vLLM, the OpenEnv server with one local sandbox per rollout, mini-swe-agent inside each box, and the trainer. At the end you have one bundle with the trainer, the rollout worker, vLLM, the OpenEnv server and every sandbox on one timeline. How the pieces fit is in [docs/SANDBOX_QUICKSTART.md](../../docs/SANDBOX_QUICKSTART.md).
 
 | File | What it is |
 |---|---|

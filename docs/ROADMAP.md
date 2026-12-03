@@ -21,6 +21,10 @@ The shape is sound: a base install with no dependencies, an import that loads no
 | ptrace opt-in | `capture/ptrace.py`, `capture/inject/sitecustomize.py` | Lets py-spy attach; the second file is what `agprof exec` injects |
 | Builder | `build/legacy.py` | Capture directory to run dict. One 930-line function ported from a one-off script |
 | Tool tables | `build/tools.py` | Tool and rollout tables, tool summary |
+| Automatic capture | `capture/auto.py` | The layers patched in the rollout child (threads, waits, lag, http, subprocess, tasks, wrap, sandbox) |
+| Event-loop stalls | `capture/stalls.py`, `build/stalls.py` | Heartbeat watchdog, py-spy companion, stall records; joining dumps to stalls |
+| `agprof exec --out` | `capture/exec_trainer.py`, `capture/inject/sitecustomize.py` | Wraps `Trainer.__init__` so each `train()` runs inside `profile()` |
+| Sandboxes | `capture/sandbox*.py`, `capture/sandbox_kit/`, `build/sandbox.py` | Harbor/OpenEnv hooks, the in-box kit, box stacks, sandbox tables |
 | Bundle writer | `build/bundle.py` | Run dict to zip: columns, chunks, overview, manifest, scrub, index row (needs numpy) |
 | Bundle reader | `bundlefile.py` | Stdlib read, check, annotate |
 | CLI | `cli.py` | All commands and the `view` HTTP server, with lazy imports |

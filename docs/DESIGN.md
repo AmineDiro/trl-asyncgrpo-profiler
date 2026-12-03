@@ -8,10 +8,10 @@ The prototype already answers real questions with this view: a 24 s `/pause` sta
 
 ## Non-goals
 
-- A general PyTorch profiler. It knows `AsyncGRPOTrainer` and nothing else.
+- A general PyTorch profiler. It is built around `AsyncGRPOTrainer`; on other transformers trainers it records the trainer side only.
 - Changes to TRL. Everything attaches from outside. A short list of TRL changes that would make the hooks more stable is in [HOOKS.md](HOOKS.md), as a separate later step.
 - Live dashboards. The viewer reads finished (or interrupted) captures. Trackio covers live metrics.
-- Multi-node capture in the first version. One node, any number of GPUs. The format leaves room for it.
+- Multi-node training. The trainer ranks share one node. vLLM and OpenEnv servers on other hosts write into the capture directory through `agprof exec --out` on a shared filesystem.
 
 ## Parts
 
@@ -25,7 +25,7 @@ flowchart LR
     S -.scrape, probe, attach.-> V
   end
   T0 & T1 & C & S -->|append JSONL| D[("capture dir")]
-  D -->|agprof build<br/>(automatic on exit)| B[["run.agprof"]]
+  D -->|"agprof build<br/>(automatic on exit)"| B[["run.agprof"]]
   B --> L["agprof view (local)"]
   B --> H["Hub dataset repo"] --> SP["viewer Space"]
   B -->|drag and drop| SP
@@ -63,31 +63,6 @@ All timestamps are `time.time()` on the node, so every process shares a clock wi
 - Span logging times itself. Each process writes how long it spent in the logger and how many records it wrote, and the bundle manifest carries it (`capture.overhead`). The viewer shows it next to the run.
 - `cuda_sync=True` (default) calls `torch.cuda.synchronize()` at the end of `forward` and `backward` so the time lands in the right stage. It can be turned off; the viewer then labels those stages as launch time, not GPU time.
 - py-spy and torch.profiler run only inside their step windows. torch.profiler slows the steps it covers; those steps are marked in the bundle and left out of the summary numbers.
-
-## Layout of the package
-
-```
-src/trl_asyncgrpo_profile/
-  __init__.py          profile, Steps
-  capture/
-    context.py         profile(): enter/exit, restore, sidecar lifecycle, build on exit
-    trainer_hooks.py   wraps on the trainer instance
-    loop_hooks.py      mixin for the rollout loop (runs in the child)
-    spanlog.py         append-only JSONL writer
-    compat.py          the table of TRL names the hooks touch, and the probe
-    sidecar.py         telemetry, vLLM scrape, health probe, py-spy window
-    ptrace.py          lets py-spy attach to this process
-    inject/sitecustomize.py   same, for processes started with `agprof exec`
-  build/
-    legacy.py          capture dir -> run dict (the prototype's builder as a function)
-    bundle.py          run dict -> .agprof: columns, chunks, overview, manifest (needs numpy)
-  bundlefile.py        read, check and annotate bundles with the standard library only
-  hub.py               push / pull against a Hub dataset repo
-  viewer/              static page (no build step, no framework); reader.js reads bundles
-  cli.py               agprof view | ls | check | annotate | push (--repo, --space) | pull | exec | build
-examples/              a real training script and its Slurm job
-tests/                 build + viewer check on a capture, run on Slurm
-```
 
 The base install has no dependencies: the commands that look at bundles use the standard library. Extras: `[capture]` (numpy, psutil, nvidia-ml-py) for `profile()` and `agprof build`, in the training environment next to `trl` and `torch`; `[flames]` (py-spy); `[hub]` (huggingface_hub) for push, pull and `view --repo`; `[all]`.
 

@@ -4,18 +4,7 @@ One static page, three ways to give it bundles. No server-side code in any of th
 
 ## CLI
 
-```bash
-agprof                                   # the command list, one example each
-agprof view [PATH...]                    # local viewer on every bundle under the paths (default: current directory)
-agprof view --repo me/profiles           # the same for a Hub dataset repo: pulled to ~/.cache/agprof, then served
-agprof ls [PATH...]                      # aligned table: run, tag, date, steps, step time, computing, starved, stale, tok/s, samples/min
-agprof check PATH...                     # validate: format, entries, sizes, row order, missing samples per signal, hook status, findings
-agprof annotate BUNDLE [FINDINGS.json] [--label L] [--tag T] [--show]
-agprof push BUNDLE... --repo me/profiles [--public] [--path-in-repo runs/]
-agprof pull --repo me/profiles [DEST]
-agprof exec -- vllm serve ...            # start vLLM so py-spy can attach to it (see HOOKS.md)
-agprof build CAPTURE_DIR                 # capture dir -> .agprof (automatic at the end of profile())
-```
+Run `agprof` for every command with one example, and `agprof COMMAND --help` for its flags.
 
 Only `build` needs numpy and only `push`, `pull` and `view --repo` need huggingface_hub; everything else runs on the standard library, so `uvx --from git+https://github.com/AmineDiro/trl-asyncgrpo-profiler agprof view runs/` works on a machine with no ML packages. Importing `trl_asyncgrpo_profile` does not import the capture code (and with it torch) until `profile` or `Steps` is used.
 
@@ -73,15 +62,6 @@ How (the first item is built; the rest is the plan for long runs):
 - **Version check.** A bundle with a newer `format` gets a message naming the version needed, not a broken page.
 - **Every section is optional.** Each panel asks the reader for its section and draws "not captured" with the reason from `capture.collectors` or `capture.hooks` when it is absent.
 - **One bad entry fails one panel.** A chunk that fails its CRC or does not inflate is reported in that panel; the rest of the run stays usable.
-- **Interrupted runs open.** `capture.complete: false` shows a banner; the timeline simply ends where the data ends.
+- **Interrupted runs open.** `capture.complete: false` adds a note under the header; the timeline simply ends where the data ends.
 - **Missing samples stay missing.** `NaN` breaks the line; hover says "no sample".
-- **Tested on real bundles.** The repo keeps three small fixture bundles (complete, interrupted, minimal with only spans). A Playwright job opens each in the viewer, clicks through every panel and fails on any console error. The prototype already has this check for its page.
-
-## What moves from the prototype
-
-| Prototype | Library |
-|---|---|
-| `app/*.js` reading `R = await fetch(run.json)` | same drawing code reading from a `Run` object backed by the bundle reader; the timeline gains an overview path |
-| `runs.json` built by `build.sh` | `index.json` from manifests |
-| `findings.json` merged at build time | optional entry in the bundle; auto-findings (`story.js`) still computed in the page from `summary` and the overview |
-| run list fixed at deploy time | drop, `?repo=`, `?run=` |
+- **Tested on real bundles.** `tests/view.sbatch` opens real bundles in headless Chromium, clicks through every panel and fails on any console error. There are no committed fixture bundles yet ([ROADMAP.md](ROADMAP.md)).
