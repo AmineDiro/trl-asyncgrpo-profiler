@@ -188,3 +188,60 @@ def test_trainer_gpu_memory_reaches_the_steps_and_the_summary(tmp_path):
     # a capture made before memory was recorded builds as before
     old, _ = build_run(write_capture(tmp_path / "old"), "old")
     assert old["meta"]["trainer_gpu_mem"] is None and "gpu_mem" not in old["steps"][0]
+
+
+def write_gpus(raw, sidecar_gpus, ext=None):
+    """The sidecar's GPUs (`sidecar_gpus`: [(uuid, pids, util)], NVML index = position, on host `node-a`), and with `ext`
+    = (host, argv, [(uuid, pids, util)]) the GPU log `agprof exec --out` writes from another job. Trainer rank 0 is pid
+    11, vLLM's engine core pid 22, both seen by the sidecar."""
+    info = lambda gs: [{"nvml_index": i, "name": "NVIDIA H100 80GB HBM3", "uuid": u, "pci": f"0:{i}", "mem_total_gb": 79.6} for i, (u, _, _) in enumerate(gs)]  # noqa: E731
+    sample = lambda gs: {str(i): {"util": util, "mem_util": 0, "mem_gb": 10.0, "power_w": 300.0, "sm_clock_mhz": 1980, "pids": pids} for i, (_, pids, util) in enumerate(gs)}  # noqa: E731
+    with open(os.path.join(raw, "sampler_status.json"), "w") as f:
+        json.dump({"host": "node-a", "gpus": info(sidecar_gpus), "fields": {}}, f)
+    with open(os.path.join(raw, "processes.jsonl"), "w") as f:
+        for pid, role in ((11, "trainer_r0"), (22, "vllm_engine_0")):
+            f.write(json.dumps({"t": T, "pid": pid, "ppid": 1, "role": role, "cmd": ""}) + "\n")
+    with open(os.path.join(raw, "telemetry.jsonl"), "w") as f:
+        for k in range(80):
+            f.write(json.dumps({"t": T + k / 2, "gpu": sample(sidecar_gpus), "proc": {}, "host": {}, "vllm": {}}) + "\n")
+    if ext:
+        host, argv, gs = ext
+        os.makedirs(os.path.join(raw, "ext"), exist_ok=True)
+        with open(os.path.join(raw, "ext", f"gpu-{host}-4242.jsonl"), "w") as f:
+            f.write(json.dumps({"k": "gpus", "t": T, "host": host, "argv": argv, "gpus": info(gs), "fields": {}}) + "\n")
+            for k in range(80):
+                f.write(json.dumps({"k": "gpu", "t": T + 0.2 + k / 2, "gpu": sample(gs)}) + "\n")
+    return raw
+
+
+def gpu_lanes(run):
+    """[(lane label, role, mean utilization)] per GPU of the bundle."""
+    util = lambda g: [u for u in run["series"]["gpu"][str(g["index"])]["util"] if u is not None]  # noqa: E731
+    return [(g.get("label"), g["role"], round(sum(util(g)) / len(util(g)))) for g in run["meta"]["gpus"]]
+
+
+def test_gpu_0_of_two_hosts_is_two_gpus(tmp_path):
+    # vLLM in a job of its own on another node: both jobs' NVML call their GPU index 0
+    raw = write_gpus(write_capture(tmp_path / "run"), [("GPU-a0", [11], 40)], ("node-b", ["vllm", "serve", "Qwen/Qwen3-1.7B"], [("GPU-b0", [77], 90)]))
+    run, _ = build_run(raw, "run")
+    assert gpu_lanes(run) == [("trainer r0 GPU · h0", "trainer", 40), ("vLLM 0 GPU · h1", "vllm", 90)]
+    assert run["meta"]["hardware"].startswith("2 nodes, 2 x NVIDIA H100")
+    path, _, _ = bundle.build_bundle(raw, str(tmp_path / "run.agprof"))
+    text = json.dumps(entries(path))
+    assert "node-a" not in text and "node-b" not in text and "GPU-b0" not in text  # host names and UUIDs stay out
+
+
+def test_two_jobs_on_one_node_are_two_gpus(tmp_path):
+    # same node, one GPU per job (Slurm hides the other job's GPU from NVML): the pid names vLLM's GPU
+    raw = write_gpus(write_capture(tmp_path / "run"), [("GPU-a0", [11], 40)], ("node-a", ["/venv/bin/vllm", "serve", "m"], [("GPU-a1", [22], 90)]))
+    run, _ = build_run(raw, "run")
+    assert gpu_lanes(run) == [("trainer r0 GPU", "trainer", 40), ("vLLM 0 GPU", "vllm", 90)]
+    assert run["meta"]["hardware"].startswith("1 node, 2 x NVIDIA H100")
+
+
+def test_a_gpu_both_jobs_see_is_one_gpu_and_one_job_looks_as_before(tmp_path):
+    # no device isolation: the sidecar sees both GPUs, the vLLM job's log sees vLLM's GPU again under index 0
+    raw = write_gpus(write_capture(tmp_path / "run"), [("GPU-a0", [11], 40), ("GPU-a1", [22], 90)], ("node-a", ["vllm", "serve", "m"], [("GPU-a1", [22], 90)]))
+    run, _ = build_run(raw, "run")
+    assert gpu_lanes(run) == [(None, "trainer", 40), (None, "vllm", 90)]
+    assert run["meta"]["hardware"].startswith("1 node, 2 x NVIDIA H100")

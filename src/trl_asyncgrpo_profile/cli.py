@@ -91,6 +91,14 @@ def cmd_exec(args):
     if args.out:
         os.makedirs(os.path.join(args.out, "ext"), exist_ok=True)
         os.environ["AGPROF_OUT"] = os.path.abspath(args.out)
+        # this job's GPUs, sampled until the command (this pid, after the exec) exits: a vLLM in its own job is not seen
+        # by the trainer's sidecar, whose NVML only lists the trainer job's GPUs
+        import subprocess
+
+        env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "PYTHONPATH": os.path.dirname(HERE) + os.pathsep + os.environ["PYTHONPATH"]}
+        subprocess.Popen([sys.executable, "-m", "trl_asyncgrpo_profile.capture.sidecar", "--out", os.environ["AGPROF_OUT"],
+                          "--parent", str(os.getpid()), "--gpu-log", *cmd[:3]], env=env, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # fmt: skip
     if args.pyspy_steps:
         os.environ["AGPROF_PYSPY_STEPS"] = args.pyspy_steps
     if args.kernel_steps:

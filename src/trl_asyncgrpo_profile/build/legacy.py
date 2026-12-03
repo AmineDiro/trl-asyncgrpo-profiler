@@ -343,55 +343,91 @@ def build_run(RAW, NAME, warmup_steps=5):
     ts = [r["t"] for r in tel]
     series = {"t": [r3(rel(t)) for t in ts]}
 
-    # Which NVML devices are this job's, and what runs on each, from the pids NVML reports per device.
+    # Which GPUs are the run's, and what runs on each, from the pids NVML reports per device. NVML numbers a job's GPUs
+    # from 0, so a GPU is its UUID: the sidecar's GPUs, then those of the GPU logs `agprof exec --out` writes from a job
+    # of its own (ext/gpu-<host>-<pid>.jsonl, e.g. vLLM on another GPU of the node or on another node), each GPU once.
+    # Every source is read at the sidecar's ticks: a log's latest sample, if under 2 s old.
     role_of_pid = {}
     for p in processes:
         role_of_pid[p["pid"]] = p["role"]
-    gpu_roles = {}
-    for r in tel:
-        for idx, d in r["gpu"].items():
-            for pid in d.get("pids", []):
-                role = role_of_pid.get(pid)
-                if role and (role.startswith("trainer_r") or role.startswith("vllm_engine_") or role.startswith("vllm_worker_")):
-                    gpu_roles.setdefault(idx, set()).add(role)
+    host0 = sampler_status.get("host")
+    gpu_srcs = [{"host": host0, "status": sampler_status, "vllm": False, "at": [(r["t"], r["gpu"]) for r in tel]}]
+    ext_dir = os.path.join(RAW, "ext")
+    for name in sorted(os.listdir(ext_dir)) if os.path.isdir(ext_dir) else []:
+        if not re.fullmatch(r"gpu-.+-\d+\.jsonl", name):
+            continue
+        g_recs = jl(os.path.join("ext", name))
+        if not g_recs or g_recs[0].get("k") != "gpus":
+            continue
+        g_ts = [r["t"] for r in g_recs[1:]]
+        at = []
+        for t in (r["t"] for r in tel):
+            j = bisect.bisect_right(g_ts, t) - 1
+            at.append((g_ts[j], g_recs[1 + j]["gpu"]) if j >= 0 and t - g_ts[j] < 2.0 else (t, {}))
+        gpu_srcs.append({"host": g_recs[0].get("host"), "status": g_recs[0], "vllm": any("vllm" in a for a in g_recs[0].get("argv", [])), "at": at})
+    gpu_hosts = {}
+    gpu_found = []  # (source, NVML index, roles)
+    gpu_uuids = set()
+    for s in gpu_srcs:
+        n_eng = 0
+        for idx in sorted({i for _, row in s["at"] for i in row}, key=int):
+            uuid = s["status"]["gpus"][int(idx)]["uuid"]
+            if uuid in gpu_uuids:
+                continue
+            pids = {pid for _, row in s["at"] for pid in row.get(idx, {}).get("pids", [])}
+            # pids name processes only on the sidecar's host
+            roles = {role_of_pid[p] for p in pids if s["host"] == host0 and p in role_of_pid}
+            roles = {x for x in roles if x.startswith(("trainer_r", "vllm_engine_", "vllm_worker_"))}
+            if not roles and s["vllm"] and pids:  # a vLLM on another host: its engines in the order of their GPUs
+                roles, n_eng = {f"vllm_engine_{n_eng}"}, n_eng + 1
+            if roles:
+                gpu_uuids.add(uuid)
+                gpu_found.append((s, idx, roles))
+                gpu_hosts.setdefault(s["host"], len(gpu_hosts))
     # a GPU the trainer shares with vLLM (both on one device) is the trainer's, and also names the vLLM engine on it
-    gpu_role = {idx: min(rs, key=lambda x: (0 if x.startswith("trainer") else 1, x)) for idx, rs in gpu_roles.items()}
-    order = sorted(gpu_role, key=lambda i: (0 if gpu_role[i].startswith("trainer") else 1, gpu_role[i]))
-    fields = sampler_status.get("fields", {})
+    top_role = lambda rs: min(rs, key=lambda x: (0 if x.startswith("trainer") else 1, x))  # noqa: E731
+    gpu_found.sort(key=lambda f: (0 if top_role(f[2]).startswith("trainer") else 1, top_role(f[2])))
+    several = len({id(f[0]) for f in gpu_found}) > 1  # GPUs from more than one job: lanes say whose GPU each is
     gpus_meta = []
     series["gpu"] = {}
-    for job_idx, nv_idx in enumerate(order):
-        role = gpu_role[nv_idx]
-        info = sampler_status["gpus"][int(nv_idx)]
+    for job_idx, (s, nv_idx, roles) in enumerate(gpu_found):
+        role = top_role(roles)
+        info = s["status"]["gpus"][int(nv_idx)]
+        g_fields = s["status"].get("fields", {})
         entry = {"index": job_idx, "name": info["name"], "mem_total_gb": round(info["mem_total_gb"])}
         if role.startswith("trainer"):
             entry.update(role="trainer", rank=int(role.split("_r")[1]))
-            shared = sorted(int(x.split("_")[-1]) for x in gpu_roles[nv_idx] if x.startswith("vllm_"))
+            shared = sorted(int(x.split("_")[-1]) for x in roles if x.startswith("vllm_"))
             if shared:
                 entry["vllm_engine"] = shared[0]
         else:
             entry.update(role="vllm", engine=int(role.split("_")[-1]))
+        if several:
+            who = f"trainer r{entry['rank']}" if role.startswith("trainer") else f"vLLM {entry['engine']}"
+            entry["label"] = f"{who} GPU" + (f" · h{gpu_hosts[s['host']]}" if len(gpu_hosts) > 1 else "")
+            if len(gpu_hosts) > 1:
+                entry["host"] = gpu_hosts[s["host"]]
         gpus_meta.append(entry)
         g = {k: [] for k in ("util", "mem_gb", "power_w", "sm_clock_mhz")}
         for k in ("nvlink_tx", "nvlink_rx", "pcie_tx", "pcie_rx"):
-            if k in fields:
+            if k in g_fields:
                 g[f"{k}_gbs"] = []
         prev = None
-        for r in tel:
-            d = r["gpu"].get(nv_idx, {})
+        for t, row in s["at"]:
+            d = row.get(nv_idx, {})
             g["util"].append(d.get("util"))
             g["mem_gb"].append(r2(d.get("mem_gb")))
             g["power_w"].append(r2(d.get("power_w")))
             g["sm_clock_mhz"].append(d.get("sm_clock_mhz"))
             for k in ("nvlink_tx", "nvlink_rx", "pcie_tx", "pcie_rx"):
-                if k not in fields:
+                if k not in g_fields:
                     continue
                 v = d.get(k)
-                if prev is None or v is None or prev[1].get(k) is None or r["t"] <= prev[0]:
+                if prev is None or v is None or prev[1].get(k) is None or t <= prev[0]:
                     g[f"{k}_gbs"].append(None)
                 else:
-                    g[f"{k}_gbs"].append(r3((v - prev[1][k]) * fields[k]["to_bytes"] / (r["t"] - prev[0]) / 1e9))
-            prev = (r["t"], d)
+                    g[f"{k}_gbs"].append(r3((v - prev[1][k]) * g_fields[k]["to_bytes"] / (t - prev[0]) / 1e9))
+            prev = (t, d)
         series["gpu"][str(job_idx)] = g
 
     proc_ids = []
@@ -972,7 +1008,7 @@ def build_run(RAW, NAME, warmup_steps=5):
         "duration_s": r3(DUR),
         "model": cap.get("model"),
         "dataset": cap.get("dataset"),
-        "hardware": f"1 node, {len(gpus_meta)} x {gpu_name} ({sum(g['role'] == 'trainer' for g in gpus_meta)} trainer{dist_label}, {'vLLM on the same GPU' if any('vllm_engine' in g for g in gpus_meta) else str(sum(g['role'] == 'vllm' for g in gpus_meta)) + ' vLLM'})",
+        "hardware": f"{max(len(gpu_hosts), 1)} node{'s' if len(gpu_hosts) > 1 else ''}, {len(gpus_meta)} x {gpu_name} ({sum(g['role'] == 'trainer' for g in gpus_meta)} trainer{dist_label}, {'vLLM on the same GPU' if any('vllm_engine' in g for g in gpus_meta) else str(sum(g['role'] == 'vllm' for g in gpus_meta)) + ' vLLM'})",
         "versions": {"trl": trl_sha, "vllm": ver.get("vllm"), "torch": ver.get("torch"), "cuda": ver.get("cuda"),
                      "transformers": ver.get("transformers"), "nvidia_driver": sampler_status.get("driver")},  # fmt: skip
         "config": config,

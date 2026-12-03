@@ -101,7 +101,7 @@ function buildMap() {
     d.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pick(); } });
     MAP.nodes[id] = { g: d, geo: g, big: $(".big", d), cap: $(".cap", d), bar: $(".nbar", d), meters: $(".meters", d), now: $(".now", d), badge: $(".badge", d) };
   };
-  const dev = (node) => { const g = R.gpuOf[node]?.[0]; return g == null ? "" : `GPU ${g} · ${(R.gpuMeta[g]?.name || "").replace(/^NVIDIA\s+/, "").replace(/\s+SXM.*$/, "")}`; };
+  const dev = (node) => { const g = R.gpuOf[node]?.[0]; return g == null ? "" : `GPU ${g}${R.gpuMeta[g]?.host != null ? " · h" + R.gpuMeta[g].host : ""} · ${(R.gpuMeta[g]?.name || "").replace(/^NVIDIA\s+/, "").replace(/\s+SXM.*$/, "")}`; };
   R.vllms.forEach((v) => mk(v, nV > 1 ? `vLLM engine ${v.slice(5)}` : "vLLM engine", dev(v)));
   if (nV > 2) R.vllms.forEach((v) => MAP.nodes[v].g.classList.add("dense"));  // short cards: headline and bar only
   mk("api", "vLLM API servers", "HTTP · CPU");

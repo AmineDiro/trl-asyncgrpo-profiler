@@ -29,9 +29,9 @@ function tlRows() {
   if (ac && !R.connSum) { const ks = Object.keys(ac).filter((k) => k.startsWith("api_")); R.connSum = R.st.map((_, i) => { let s = null; for (const k of ks) if (ac[k][i] != null) s = (s || 0) + ac[k][i]; return s; }); }
   if (ac) rows.push({ id: "conns", label: "open connections", h: 34, kind: "series", arr: R.connSum, c: "--c-fwd" });
   if (layer === "cpu") for (const p of R.procIds.filter((p) => /^(trainer|rollout|vllm_(api|engine|worker))/.test(p))) rows.push({ id: "proc." + p, label: p.replace(/_/g, " "), h: 26, kind: "heat", arr: R.series.proc[p].cpu_pct, c: "--c-opt", max: null });
-  else if (layer === "mem") for (const g of gpus) gpuRow(g, "mem_gb", `GPU ${g} mem`, "--c-bwd", R.gpuMeta[g]?.mem_total_gb);
-  else if (layer === "net") { for (const g of gpus) { gpuRow(g, "nvlink_tx_gbs", `GPU ${g} NVL tx`, "--c-xfer", null); gpuRow(g, "nvlink_rx_gbs", `GPU ${g} NVL rx`, "--c-xfer", null); } if (R.series.host?.net_lo_rx_mbs) rows.push({ id: "lo", label: "loopback rx", h: 26, kind: "heat", arr: R.series.host.net_lo_rx_mbs, c: "--c-gen", max: null }); }
-  else for (const g of gpus) gpuRow(g, "util", `GPU ${g} util`, "--c-fwd", 100);
+  else if (layer === "mem") for (const g of gpus) gpuRow(g, "mem_gb", `${gpuName(g)} mem`, "--c-bwd", R.gpuMeta[g]?.mem_total_gb);
+  else if (layer === "net") { for (const g of gpus) { gpuRow(g, "nvlink_tx_gbs", `${gpuName(g)} NVL tx`, "--c-xfer", null); gpuRow(g, "nvlink_rx_gbs", `${gpuName(g)} NVL rx`, "--c-xfer", null); } if (R.series.host?.net_lo_rx_mbs) rows.push({ id: "lo", label: "loopback rx", h: 26, kind: "heat", arr: R.series.host.net_lo_rx_mbs, c: "--c-gen", max: null }); }
+  else for (const g of gpus) gpuRow(g, "util", `${gpuName(g)} util`, "--c-fwd", 100);
   let y = 24;
   for (const r of rows) { r.y = y; y += r.h + 6; }
   TL.rows = rows; TL.h = y + 4;
@@ -368,7 +368,7 @@ function readout() {
       if (R.health?.[k] != null) h += chip(cssv("--c-wait"), `${ka ? "new connection waits" : "API reply delay"} <b>${fmtS(R.health[k])}</b>`);
       if (ka?.[k] != null) h += chip(cssv("--c-fwd"), `keep-alive waits <b>${fmtS(ka[k])}</b>`);
       if (aq?.[k] != null) h += chip(cssv("--c-wait"), `accept queue <b>${fmtN(aq[k])}</b>`);
-      for (const g of Object.keys(R.series.gpu || {})) h += chip(cssv("--c-fwd"), `GPU ${esc(g)} <b>${fmtN(R.series.gpu[g].util?.[k])}%</b>`);
+      for (const g of Object.keys(R.series.gpu || {})) h += chip(cssv("--c-fwd"), `${esc(gpuName(g))} <b>${fmtN(R.series.gpu[g].util?.[k])}%</b>`);
       const hot = R.procIds.map((p) => [p, R.series.proc[p].cpu_pct?.[k]]).filter((x) => x[1] != null).sort((a, b) => b[1] - a[1])[0];
       if (hot) h += chip(cssv("--c-opt"), `hottest CPU: ${esc(hot[0])} <b>${fmtN(hot[1])}%</b>`);
     } else h += `<span class="muted">no sampled telemetry here</span>`;

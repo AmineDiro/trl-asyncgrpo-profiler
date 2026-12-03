@@ -383,14 +383,14 @@ function paneResources(p, id) {
   const items = [];
   const shade = pausedShade(R.vllms, w0, w1);
   if (id === "sync") {
-    for (const g of Object.keys(R.series.gpu || {})) items.push({ title: `GPU ${g} NVLink`, sub: `tx/rx GB/s · ${R.gpuMeta[g]?.role}`, series: [{ name: "NVLink sent", arr: R.series.gpu[g].nvlink_tx_gbs || [], c: cssv("--c-xfer") }, { name: "NVLink received", arr: R.series.gpu[g].nvlink_rx_gbs || [], c: cssv("--c-fwd") }], opts: { unit: " GB/s", shade } });
+    for (const g of Object.keys(R.series.gpu || {})) items.push({ title: `${gpuName(g)} NVLink`, sub: `tx/rx GB/s · ${R.gpuMeta[g]?.role}`, series: [{ name: "NVLink sent", arr: R.series.gpu[g].nvlink_tx_gbs || [], c: cssv("--c-xfer") }, { name: "NVLink received", arr: R.series.gpu[g].nvlink_rx_gbs || [], c: cssv("--c-fwd") }], opts: { unit: " GB/s", shade } });
   } else {
     for (const g of R.gpuOf[id] || []) {
       const G = R.series.gpu[g]; if (!G) continue;
-      items.push({ title: `GPU ${g} utilization`, sub: `mean ${fmtN(agg(G.util, w0, w1))}%`, series: [{ arr: G.util, c: cssv("--c-fwd") }], opts: { max: 100, unit: "%", shade } });
-      items.push({ title: `GPU ${g} memory`, sub: `peak ${fmtN(agg(G.mem_gb, w0, w1, "max"))} / ${fmtN(R.gpuMeta[g]?.mem_total_gb)} GB`, series: [{ arr: G.mem_gb, c: cssv("--c-bwd") }], opts: { max: R.gpuMeta[g]?.mem_total_gb, unit: " GB" } });
-      items.push({ title: `GPU ${g} power`, sub: `mean ${fmtN(agg(G.power_w, w0, w1))} W`, series: [{ arr: G.power_w, c: cssv("--c-gen") }], opts: { unit: " W", shade } });
-      items.push({ title: `GPU ${g} NVLink / PCIe`, sub: "tx, rx GB/s", series: [{ name: "NVLink sent", arr: G.nvlink_tx_gbs || [], c: cssv("--c-xfer") }, { name: "NVLink received", arr: G.nvlink_rx_gbs || [], c: cssv("--c-fwd") }, { name: "PCIe sent", arr: G.pcie_tx_gbs || [], c: cssv("--c-collate") }], opts: { unit: " GB/s", shade } });
+      items.push({ title: `${gpuName(g)} utilization`, sub: `mean ${fmtN(agg(G.util, w0, w1))}%`, series: [{ arr: G.util, c: cssv("--c-fwd") }], opts: { max: 100, unit: "%", shade } });
+      items.push({ title: `${gpuName(g)} memory`, sub: `peak ${fmtN(agg(G.mem_gb, w0, w1, "max"))} / ${fmtN(R.gpuMeta[g]?.mem_total_gb)} GB`, series: [{ arr: G.mem_gb, c: cssv("--c-bwd") }], opts: { max: R.gpuMeta[g]?.mem_total_gb, unit: " GB" } });
+      items.push({ title: `${gpuName(g)} power`, sub: `mean ${fmtN(agg(G.power_w, w0, w1))} W`, series: [{ arr: G.power_w, c: cssv("--c-gen") }], opts: { unit: " W", shade } });
+      items.push({ title: `${gpuName(g)} NVLink / PCIe`, sub: "tx, rx GB/s", series: [{ name: "NVLink sent", arr: G.nvlink_tx_gbs || [], c: cssv("--c-xfer") }, { name: "NVLink received", arr: G.nvlink_rx_gbs || [], c: cssv("--c-fwd") }, { name: "PCIe sent", arr: G.pcie_tx_gbs || [], c: cssv("--c-collate") }], opts: { unit: " GB/s", shade } });
     }
     for (const pr of procsFor(id)) {
       const P = R.series.proc[pr];

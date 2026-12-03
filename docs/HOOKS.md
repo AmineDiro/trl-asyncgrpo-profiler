@@ -121,7 +121,9 @@ agprof exec -- vllm serve deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B --port 8000 
 
 `agprof exec` only prepends a directory with a `sitecustomize.py` to `PYTHONPATH` and execs the command. That file makes the same `prctl` call in every Python process of the server (API servers and engines), re-applies it after a fork, and then loads the user's own `sitecustomize` if there is one.
 
-Without `agprof exec`, everything else still works and the vLLM flames show "not captured: no permission to attach". When vLLM runs on another host only `/metrics` and the health probe are captured.
+Without `agprof exec`, everything else still works and the vLLM flames show "not captured: no permission to attach". When vLLM runs on another host only `/metrics` and the health probe are captured, plus its GPU with `--out`.
+
+**vLLM in a job of its own.** The sidecar samples the GPUs NVML shows the trainer's job, and under Slurm that is only the job's own GPUs, numbered from 0. A vLLM started in another job (on another GPU of the node, or on another node) is not on that list. Start it with `agprof exec --out DIR`, DIR being the trainer's capture directory on a shared filesystem: a sampler then logs the vLLM job's GPUs to `DIR/ext/gpu-<host>-<pid>.jsonl` until the command exits. The builder keys GPUs by UUID, so each physical GPU is one lane however many jobs saw it, and when the GPUs come from several jobs each lane is named after what runs on it: `trainer r0 GPU`, `vLLM 0 GPU`, with `· h1` when they are on different hosts (hosts are numbered, never named, in a bundle).
 
 ## Automatic capture in the rollout child
 

@@ -7,6 +7,8 @@ Telemetry sidecar, started by trainer rank 0. One JSON line per tick (2 Hz) in `
 - the host: CPU %, memory, NIC byte counters
 - the vLLM server's `/metrics`, per engine
 
+With `--gpu-log` it only samples the GPUs, for `agprof exec --out` (see `gpu_log`).
+
 It also probes `/health` on a new connection every 0.5 s (`health_probe.jsonl`) and runs py-spy on four processes from
 the moment `pyspy_go` appears until `pyspy_stop` does.
 
@@ -19,6 +21,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import threading
 import time
@@ -48,6 +51,8 @@ class Gpus:
         self.nv = nv
         nv.nvmlInit()
         self.handles = [nv.nvmlDeviceGetHandleByIndex(i) for i in range(nv.nvmlDeviceGetCount())]
+        # NVML only sees the job's own GPUs, numbered from 0 in every job: a GPU is its UUID, on this host
+        status["host"] = socket.gethostname()
         status["gpus"] = [
             {"nvml_index": i, "name": nv.nvmlDeviceGetName(h), "uuid": nv.nvmlDeviceGetUUID(h),
              "pci": nv.nvmlDeviceGetPciInfo(h).busId, "mem_total_gb": nv.nvmlDeviceGetMemoryInfo(h).total / 2**30}
@@ -385,6 +390,28 @@ class PySpy:
             self.finished = True
 
 
+# ------------------------------------------------------------------------------------------------------------- GPU log
+def gpu_log(out, parent, argv):
+    """`agprof exec --out OUT`: the GPUs of the wrapped command's job, in `OUT/ext/gpu-<host>-<pid>.jsonl`. A job's NVML
+    sees only its own GPUs, so a vLLM started in another job (or on another host) than the trainer is sampled here.
+    First line: the GPUs and the command; then one line per tick until the command exits. No GPU: no file."""
+    status = {}
+    try:
+        gpus = Gpus(status)
+    except Exception:  # noqa: BLE001
+        return
+    if not gpus.handles:
+        return
+    with open(os.path.join(out, "ext", f"gpu-{status['host']}-{parent}.jsonl"), "a", buffering=1) as f:
+        f.write(json.dumps({"k": "gpus", "t": time.time(), "host": status["host"], "argv": argv, "gpus": status["gpus"],
+                            "fields": status["fields"]}) + "\n")  # fmt: skip
+        next_t = time.time()
+        while not _stop.is_set() and psutil.pid_exists(parent):
+            f.write(json.dumps({"k": "gpu", "t": time.time(), "gpu": gpus.sample()}) + "\n")
+            next_t += PERIOD
+            time.sleep(max(0.0, next_t - time.time()))
+
+
 # ----------------------------------------------------------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser()
@@ -392,10 +419,13 @@ def main():
     ap.add_argument("--parent", type=int, required=True)
     ap.add_argument("--vllm-url", default=None)
     ap.add_argument("--pyspy-bin", default=None)
+    ap.add_argument("--gpu-log", nargs=argparse.REMAINDER, default=None, metavar="ARGV", help="only log the GPUs (agprof exec)")
     a = ap.parse_args()
     out = a.out
     signal.signal(signal.SIGTERM, _on_term)
     signal.signal(signal.SIGINT, _on_term)
+    if a.gpu_log is not None:
+        return gpu_log(out, a.parent, a.gpu_log)
 
     status = {"t_start": time.time()}
     try:

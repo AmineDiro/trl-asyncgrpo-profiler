@@ -173,6 +173,8 @@ function agg(arr, w0, w1, how = "mean") {
   if (!n) return null;
   return how === "max" ? mx : s / n;
 }
+// "GPU 1", or with GPUs from several jobs "vLLM 0 GPU · h1": index 0 in two jobs is two GPUs
+const gpuName = (g) => R.gpuMeta[g]?.label || `GPU ${g}`;
 function gpuSeries(node, key) {
   const gs = R.gpuOf[node] || [];
   return gs.map((g) => R.series.gpu?.[g]?.[key]).filter(Boolean);

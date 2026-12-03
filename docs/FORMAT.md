@@ -16,6 +16,8 @@ profiles/qwen-4gpu/
   rollout.jsonl
   ext/envsrv-<pid>.jsonl  an OpenEnv server under `agprof exec --out`: sandboxes, trials, model calls, and what its
                           sandboxes' in-box kit read back (commands, processes, clock brackets) (docs/SANDBOX.md)
+  ext/gpu-<host>-<pid>.jsonl  any command under `agprof exec --out` on a GPU host: its job's GPUs (UUID, NVML
+                          samples, pids), for a vLLM in a job of its own whose GPU the trainer's sidecar cannot see
   ext/stacks/*.txt        py-spy chunks of sampled sandboxes (AGPROF_SANDBOX_STACKS), named by the `istk` records
   telemetry.jsonl         sidecar: GPU, process, host, vLLM samples
   health_probe.jsonl      sidecar: /health probe
