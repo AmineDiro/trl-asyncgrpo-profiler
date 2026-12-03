@@ -367,11 +367,21 @@ def test_no_agent_without_an_agent_run(tmp_path):
 
 def test_slow_start_and_install_get_a_finding(tmp_path):
     """The fixture's boxes start in 1.1 to 8 s (median 4 s, Apptainer) and install the agent in 2.5 s: one finding, for
-    the start. With every start call cut to 1 s, none."""
+    the start, with the env server's loop lag (blocked 4.4 s of its 60 s, max 1.2 s), measured facts only. Without the
+    lag records the finding is the median alone; with every start call cut to 1 s, none."""
     _, manifest = built(tmp_path)
     slow = manifest["meta"]["summary"]["sandbox"]["slow"]
-    assert len(slow) == 1 and slow[0].startswith("Sandbox start takes 4.0 s (median): Harbor's Apptainer bootstrap usually runs apt-get")
-    assert slow[0].endswith("(docs/SANDBOX.md, Making sandboxes start fast)")
+    assert slow == ["Sandbox start takes 4.00 s (median); the env server event loop was blocked 4.4 s in total over 41 stalls (7% of its 60 s), "
+                    "max 1.20 s (env server lane) (docs/SANDBOX.md, Making sandboxes start fast)"]  # fmt: skip
+    path = str(tmp_path / "cap.agprof")
+    assert f"SLOW {slow[0]}" in check_bundle(path)[1]
+
+    def no_lag(path):
+        recs = [json.loads(line) for line in open(path)]
+        open(path, "w").write("\n".join(json.dumps(r) for r in recs if r["k"] != "lag") + "\n")
+
+    _, manifest = built(tmp_path / "nolag", edit=no_lag)
+    assert manifest["meta"]["summary"]["sandbox"]["slow"] == ["Sandbox start takes 4.00 s (median) (docs/SANDBOX.md, Making sandboxes start fast)"]
 
     def fast(path):
         recs = [json.loads(line) for line in open(path)]
@@ -382,3 +392,46 @@ def test_slow_start_and_install_get_a_finding(tmp_path):
 
     _, manifest = built(tmp_path / "fast", edit=fast)
     assert manifest["meta"]["summary"]["sandbox"]["slow"] is None
+
+
+@pytest.mark.parametrize("ext_only", [False, True], ids=["with-trainer", "ext-only"])
+def test_env_server_loop_and_stacks(tmp_path, ext_only):
+    """The env server's own records: its loop stalls and loop-thread CPU in `extra/envsrv.json` (times from the run's
+    start), its py-spy run as the flame `envsrv_0` of the loop's thread only (the pool thread dropped, the selector wait
+    as one idle block, the select under subprocess.run kept as work), and the numbers in the summary and `agprof check`."""
+    e, manifest = built(tmp_path, ext_only=ext_only)
+    T0 = manifest["meta"]["t0_unix"]
+    (srv,) = e["extra/envsrv.json"]["servers"]
+    assert (srv["i"], srv["key"], srv["name"]) == (0, "envsrv_0", "envsrv-100")
+    assert srv["lag_n"] == 41 and srv["lag_s"] == pytest.approx(4.4, abs=0.01) and srv["lag_max_s"] == pytest.approx(1.2)
+    assert srv["lag"][0] == [pytest.approx(sbx_fixture.T + 0.5 - T0, abs=1e-3), pytest.approx(0.08, abs=1e-4)]
+    assert len(srv["cpu"]) == 60 and srv["cpu_share"] == pytest.approx((57 * 0.4 + 3 * 0.9) / 60, abs=1e-3)
+    assert srv["cpu"][12] == [pytest.approx(sbx_fixture.T + 12 - T0, abs=1e-3), pytest.approx(sbx_fixture.T + 13 - T0, abs=1e-3), 0.9]
+    assert srv["stacks"] == {"how": "fixed", "window": [pytest.approx(sbx_fixture.T + 20 - T0, abs=1e-3), pytest.approx(sbx_fixture.T + 50 - T0, abs=1e-3)],
+                             "samples": 1000, "busy": 0.7}  # fmt: skip
+    F = e["flames/envsrv_0.json"]
+    assert (F["total_samples"], F["idle_samples"], F["rate_hz"], F["thread"]) == (1000, 300, 100, "event loop")
+    assert F["stacks"]["event loop idle (waiting for I/O)"] == 300
+    assert not any("ThreadPoolExecutor" in st or "queue.py" in st or st.startswith("thread") for st in F["stacks"])
+    stop = [n for st, n in F["stacks"].items() if "SingularityEnvironment.stop" in st]
+    assert stop == [500] and next(st for st in F["stacks"] if "SingularityEnvironment.stop" in st).endswith("select (selectors.py:415)")
+    assert manifest["sections"]["flames"]["envsrv_0"]["rate_hz"] == 100
+    assert manifest["capture"]["collectors"]["flames"]["envsrv_0"] == {"ok": True, "samples": 1000}
+    assert manifest["meta"]["summary"]["sandbox"]["envsrv"] == [{k: srv[k] for k in ("i", "span_s", "lag_n", "lag_s", "lag_max_s", "cpu_share", "stacks")}]
+    notes = check_bundle(str(tmp_path / "cap.agprof"))[1]
+    assert "env server 0: event loop blocked 4.4 s over 41 stalls, max 1.20 s; loop thread on CPU 42%; stacks: 1000 samples, loop busy 70%" in notes
+
+
+def test_env_server_without_stacks_says_why(tmp_path):
+    """A server whose py-spy did not run: no flame, the reason in the summary, the collectors and `agprof check`."""
+
+    def off(path):
+        recs = [json.loads(line) for line in open(path)]
+        recs = [r for r in recs if r["k"] != "srvstk"] + [{"k": "srvstk", "t": sbx_fixture.T, "on": False, "why": "no py-spy binary (set AGPROF_PYSPY)"}]
+        open(path, "w").write("\n".join(json.dumps(r) for r in recs) + "\n")
+
+    e, manifest = built(tmp_path, edit=off)
+    assert "flames/envsrv_0.json" not in e
+    assert e["extra/envsrv.json"]["servers"][0]["stacks"] == {"how": None, "why": "no py-spy binary (set AGPROF_PYSPY)"}
+    assert manifest["capture"]["collectors"]["flames"]["envsrv_0"]["ok"] is False
+    assert any(n.endswith("; no stacks: no py-spy binary (set AGPROF_PYSPY)") for n in check_bundle(str(tmp_path / "cap.agprof"))[1])

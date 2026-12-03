@@ -106,6 +106,8 @@ Every lane shares one time axis. The strip at the top is the whole run with the 
 
 **queue depth.** Samples waiting in the queue between the rollout worker and trainer rank 0.
 
+**env server event loop.** With an env server under `agprof exec --out` (Harbor/OpenEnv sandboxes): the moments its one event loop was blocked, darker the longer, and a line for the CPU of the loop's thread. A click opens its drilldown section with its stalls and CPU stacks. See docs/SANDBOX.md, "The env server".
+
 **API reply delay.** How long a `GET /health` on a new connection took to be answered, probed every 0.5 s. Darker is slower; the scale tops out at 10 s. It measures how responsive vLLM's API servers are, independently of the trainer.
 
 **Resource lanes.** Chosen with the buttons above the timeline: GPU utilization per GPU (default), CPU per process (100% = one core), GPU memory, or NVLink and loopback traffic. From NVML and psutil, sampled twice a second.

@@ -152,6 +152,7 @@ function sbxAll(el) {
   if (stkWarn) h += `<p class="small sbx-cov"><span class="chip warn">stacks cost</span> ${esc(stkWarn[0].toUpperCase() + stkWarn.slice(1))}. Sample fewer sandboxes (AGPROF_SANDBOX_STACKS=N) or at a lower rate (AGPROF_SANDBOX_STACKS_RATE) when these timings matter.</p>`;
   for (const f of sbSlowStart()) h += `<p class="small sbx-cov"><span class="chip warn">slow start</span> ${f}.</p>`;
   h += sbxWhere(ros);
+  for (const s of R.srv) h += `<p class="small sbx-srv">${srvLine(s)}</p>`;
   // ---- all rollouts
   const list = sbxList(), pages = Math.max(1, Math.ceil(list.length / SB_PAGE));
   SBV.page = Math.min(Math.max(0, SBV.page || 0), pages - 1);
@@ -185,6 +186,7 @@ function sbxAll(el) {
   const cl = $(".sbx-clear", el); if (cl) cl.onclick = () => { SBV.lvl = null; SBV.at = null; SBV.page = 0; sbxAll(el); };
   $$(".sbx-pg", el).forEach((b) => (b.onclick = () => { SBV.page = +b.dataset.p; sbxAll(el); }));
   $$("a[data-ro]", el).forEach((a) => (a.onclick = (e) => { e.preventDefault(); sbxOpen(+a.dataset.ro); }));
+  srvWire(el);
 }
 function sbxCapNote() {
   const cap = sbCap(); if (!cap.envs && !cap.starts) return "";
@@ -1154,13 +1156,15 @@ function sbLaneLegend() {
   return `<span class="sep">sandboxes:</span><span><i style="background:${L.busy}"></i>busy (a call running)</span><span><i style="background:${L.idle}"></i>idle</span><span><i style="background:${hatchCss(L.starting)}"></i>starting</span>${cap.envs || cap.starts ? `<span><i style="background:${hatchCss(L.waiting)}"></i>waiting for a start slot</span>` : ""}<span><i style="background:${L.stopping}"></i>stopping</span>`
     + `<div class="tl-note" style="border-left-color:var(--ph-agent)"><b>Sandboxes lane.</b> How many sandboxes are alive, stacked by state: busy while the env server runs a call in them (setup, the agent run, grading), idle while up with no call, starting from the moment one is asked for until it is up, stopping until it is gone. ${cap.envs ? `The dashed line is the env server's MAX_CONCURRENT_ENVS = ${cap.envs}; grey hatching is sandboxes asked for and waiting for a start slot.` : cap.starts ? `The env server allows ${cap.starts} sandbox starts at once; grey hatching is sandboxes waiting for a start slot.` : "No cap was set on the env server, so there is no line and nothing to wait for."} Click the lane to list the rollouts alive at that moment in the drilldown's Sandboxes section. A rollout shown here from its sandbox view (Show on the timeline) draws its phases and its agent loop along the bottom of the lane: magenta model calls, blue tool commands, grey hatching the agent's own time.</div>`;
 }
-// a slow sandbox start or agent install: the median of r.ph over the rollouts that have the phase, above 3 s (the
-// builder's slow_phases says the same from the sandboxes table, for `agprof check`)
-function sbSlowStart() {
+// a slow sandbox start or agent install: the median of r.ph over the rollouts that have the phase, above 3 s, and the
+// env server's loop lag when it is high; measured facts only (the builder's slow_phases says the same from the
+// sandboxes table, for `agprof check`). `html`: the lag's pointer is a button to the env server's section
+function sbSlowStart(html = true) {
   const X = R.sbx, med = (k) => { const v = X.ros.map((r) => r.ph[k]).filter((x) => x > 0); return v.length ? quant(v, 0.5) : null; };
-  const start = med("start"), setup = med("setup"), apptainer = X.ros.some((r) => ["singularity", "apptainer"].includes(X.S.backend[r.i])), doc = "(docs/SANDBOX.md, Making sandboxes start fast)", out = [];
-  if (start > 3) out.push(`Sandbox start takes ${fmtS(start)} (median): ${apptainer ? "Harbor's Apptainer bootstrap usually runs apt-get and pip in every box, and a mounted .sif adds FUSE per box. Pre-bake the image and run it from an unpacked directory" : "the box's bootstrap usually installs its exec server in every box. Pre-bake the image"} ${doc}`);
-  if (setup > 3) out.push(`Agent install takes ${fmtS(setup)} (median): Harbor usually installs the agent in every box. Pre-bake it into the image ${doc}`);
+  const start = med("start"), setup = med("setup"), doc = "(docs/SANDBOX.md, Making sandboxes start fast)", out = [];
+  const lag = srvLagLine(), tail = (lag ? "; " + (html ? lag : lag.replace(/ \(<button[^]*$/, " (env server lane)")) : "") + " " + doc;
+  if (start > 3) out.push(`Sandbox start takes ${fmtS(start)} (median)${tail}`);
+  if (setup > 3) out.push(`Agent install takes ${fmtS(setup)} (median)${tail}`);
   return out;
 }
 // a phase-ranked bottleneck line for a sandbox run (every rollout's time is a sandbox call, so "running tools" says nothing)
@@ -1169,5 +1173,75 @@ function sbFinding() {
   const wall = ros.reduce((a, r) => a + r.wall, 0); if (!wall) return null;
   const tot = {}; for (const r of ros) for (const p of ["wait", ...SB_PH]) tot[p] = (tot[p] || 0) + r.ph[p];
   const [p, v] = Object.entries(tot).sort((a, b) => b[1] - a[1])[0], name = p === "wait" ? "waiting for a sandbox start slot" : `sandbox ${SB_PH_LABEL[p]}`;
-  return [v / wall, { h: `${name[0].toUpperCase() + name.slice(1)} takes ${pct(v / wall)} of rollout time`, p: `${fmtS(v / ros.length)} per rollout on average, over ${ros.length} rollouts with a sandbox.${(() => { const nx = Object.entries(tot).filter(([k, x]) => k !== p && x / wall > 0.05).sort((a, b) => b[1] - a[1]).map(([k, x]) => `${k === "wait" ? "start-slot wait" : SB_PH_LABEL[k]} ${pct(x / wall)}`); return nx.length ? ` Next: ${nx.join(", ")}.` : ""; })()}${sbSlowStart().map((f) => ` ${f}.`).join("")}`, go: { sbx: true }, btn: "Show the sandboxes" }];
+  return [v / wall, { h: `${name[0].toUpperCase() + name.slice(1)} takes ${pct(v / wall)} of rollout time`, p: `${fmtS(v / ros.length)} per rollout on average, over ${ros.length} rollouts with a sandbox.${(() => { const nx = Object.entries(tot).filter(([k, x]) => k !== p && x / wall > 0.05).sort((a, b) => b[1] - a[1]).map(([k, x]) => `${k === "wait" ? "start-slot wait" : SB_PH_LABEL[k]} ${pct(x / wall)}`); return nx.length ? ` Next: ${nx.join(", ")}.` : ""; })()}${sbSlowStart(false).map((f) => ` ${f}.`).join("")}`, go: { sbx: true }, btn: "Show the sandboxes" }];
+}
+
+// ---------------------------------------------------------------- the env server (extra/envsrv.json)
+// the servers, with only numbers where numbers are drawn (a bundle from anyone)
+function prepSrv() {
+  const nums = (a, k) => (Array.isArray(a) ? a.filter((x) => Array.isArray(x) && x.length >= k && x.slice(0, k).every((v) => typeof v === "number")) : []);
+  const n = (v) => (typeof v === "number" && isFinite(v) ? v : null);
+  R.srv = (R.envsrv?.servers || []).filter((s) => s && typeof s === "object").map((s, i) => ({
+    i, key: "envsrv_" + i, lag: nums(s.lag, 2), cpu: nums(s.cpu, 3), span_s: n(s.span_s) || 0, lag_n: n(s.lag_n) || 0, lag_s: n(s.lag_s) || 0,
+    lag_max_s: n(s.lag_max_s), cpu_share: n(s.cpu_share),
+    stacks: s.stacks && typeof s.stacks === "object" ? { how: s.stacks.how, why: s.stacks.why, samples: n(s.stacks.samples), busy: n(s.stacks.busy), window: nums([s.stacks.window], 2)[0] || [0, 0] } : null,
+  }));
+}
+// One Harbor/OpenEnv env server per `agprof exec --out` process: `lag` [[t, s]] the stalls of its event loop (the loop
+// woke a 100 ms heartbeat late by s), `cpu` [[t0, t1, share]] the CPU time of the loop's thread, and the numbers below.
+// Its py-spy run is the flame `envsrv_<i>` (the loop's thread only).
+const SRV_HIGH_SHARE = 0.02, SRV_HIGH_MAX = 0.5, SRV_IDLE = "event loop idle (waiting for I/O)";   // build/sandbox.py LAG_HIGH_*: from here the slow findings name the lag
+const srvName = (s) => (R.srv.length > 1 ? `Env server ${s.i}` : "Env server");   // s.i: a number (prepSrv)
+const srvHigh = (s) => s.lag_s >= SRV_HIGH_SHARE * Math.max(1e-9, s.span_s) || (s.lag_max_s || 0) >= SRV_HIGH_MAX;
+// the measured lag line the slow findings carry (the builder's lag_line says the same for `agprof check`)
+function srvLagLine() {
+  const hi = R.srv.filter(srvHigh); if (!hi.length) return "";
+  return hi.map((s) => `the env server${R.srv.length > 1 ? " " + s.i : ""} event loop was blocked ${fmtS(s.lag_s)} in total over ${fmtI(s.lag_n)} stalls (${pct(s.lag_s / Math.max(1e-9, s.span_s))} of its ${fmtS(s.span_s)}), max ${fmtS(s.lag_max_s)}`).join("; ") + ` (<button class="lnk srv-go" data-srv="${esc(hi[0].key)}">env server lane</button>)`;
+}
+// stalls and loop-thread CPU of one server between a and b
+function srvIn(s, a, b) {
+  let n = 0, tot = 0, mx = 0, c = 0, dt = 0;
+  for (const [t, d] of s.lag) { const v = Math.min(b, t + d) - Math.max(a, t); if (v > 0) { n++; tot += v; mx = Math.max(mx, d); } }
+  for (const [t0, t1, sh] of s.cpu) { const v = Math.min(b, t1) - Math.max(a, t0); if (v > 0) { c += sh * v; dt += v; } }
+  return { n, tot, mx, cpu: dt ? c / dt : null };
+}
+function srvLine(s) {
+  const st = s.stacks;
+  return `<b>${esc(srvName(s))}</b> event loop: ${st?.busy != null ? `busy <b class="mono">${pct(st.busy)}</b> of py-spy's samples (${fmtS(st.window[0])} → ${fmtS(st.window[1])}) · ` : ""}${s.cpu_share != null ? `thread on CPU <b class="mono">${pct(s.cpu_share)}</b> · ` : ""}blocked <b class="mono">${fmtS(s.lag_s)}</b> in total over ${fmtI(s.lag_n)} stalls (${pct(s.lag_s / Math.max(1e-9, s.span_s))} of its ${fmtS(s.span_s)}), max <b class="mono">${fmtS(s.lag_max_s ?? 0)}</b> <button class="lnk srv-go" data-srv="${esc(s.key)}">open</button>`;
+}
+function srvWire(el) { $$(".srv-go", el).forEach((b) => (b.onclick = (e) => { e.stopPropagation(); select(b.dataset.srv); })); }
+function drawSrvLane(ctx, X, r, v0, v1, clipL, w) {
+  const s = r.srv, c = cssv("--c-wait");
+  // stalls: a heat strip, darker the longer the loop was blocked (1 s and more is full), as the rollout worker's lane
+  ctx.fillStyle = c;
+  for (const [t, d] of s.lag) { if (t + d < v0 || t > v1) continue; ctx.globalAlpha = clamp(d / 1, 0.06, 1); ctx.fillRect(X(t), r.y, Math.max(0.6, X(t + d) - X(t)), r.h); }
+  ctx.globalAlpha = 1;
+  // the loop thread's CPU share, a line from the bottom (0) to the top (one full core)
+  if (s.cpu.length) {
+    ctx.strokeStyle = cssv("--ink"); ctx.globalAlpha = 0.7; ctx.lineWidth = 1.2; ctx.beginPath(); let on = false;
+    for (const [t0, t1, sh] of s.cpu) { if (t1 < v0 || t0 > v1) { on = false; continue; } const y = r.y + r.h - sh * (r.h - 2) - 1; if (!on) { ctx.moveTo(X(t0), y); on = true; } else ctx.lineTo(X(t0), y); ctx.lineTo(X(t1), y); }
+    ctx.stroke(); ctx.globalAlpha = 1;
+  }
+}
+function srvLaneTip(card, r, t) {
+  const s = r.srv, st = s.lag.find(([a, d]) => a <= t && a + d >= t), cp = s.cpu.find(([a, b]) => a <= t && b >= t);
+  const near = srvIn(s, t - 5, t + 5);
+  const cpu = cp ? `The loop's thread was on CPU ${pct(cp[2])} of ${fmtS(cp[0])} → ${fmtS(cp[1])}.` : "";
+  return st ? card(cssv("--c-wait"), `blocked ${fmtS(st[1])}`, `The env server's event loop ran code that did not yield from ${fmtS(st[0])} to ${fmtS(st[0] + st[1])}: every sandbox call it serves (start, exec, stop, the model-call proxy) waited. ${cpu}`, `${fmtI(near.n)} stalls, ${fmtS(near.tot)} blocked within ±5 s`)
+    : card(cssv("--soft"), "not blocked here", `No stall of the env server's event loop at this moment (a stall is a 100 ms heartbeat woken 50 ms late or more). ${cpu}`, near.n ? `${fmtI(near.n)} stalls, ${fmtS(near.tot)} blocked within ±5 s` : "");
+}
+function srvLegend() {
+  if (!R.srv.length) return "";
+  return `<span class="sep">env server event loop:</span><span><i style="background:var(--c-wait)"></i>blocked (darker = longer, 1 s and more full)</span>${R.srv.some((s) => s.cpu.length) ? `<span><i style="background:var(--ink);height:2px;vertical-align:3px"></i>loop thread on CPU (bottom 0, top one core)</span>` : ""}`
+    + `<div class="tl-note" style="border-left-color:var(--c-wait)"><b>Env server event loop lane.</b> The Harbor/OpenEnv env server runs every sandbox's start, commands, file copies and stop, and proxies the agents' model calls, on one asyncio event loop in one thread. Red marks the moments that loop was blocked: a heartbeat task asked to wake after 100 ms and woke 50 ms or more late, so nothing else on the loop ran meanwhile.${R.srv.some((s) => s.cpu.length) ? " The line is the CPU time of the loop's thread, once a second." : ""} Click the lane for the server's section: its stalls and its CPU stacks.</div>`;
+}
+function paneSrvLoop(p, s) {
+  const S = STATS, w = srvIn(s, S.w0, S.w1), st = s.stacks, F = R.flames?.[s.key];
+  const top = s.lag.slice().sort((a, b) => b[1] - a[1]).slice(0, 12);
+  p.innerHTML = `<div class="small">${srvLine(s)}</div>
+  <p class="small">In the window (${fmtS(S.w0)} → ${fmtS(S.w1)}): blocked <b class="mono">${fmtS(w.tot)}</b> over ${fmtI(w.n)} stalls (${pct(w.tot / Math.max(1e-9, S.w1 - S.w0))}), longest <b class="mono">${fmtS(w.mx)}</b>${w.cpu != null ? `; thread on CPU <b class="mono">${pct(w.cpu)}</b>` : ""}.</p>
+  <p class="small">${st?.samples ? `CPU stacks: py-spy on the server's own process at ${esc(F?.rate_hz ?? "?")} Hz, ${st.how === "trainer" ? "over the trainer's py-spy steps" : "over a fixed window (AGPROF_ENVSRV_PYSPY)"}, the event loop's thread only; samples where the loop waited for I/O are the block “event loop idle”.` : st?.why ? `No CPU stacks: ${esc(st.why)}.` : "No CPU stacks: the server did not sample itself (an older capture, or it stopped before its window)."}</p>
+  <h4 style="margin:8px 0 0;font-size:14px">Longest stalls</h4>${top.length ? `<table class="srv-stalls"><tr><th class="n">at</th><th class="n">blocked</th><th></th></tr>${top.map(([t, d]) => `<tr><td class="n mono">${fmtS(t)}</td><td class="n mono">${fmtS(d)}</td><td><button class="lnk srv-at" data-t="${t}" data-d="${d}">show on the timeline</button></td></tr>`).join("")}</table>` : `<p class="small">No stall recorded.</p>`}`;
+  srvWire(p);
+  $$(".srv-at", p).forEach((b) => (b.onclick = () => { const t = +b.dataset.t, d = +b.dataset.d; zoomTo(t - Math.max(2, 4 * d), t + d + Math.max(2, 4 * d)); }));
 }

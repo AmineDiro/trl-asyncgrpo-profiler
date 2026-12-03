@@ -13,6 +13,7 @@ const tip = $("#tip");
 const fmtS = (s) => {
   if (s == null || !isFinite(s)) return "–";
   if (s === 0) return "0 s";
+  if (s < 0) return "−" + fmtS(-s);   // a time before the run's start (an env server sampled before the trainer began)
   if (s < 0.001) return (s * 1e6).toFixed(0) + " µs";
   if (s < 1) return (s * 1000).toFixed(s < 0.01 ? 1 : 0) + " ms";
   if (s < 60) return s.toFixed(s < 10 ? 2 : 1) + " s";
@@ -111,6 +112,7 @@ function prep(run) {
   R.procIds = Object.keys(run.series?.proc || {});
   prepTools();
   prepSandbox();
+  prepSrv();
   // requests carry no engine index when they go through one endpoint: split them evenly over the engines
   R.noServer = R.vllms.length > 1 && R.reqs.every((r) => r[3] == null);
   // /health probes -> "a request sent at this tick waited this long", on the sample grid

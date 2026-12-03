@@ -13,7 +13,10 @@ Then the pager, the keyboard, and the waterfall at phone width.
 --ro: the rollout to open (default: the one with the most commands inside); --min-cmds: command rows One rollout must
 have (0 for a bundle with no inside records); --calls: names the Tools -> Calls table must list; --stacks: the rollout
 has stacks: check its flame, the flame of its `python3` tool call (a click on that command's row) and the stacks note;
---quick: only the checks on every rollout, the pager, the keyboard and phone width (a real capture's bundle).
+--quick: only the checks on every rollout, the pager, the keyboard and phone width (a real capture's bundle);
+--envsrv N: the bundle has N env servers with loop stalls: their lanes ("env server event loop"), the hover on a stall,
+a click into the Env server section (its numbers, the longest stalls, back to the timeline), the line in Sandboxes ->
+All rollouts; --envsrv-stacks: the server sampled itself, so the section has its CPU stacks (flame, self time, idle).
 """
 import argparse, os, socket, subprocess, sys, time, zlib
 from pathlib import Path
@@ -27,6 +30,8 @@ ap.add_argument("--slow", type=int, choices=(0, 1), help="1: All rollouts must s
 ap.add_argument("--cmd-frame", default="fib (solve.py", help="with --stacks: a frame every stack of the python3 tool call holds")
 ap.add_argument("--stacks-off", type=int, default=1, help="with --stacks: 1 when a sandbox's stacks went off (ptrace denied)")
 ap.add_argument("--cap", type=int, default=0, help="the MAX_CONCURRENT_ENVS the lane must draw (0: none, no dashed line)")
+ap.add_argument("--envsrv", type=int, default=0, help="env servers with loop stalls the bundle has (0: do not check)")
+ap.add_argument("--envsrv-stacks", action="store_true", help="with --envsrv: the first server has its CPU stacks")
 args = ap.parse_args()
 out = Path(args.shots); out.mkdir(parents=True, exist_ok=True)
 # a port of this job's own: jobs on one node must not share one
@@ -101,6 +106,49 @@ def pager_keys_phone(page, b):
     ph.close()
     f = page.evaluate("""(() => { SBV.at = 1e9; SBV.lvl = 'x'; goTo({ sbx: true }); return [SBV.at, SBV.lvl, document.querySelectorAll('#d-pane tr[data-ro]').length > 0]; })()""")
     need(f == [None, None, True], f"a finding's 'Show the sandboxes' clears the list's filters ({f})")
+def envsrv_check(page, sfx):
+    """The env server's lane, its hover and click, its drilldown section and the line in Sandboxes -> All rollouts."""
+    rows = page.evaluate("TL.rows.filter((r) => r.kind === 'envsrv').map((r) => r.label)")
+    want = ["env server event loop"] if args.envsrv == 1 else [f"env server {i} event loop" for i in range(args.envsrv)]
+    need(rows == want, f"the timeline has one event-loop lane per env server ({rows})")
+    t, d = page.evaluate("(() => { const s = R.srv[0], l = s.lag.slice().sort((a, b) => b[1] - a[1])[0]; return l; })()")
+    page.evaluate(f"setView({t} - 20, {t + d} + 20, true)"); page.wait_for_timeout(400)
+    page.locator("#lanes").scroll_into_view_if_needed(); box = page.locator("#lanes").bounding_box()
+    y = page.evaluate("(() => { const r = TL.rows.find((r) => r.kind === 'envsrv'); return r.y + r.h / 2; })()")
+    x = page.evaluate(f"TL.lab + (({t + d / 2} - VIEW[0]) / (VIEW[1] - VIEW[0])) * (TL.w - TL.lab - 8)")
+    page.mouse.move(box["x"] + x, box["y"] + y); page.wait_for_timeout(300)
+    tip = page.locator("#tip").inner_text()
+    need(tip.split("\n")[1].startswith("blocked"), f"hovering the longest stall says how long the loop was blocked ({tip[:120]!r})")
+    page.locator("#tlcard").screenshot(path=str(out / f"envsrv-lane{sfx}.png"))
+    page.locator("#lanes").scroll_into_view_if_needed(); box = page.locator("#lanes").bounding_box()  # the screenshot scrolls
+    page.mouse.click(box["x"] + x, box["y"] + y); page.wait_for_timeout(600)
+    st = page.evaluate("({sel: selNode, title: document.querySelector('#d-title').innerText, tabs: [...document.querySelectorAll('#d-tabs button')].map((b) => b.innerText), pick: document.querySelector('#d-pick button[data-n=\"envsrv_0\"]')?.getAttribute('aria-pressed'), pane: document.querySelector('#d-pane').innerText, stalls: document.querySelectorAll('#d-pane .srv-at').length})")
+    need(st["sel"] == "envsrv_0" and st["title"].startswith("Env server") and st["pick"] == "true", f"a click on the lane opens the Env server section, marked in the picker ({st['sel']}, {st['title']!r})")
+    need(st["tabs"] == (["Event loop", "CPU stacks"] if args.envsrv_stacks else ["Event loop"]), f"the section's tabs ({st['tabs']})")
+    need("blocked" in st["pane"] and "In the window" in st["pane"] and st["stalls"] >= 1, f"Event loop gives the stalls in the whole capture and in the window, and the longest ones ({st['stalls']} listed)")
+    page.locator("#drill").screenshot(path=str(out / f"envsrv-loop{sfx}.png"))
+    page.locator("#d-pane .srv-at").first.click(); page.wait_for_timeout(500)
+    v = page.evaluate(f"[VIEW[0] <= {t} && {t + d} <= VIEW[1], VIEW[1] - VIEW[0]]")
+    need(v[0] and v[1] < 120, f"'show on the timeline' zooms onto the longest stall ({v})")
+    if args.envsrv_stacks:
+        page.locator('#d-tabs button[data-k="cpu:envsrv_0"]').click(); page.wait_for_timeout(600)
+        c = page.evaluate("({canvas: !!document.querySelector('#d-pane canvas.flame'), rows: document.querySelectorAll('#d-pane .selftop tr').length - 1, text: document.querySelector('#d-pane').innerText.slice(0, 600)})")
+        need(c["canvas"] and c["rows"] >= 1 and "event loop idle" in c["text"] and "thread only" in c["text"], f"CPU stacks: the loop thread's flame and self time, with its idle share ({c['rows']} self-time rows)")
+        page.locator("#drill").screenshot(path=str(out / f"envsrv-stacks{sfx}.png"))
+    if page.evaluate("!!(R.sbx && R.sbx.ros.length)"):
+        page.evaluate("sbxShow('all', false)"); page.wait_for_timeout(400)
+        line = page.locator("#d-pane .sbx-srv").first
+        need(line.count() == 1 and "event loop" in line.inner_text() and "blocked" in line.inner_text(), "Sandboxes -> All rollouts has the env server's line")
+        line.screenshot(path=str(out / f"envsrv-sandboxes-line{sfx}.png"))
+        line.locator(".srv-go").click(); page.wait_for_timeout(400)
+        need(page.evaluate("selNode") == "envsrv_0", "the line's 'open' goes to the Env server section")
+        slow = page.evaluate("sbxShow('all', false), [...document.querySelectorAll('#d-pane .sbx-cov')].map((e) => e.innerText).filter((x) => x.startsWith('slow start'))")
+        for s in slow:
+            need(not any(w in s for w in ("apt", "pip", "Pre-bake", "usually")), f"the slow finding states measured facts only ({s[:160]!r})")
+        if slow:
+            page.locator("#d-pane .sbx-cov").filter(has_text="slow start").first.screenshot(path=str(out / f"envsrv-slow-chip{sfx}.png"))
+
+
 try:
     with sync_playwright() as p:
         b = p.chromium.launch(executable_path=str(next(Path.home().glob(".cache/ms-playwright/chromium_headless_shell-1187/*/headless_shell"))))
@@ -123,6 +171,8 @@ try:
                     need((n > 0) == bool(args.slow), f"All rollouts {'shows' if args.slow else 'has no'} slow start or install finding ({n})")
                 if args.quick:
                     pager_keys_phone(page, b)
+            if args.envsrv and args.quick:
+                envsrv_check(page, sfx)
             if args.quick:
                 page.close(); break
             info = page.evaluate("""() => ({trainers: R.trainers.length, sandboxes: R.sbx ? R.sbx.S.sb.length : 0, rollouts: R.sbx ? R.sbx.ros.length : 0,
@@ -411,6 +461,8 @@ try:
                     page.locator("#sbw").screenshot(path=str(out / f"one-rollout-clock-{clk}.png"))
                     note = page.locator("#sbd").inner_text()
                     need(("aligned to" if clk == "sb" else "durations only") in note, f"the {clk} sandbox's detail gives its clock: {note[:160]!r}")
+            if args.envsrv:
+                envsrv_check(page, sfx)
             page.close()
         b.close()
 finally:

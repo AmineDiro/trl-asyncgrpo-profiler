@@ -10,6 +10,7 @@ function tlRows() {
   if (R.trainers.length || R.series.queue) rows.push({ id: "rollout", label: "rollouts running", h: 72, kind: "rollout" });   // not for an env server profiled on its own
   if (R.tl && R.series.tools) rows.push({ id: "tools", label: R.tl.tw && R.tl.n ? "tool calls, task waits" : R.tl.tw ? "task waits" : "tool calls", h: 104, kind: "tools" });
   if (R.sbx) rows.push({ id: "sandboxes", label: "sandboxes", h: 70, kind: "sandboxes" });
+  for (const s of R.srv) rows.push({ id: s.key, label: R.srv.length > 1 ? `env server ${s.i} event loop` : "env server event loop", h: 26, kind: "envsrv", srv: s });
   if (R.http_errors?.rows?.length) rows.push({ id: "httperr", label: "failed requests", h: 16, kind: "httperr" });
   if (R.series.queue?.loop_lag_s?.some((v) => v > 0.05)) rows.push({ id: "looplag", label: "event loop lag", h: 26, kind: "heat", arr: R.series.queue.loop_lag_s, c: "--c-wait", max: 1 });
   if (R.series.queue?.depth) rows.push({ id: "queue", label: "queue depth", h: 40, kind: "series", arr: R.series.queue.depth, c: "--c-score" });
@@ -157,6 +158,7 @@ function drawLanes() {
       }
     } else if (r.kind === "tools") drawToolsLane(ctx, X, r, v0, v1, clipL, w);
     else if (r.kind === "sandboxes") drawSandboxLane(ctx, X, r, v0, v1, clipL, w);
+    else if (r.kind === "envsrv") drawSrvLane(ctx, X, r, v0, v1, clipL, w);
     else if (r.kind === "httperr") drawHttpErrLane(ctx, X, r, v0, v1);
     else if (r.kind === "series") drawArea(ctx, X, r.arr, r, v0, v1, cssv(r.c));
     else if (r.kind === "heat") drawHeat(ctx, X, r.arr, r, v0, v1, cssv(r.c), r.max);
@@ -192,7 +194,7 @@ function drawLanes() {
     + (roLane ? `<span class="sep">rollouts running:</span><span><i style="background:${stageColor("generating")}"></i>requests generating</span><span><i class="hat"></i>new rollouts on hold (could run, not started)</span>` : "")
     + (R.tl ? `<span class="sep">tool calls:</span><span><i style="background:${cssv("--c-score")}"></i>calls running</span><span><i style="background:${cssv("--c-wait")}"></i>calls ${R.tl.waitWord}</span>${R.tl.limit ? `<span><i style="background:${cssv("--c-pause")}"></i>one call takes every slot</span>` : ""}${R.tl.tw ? `<span><i style="background:${cssv("--c-other")}"></i>tasks parked (not calls)</span>` : ""}`
       + `<div class="tl-note" style="border-left-color:var(--c-wait)"><b>Tool calls lane.</b> ${R.tl.limit ? "Calls running, up to the pool size (dashed line), and calls waiting for a slot on their own scale; each label gives the largest number. The strip along the top marks a call that takes every slot: hatched while it collects them, solid while it runs. While it is there no other call can start, so the waiting band grows." : "No limit was declared or found for the calls of this run, so there is no pool and no slot: the bands are how many calls run and how many have not started yet, each on its own scale."}${R.tl.tw ? " <b>Tasks parked</b> are tasks of a rollout waiting for something that is not a call (a teammate's message, an event, a future). They are not tool calls and hold nothing." : ""}</div>` : "")
-    + (R.sbx ? sbLaneLegend() : "")
+    + (R.sbx ? sbLaneLegend() : "") + srvLegend()
     + (!roLane ? "" : `<div class="tl-note"><b>Rollouts running lane.</b> Its height is how many rollouts may run at once. Orange is how many are running. Hatching is room for more that the worker is not using: it puts new rollouts on hold once queued and running rollouts already cover <code>max_staleness</code> training steps. Running rollouts keep generating, so orange and hatching show together. <b>Waiting because</b> is coloured only while the trainer waits for data. Hover any lane for what its colour means at that moment.</div>`);
 }
 // concurrent rollout slots: the worker's cap (max_concurrent_rollouts, lowered by the KV-cache controller)
@@ -287,6 +289,7 @@ function laneTip(hv) {
   }
   if (r.kind === "tools") return toolsLaneTip(card, t, k);
   if (r.kind === "sandboxes") return sandboxLaneTip(card, t);
+  if (r.kind === "envsrv") return srvLaneTip(card, r, t);
   if (r.kind === "httperr") return httpErrLaneTip(card, t);
   if (r.kind === "rollout") {
     const st = stateAt(t), out = st.rollouts, cap = slotCap(), free = Math.max(0, cap - out);

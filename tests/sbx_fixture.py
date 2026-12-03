@@ -11,6 +11,9 @@ Harbor trials of mini-swe-agent, model calls through the capture proxy, tool cal
 - trial 5: an HF sandbox whose clock jumped between pulls (durations only), with no TRL rollout
 - stacks (py-spy chunk files under ext/stacks/): trial 0 sampled from the host through `nsenter -U`, trial 3 sampled
   inside the HF sandbox (chunks on its clock), trial 1 asked for but off (ptrace denied)
+- the env server itself: its event loop stalls 80 ms every 1.5 s and once for 1.2 s (at T + 13), its loop thread's CPU
+  a second at a time (40 %, 90 % from T + 12 to T + 15), and its own py-spy run (T + 20 to T + 50 at 100 Hz) with
+  1,000 samples of the loop's thread, 300 of them idle in the selector, and 1,000 of a pool thread the builder drops
 
     python tests/sbx_fixture.py OUT [--ext-only]      (--ext-only: just the env server's file, no trainer, no TRL)
 """
@@ -209,6 +212,30 @@ AGENT_STACKS = [
 TOOL_STACKS = [("<module> (solve.py:14);fib (solve.py:6);fib (solve.py:6);fib (solve.py:6)", 0.7), ("<module> (solve.py:14);fib (solve.py:6)", 0.3)]
 
 
+SRV_STACKS = [  # the env server's loop thread: idle in the selector, a blocking pkill in stop, a fork in start
+    ("<module> (openenv:10);run (asyncio/runners.py:194);Runner.run (asyncio/runners.py:118);run_until_complete (asyncio/base_events.py:687)"
+     ";run_forever (asyncio/base_events.py:654);_run_once (asyncio/base_events.py:1990);select (selectors.py:468)", 300),
+    ("<module> (openenv:10);run (asyncio/runners.py:194);Runner.run (asyncio/runners.py:118);run_until_complete (asyncio/base_events.py:687)"
+     ";_run_once (asyncio/base_events.py:2042);_run (asyncio/events.py:88);SingularityEnvironment.stop (harbor/environments/singularity/singularity.py:695)"
+     ";run (subprocess.py:550);communicate (subprocess.py:1209);_communicate (subprocess.py:2115);select (selectors.py:415)", 500),
+    ("<module> (openenv:10);run (asyncio/runners.py:194);Runner.run (asyncio/runners.py:118);run_until_complete (asyncio/base_events.py:687)"
+     ";_run_once (asyncio/base_events.py:2042);_run (asyncio/events.py:88);SingularityEnvironment.start (harbor/environments/singularity/singularity.py:401)"
+     ";create_subprocess_exec (asyncio/subprocess.py:224)", 200),
+]  # fmt: skip
+
+
+def server_loop():
+    """The env server's own records: loop stalls, loop-thread CPU, its py-spy run; and its flame file's text."""
+    recs = [{"k": "lag", "t0": T + 0.5 + 1.5 * i, "t1": T + 0.58 + 1.5 * i} for i in range(40)]
+    recs.append({"k": "lag", "t0": T + 13.0, "t1": T + 14.2})
+    recs += [{"k": "lcpu", "t0": T + i, "t1": T + i + 1, "cpu": 0.9 if 12 <= i < 15 else 0.4} for i in range(60)]
+    recs += [{"k": "srvstk", "t": T + 20, "on": True, "how": "fixed", "rate": 100},
+             {"k": "srvstk", "t": T + 50, "how": "fixed", "t0": T + 20, "t1": T + 50, "rate": 100, "rc": 0, "file": "flame_envsrv-100.txt", "why": None}]  # fmt: skip
+    text = "".join(f"thread (100): MainThread;{st} {n}\n" for st, n in SRV_STACKS)
+    text += "thread (101): ThreadPoolExecutor-0_0;Thread._bootstrap (threading.py:1032);_worker (concurrent/futures/thread.py:89);Queue.get (queue.py:171) 1000\n"
+    return recs, text
+
+
 def write(path, ext_only=False):
     """Write the capture into `path` (a new directory); return the expected facts the tests check."""
     os.makedirs(os.path.join(path, "ext"), exist_ok=True)
@@ -234,7 +261,10 @@ def write(path, ext_only=False):
         for name, text in box.files.items():
             with open(os.path.join(path, "ext", "stacks", name), "w") as f:
                 f.write(text)
-    srv += sorted(pre, key=lambda r: r.get("t", r.get("t0", r.get("tq", r.get("t_down1", 0)))) or 0)
+    loop, flame = server_loop()
+    with open(os.path.join(path, "ext", "flame_envsrv-100.txt"), "w") as f:
+        f.write(flame)
+    srv += sorted(pre + loop, key=lambda r: r.get("t", r.get("t0", r.get("tq", r.get("t_down1", 0)))) or 0)
     with open(os.path.join(path, "ext", "envsrv-100.jsonl"), "w") as f:
         f.write("\n".join(json.dumps(r) for r in srv) + "\n")
     if ext_only:

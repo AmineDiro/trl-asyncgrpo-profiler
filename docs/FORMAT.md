@@ -38,6 +38,7 @@ Rules:
   - `tool_limit`: `pool`, `n`: the size of a pool, written when a call first uses it (`auto: true`) or by `set_tool_limit`.
   - `wait`: one wait of 5 ms or more inside a rollout: `what` (`Semaphore`, `Lock`, `Condition`, `Queue.get`, `Queue.put`), `site`, `n` (initial permits), `t0`, `t1`, `waiters`, `ro`, `g`, `turn`.
   - `lag`: `t0`, `t1`: the event loop was blocked for this long.
+  - An env server's log (`ext/envsrv-<pid>.jsonl`, docs/SANDBOX.md) has `lag` too, `lcpu` (`t0`, `t1`, `cpu`: CPU seconds of the loop's thread, once a second) and `srvstk` (its own py-spy run).
   - `auto`: every 2 s, the automatic capture's layer status and counters (`records`, `dropped_rate_cap`, `dropped_global_cap`, `skipped_under_manual_span`, `skipped_trl_tool`, `hook_errors`, `not_restored`, ...) and `cost_s`, the time spent in its hooks. The builder keeps the last one.
   - `http_err`: one failed attempt inside TRL's `_retry`.
 - Writers buffer and flush at least every 2 s. A crash loses at most the last 2 s of one process.

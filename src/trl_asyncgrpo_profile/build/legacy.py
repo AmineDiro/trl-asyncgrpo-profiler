@@ -641,6 +641,9 @@ def build_run(RAW, NAME, warmup_steps=5):
             flame_status[lane] = {"ok": True, "samples": total}
     except Exception as e:  # noqa: BLE001
         problems["flames"] = repr(e)
+    if sbx is not None:  # the env servers' own py-spy runs (the event loop's thread)
+        flames.update(sbx["flames"])
+        flame_status.update(sbx["flame_status"])
 
     # ---------------------------------------------------------------------------------------------------------------------
     # GPU kernels (torch.profiler chrome trace of trainer rank 0)
@@ -1000,7 +1003,7 @@ def build_run(RAW, NAME, warmup_steps=5):
     meta["host"] = {k: job.get(k) for k in ("cpus", "mem_mb", "ngpu", "api_servers")}
 
     meta["tool_frames"] = tool_frames
-    run = {"build_problems": problems, "sandboxes": sandboxes, "sbcmds": sbcmds, "sbprocs": sbprocs, "sbstacks": sbstacks, "task_samples": task_samples, "task_waits": task_waits, "waits": waits, "http_errors": http_errors, "tools": tools, "rollouts": rollouts, "meta": meta, "health_probes": health_probes, "health_probes_keepalive": health_probes_keepalive, "spans": spans, "requests": requests, "steps": steps, "series": series, "flames": flames, "kernels": kernels}
+    run = {"build_problems": problems, "envsrv": sbx["envsrv"] if sbx is not None else None, "sandboxes": sandboxes, "sbcmds": sbcmds, "sbprocs": sbprocs, "sbstacks": sbstacks, "task_samples": task_samples, "task_waits": task_waits, "waits": waits, "http_errors": http_errors, "tools": tools, "rollouts": rollouts, "meta": meta, "health_probes": health_probes, "health_probes_keepalive": health_probes_keepalive, "spans": spans, "requests": requests, "steps": steps, "series": series, "flames": flames, "kernels": kernels}
 
     # ---------------------------------------------------------------------------------------------------------------------
     # Summary

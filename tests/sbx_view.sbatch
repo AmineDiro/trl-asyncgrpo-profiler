@@ -1,6 +1,7 @@
 #!/bin/bash
 # The sandbox views in the real viewer, on three bundles: an env server's capture (two Harbor trials in a local box,
-# model calls through a proxy) under `agprof exec --out`, built ext/-only and printed with `agprof sandbox`; the
+# model calls through a proxy) under `agprof exec --out`, sampling itself with py-spy from its first trial for 3 s
+# (AGPROF_ENVSRV_PYSPY=0:3), built ext/-only and printed with `agprof sandbox`; the
 # fixture capture with the inside of six sandboxes (tests/sbx_fixture.py), with a trainer; the same, ext/-only.
 #   sbatch -p <cpu partition> tests/sbx_view.sbatch
 #   AGPROF_CHROMIUM_ENV: script printing the LD_LIBRARY_PATH lines headless Chromium needs on this node
@@ -15,9 +16,11 @@ L=$(pwd)
 export PYTHONPATH=$L/src
 PY=${SBX_VENV:?set SBX_VENV to the venv tests/sbx_venv.sbatch builds}/bin/python
 W=$L/tests/out/sbx; rm -rf $W; mkdir -p $W
-(cd tests && $PY -m trl_asyncgrpo_profile.cli exec --out $W/server -- $PY sbx_driver.py $W 2)
+(cd tests && AGPROF_ENVSRV_PYSPY=0:3 $PY -m trl_asyncgrpo_profile.cli exec --out $W/server -- $PY sbx_driver.py $W 2)
 $PY -m trl_asyncgrpo_profile.cli build $W/server | head -3
-$PY -m trl_asyncgrpo_profile.cli check $W/server.agprof
+$PY -m trl_asyncgrpo_profile.cli check $W/server.agprof | tee $W/server-check.txt
+srv_rc=0; grep -q "flames: .*envsrv_0 ok" $W/server-check.txt && grep -q "^ *env server 0: .*; stacks: [0-9]* samples" $W/server-check.txt || srv_rc=1
+echo "env server sampled itself: rc=$srv_rc"
 $PY -m trl_asyncgrpo_profile.cli sandbox $W/server 1
 for name in inside inside-ext; do
     $PY tests/sbx_fixture.py $W/$name $([ $name = inside-ext ] && echo --ext-only)
@@ -26,13 +29,13 @@ for name in inside inside-ext; do
 done
 $PY -m trl_asyncgrpo_profile.cli sandbox $W/inside 0
 [ -z "${AGPROF_CHROMIUM_ENV:-}" ] || source <("$AGPROF_CHROMIUM_ENV")
-rc=0
+rc=$srv_rc
 cd tests
 run() { uv run --no-project --with playwright==1.55.0 --with numpy python sbx_view_check.py "$@" || rc=1; }
 run $W/shots/server $W/server.agprof --min-cmds 0 --cap 0 --calls "start,exec solve.sh,upload_dir,stop,phase=agent,phase=grade,phase=teardown"
-run $W/shots/inside $W/inside.agprof --ro 0 --cap 4 --stacks
+run $W/shots/inside $W/inside.agprof --ro 0 --cap 4 --stacks --envsrv 1 --envsrv-stacks
 run $W/shots/inside-hf $W/inside.agprof --ro 3 --cap 4 --stacks
-run $W/shots/inside-ext $W/inside-ext.agprof --cap 4
+run $W/shots/inside-ext $W/inside-ext.agprof --cap 4 --envsrv 1 --envsrv-stacks
 for B in ${SBX_BUNDLES:-}; do IFS=: read f slow <<< "$B"; run $W/shots/$(basename $f .agprof) $f --quick ${slow:+--slow $slow}; done
 # a bundle from anyone: HTML in its numbers and names neither injects an element nor runs a handler
 uv run --no-project --with playwright==1.55.0 python sbx_xss_check.py $W/xss $W/inside.agprof || rc=1

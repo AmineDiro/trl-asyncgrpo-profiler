@@ -20,6 +20,10 @@ processes (`extra/sbprocs.json`) on the host clock, with the bound as `unc`.
 Stacks (capture/sandbox_stacks.py: `istk` chunks of py-spy samples, `sbstk` status): frames interned run-wide, one row
 per (chunk, stack) in `extra/sbstacks.json`, each chunk tied to the command its process ran under, by the process's
 ancestry (box pids) at the chunk's middle.
+
+The env servers (`ext/envsrv-<pid>.jsonl`, numbered 0, 1, ... in file order): their event loop's lag (`lag`), the loop
+thread's CPU (`lcpu`) and their own py-spy run (`srvstk`, `ext/flame_envsrv-<pid>.txt`) -> `extra/envsrv.json` and one
+flame per server, `envsrv_<i>`, of the loop's thread only.
 """
 
 import collections
@@ -29,7 +33,8 @@ import re
 
 
 PHASES = ("session", "start", "setup", "agent", "download", "grade", "teardown", "exec")
-SANDBOX_KINDS = ("sbx0", "sbx", "tev", "trial", "ext", "preq", "sbsrv", "auto", "sbkit", "icmd", "iproc", "ires", "sbpull", "istk", "sbstk")
+SANDBOX_KINDS = ("sbx0", "sbx", "tev", "trial", "ext", "preq", "sbsrv", "auto", "sbkit", "icmd", "iproc", "ires", "sbpull", "istk", "sbstk",
+                 "lag", "lcpu", "srvstk")
 LEVEL_WHY = {"no kit": "in-box kit not installed"}
 # Backends whose sandbox runs on another machine, so its clock is not the host's. Any other backend (Apptainer,
 # Podman, Docker, a local box) shares the host kernel's clock unless its pull brackets say otherwise.
@@ -191,6 +196,10 @@ class Model:
         self.stacks_every = None  # AGPROF_SANDBOX_STACKS: N samples one agent sandbox in N, 0 off; None in older captures
         self.tools = []  # (file index, record): every tool record of ext files, and sandbox ones of the rollout child
         self.limits = []
+        # env servers, in file order: (file name, {"lag": [...], "lcpu": [...], "srvstk": [...], "t": stamps on the host clock})
+        self.servers = [(name, {**{k: [r for r in recs if r["k"] == k] for k in ("lag", "lcpu", "srvstk")},
+                                "t": [r[k] for r in recs if r["k"] not in INNER for k in ("t", "t0", "t1") if isinstance(r.get(k), (int, float))]})
+                        for name, recs in files[1:] if name.startswith("envsrv-")]  # fmt: skip
         local, stops, kits = {}, [], []
         inner = collections.defaultdict(lambda: {k: [] for k in INNER})
         for fi, (name, recs) in enumerate(files):
@@ -342,25 +351,124 @@ def stacks_cost(cols, ins, every):
 
 SLOW_PHASE_S = 3.0  # a median sandbox start or agent install above this gets a finding
 FAST_DOC = "docs/SANDBOX.md, Making sandboxes start fast"
+LAG_HIGH_SHARE = 0.02  # an env server's loop blocked this share of its time or more: the slow findings name it
+LAG_HIGH_MAX_S = 0.5  # ... or once for this long or more
 
 
-def slow_phases(cols):
+def lag_line(servers):
+    """The measured env-server loop lag the slow findings add, when it is high (LAG_HIGH_*), else None."""
+    hi = [s for s in servers or () if s["lag_s"] >= LAG_HIGH_SHARE * max(1e-9, s["span_s"]) or (s["lag_max_s"] or 0) >= LAG_HIGH_MAX_S]
+    if not hi:
+        return None
+    one = len(servers) == 1
+    return "; ".join(f"the env server{'' if one else ' ' + str(s['i'])} event loop was blocked {s['lag_s']:.1f} s in total over {s['lag_n']} stalls "
+                     f"({s['lag_s'] / max(1e-9, s['span_s']):.0%} of its {s['span_s']:.0f} s), max {s['lag_max_s']:.2f} s" for s in hi) + " (env server lane)"
+
+
+def slow_phases(cols, servers=None):
     """Findings for a slow sandbox start or agent install: the median over the agent sandboxes (start without its wait
-    for a start slot) when above SLOW_PHASE_S, from the sandboxes table alone. The cause is what Harbor usually does in
-    every box; the phases cannot tell more."""
+    for a start slot) when above SLOW_PHASE_S, from the sandboxes table; with the env server's measured loop lag when it
+    is high, since every start and install runs on that loop. Measured facts only."""
     env = [i for i, r in enumerate(cols["role"]) if r in (None, "env")]
     start = _q([cols["phase_s"][i]["start"] - (cols["start_wait"][i] or 0) for i in env if cols["phase_s"][i].get("start")], 0.5)
     setup = _q([cols["phase_s"][i]["setup"] for i in env if cols["phase_s"][i].get("setup")], 0.5)
-    apptainer = any(cols["backend"][i] in ("singularity", "apptainer") for i in env)
     out = []
     if start is not None and start > SLOW_PHASE_S:
-        out.append(f"Sandbox start takes {start:.1f} s (median): " + (
-            "Harbor's Apptainer bootstrap usually runs apt-get and pip in every box, and a mounted .sif adds FUSE per box. "
-            "Pre-bake the image and run it from an unpacked directory" if apptainer else
-            "the box's bootstrap usually installs its exec server in every box. Pre-bake the image") + f" ({FAST_DOC})")
+        out.append(f"Sandbox start takes {start:.2f} s (median)")
     if setup is not None and setup > SLOW_PHASE_S:
-        out.append(f"Agent install takes {setup:.1f} s (median): Harbor usually installs the agent in every box. Pre-bake it into the image ({FAST_DOC})")
-    return out or None
+        out.append(f"Agent install takes {setup:.2f} s (median)")
+    if not out:
+        return None
+    lag = lag_line(servers)
+    return [f"{x}{'; ' + lag if lag else ''} ({FAST_DOC})" for x in out]
+
+
+# py-spy frames where an event loop waits for I/O: the stdlib loop's selector called by the loop itself (a select under
+# subprocess.run is a blocking call, not idle), or (uvloop, whose wait is native) the loop runner as the innermost frame
+_SELECT = re.compile(r"^(?:\w+\.)?select \((?:[^()]*/)?selectors\.py:\d+\)$")
+_RUN_ONCE = re.compile(r"^(?:\w+\.)?_run_once \((?:[^()]*/)?asyncio/base_events\.py:\d+\)$")
+_RUNNER = re.compile(r"^(?:Runner\.run|run_until_complete|run_forever) \((?:[^()]*/)?asyncio/(?:runners|base_events)\.py:\d+\)$")
+
+
+def _idle(frames):
+    return bool(_RUNNER.match(frames[-1]) or (len(frames) > 1 and _SELECT.match(frames[-1]) and _RUN_ONCE.match(frames[-2])))
+_THREAD = re.compile(r"^thread \((?:0x)?[0-9A-Fa-f]{1,16}\)(?:: ?(.*))?$")
+IDLE_FRAME = "event loop idle (waiting for I/O)"
+NO_PY_FRAME = "(no Python frame)"  # a sample of the loop's thread outside Python code (py-spy saw no frame)
+SRV_KEEP = 0.0002  # stacks kept in an env server's flame: its loop runs many short stacks, which the vLLM cut (0.2 %) would drop by the quarter
+
+
+def loop_flame(path):
+    """({stack: samples}, idle samples) of the event loop's thread in one env server's py-spy raw file (`--idle
+    --threads`): the MainThread's stacks (the busiest thread when py-spy names none), with an idle sample's stack
+    replaced by IDLE_FRAME."""
+    by = collections.defaultdict(collections.Counter)
+    try:
+        with open(path, errors="replace") as f:
+            for line in f:
+                m = _STACK_LINE.fullmatch(line.rstrip("\n"))
+                if not m or not m.group(1).isprintable():
+                    continue
+                frames = m.group(1).split(";")
+                t = _THREAD.match(frames[0])
+                name = (t.group(1) or frames[0]) if t else None
+                by[name][";".join(clean_frame(x) for x in (frames[1:] if t else frames)) or NO_PY_FRAME] += int(m.group(2))
+    except OSError:
+        return {}, 0
+    if not by:
+        return {}, 0
+    main = by.get("MainThread") or max(by.values(), key=lambda c: sum(c.values()))
+    out, idle = collections.Counter(), 0
+    for st, n in main.items():
+        if _idle(st.split(";")):
+            out[IDLE_FRAME] += n
+            idle += n
+        else:
+            out[st] += n
+    return dict(out), idle
+
+
+def build_envsrv(m, T0, END):
+    """The env servers: ({"servers": [...]} for `extra/envsrv.json`, {flame key: flame}, {flame key: status}), or
+    (None, {}, {}) when no env server log is in the capture. Per server: its loop's stalls `lag` [[t, s]], the loop
+    thread's CPU `cpu` [[t0, t1, share]], and the numbers the viewer and the findings quote."""
+    servers, flames, status = [], {}, {}
+    for i, (name, R) in enumerate(m.servers):
+        lag = sorted((r["t0"], r["t1"]) for r in R["lag"] if isinstance(r.get("t0"), (int, float)) and isinstance(r.get("t1"), (int, float))
+                     and r["t1"] >= T0 and r["t0"] <= END)  # fmt: skip
+        cpu = sorted((r["t0"], r["t1"], r["cpu"]) for r in R["lcpu"] if all(isinstance(r.get(k), (int, float)) for k in ("t0", "t1", "cpu"))
+                     and r["t1"] > r["t0"] and r["t1"] >= T0 and r["t0"] <= END)  # fmt: skip
+        ts = [t for t in R["t"] if T0 <= t <= END]
+        span = (min(ts), max(ts)) if ts else None
+        durs = [b - a for a, b in lag]
+        key = f"envsrv_{i}"
+        srv = {"i": i, "name": name, "key": key, "lag": [[round(a - T0, 3), round(b - a, 4)] for a, b in lag],
+               "cpu": [[round(a - T0, 3), round(b - T0, 3), round(min(1.0, c / (b - a)), 3)] for a, b, c in cpu],
+               "span_s": round(span[1] - span[0], 3) if span else 0.0, "lag_n": len(lag), "lag_s": round(sum(durs), 3),
+               "lag_max_s": round(max(durs), 3) if durs else None,
+               "cpu_share": round(sum(c for _, _, c in cpu) / sum(b - a for a, b, _ in cpu), 3) if cpu else None,
+               "stacks": None}  # fmt: skip
+        done = next((r for r in reversed(R["srvstk"]) if "t1" in r or r.get("on") is False), None)
+        if done is not None and done.get("file"):
+            d = os.path.join(m.raw, "ext")
+            path = os.path.normpath(os.path.join(d, str(done["file"])))
+            stacks, idle = loop_flame(path) if path.startswith(os.path.normpath(d) + os.sep) else ({}, 0)
+            total = sum(stacks.values())
+            if total:
+                kept = {st: n for st, n in stacks.items() if n >= SRV_KEEP * total}
+                flames[key] = {"window": [round(done["t0"] - T0, 3), round(done["t1"] - T0, 3)], "rate_hz": done.get("rate"),
+                               "total_samples": total, "kept_samples": sum(kept.values()), "stacks": kept, "thread": "event loop",
+                               "idle_samples": idle}  # fmt: skip
+                status[key] = {"ok": True, "samples": total}
+                srv["stacks"] = {"how": done.get("how"), "window": flames[key]["window"], "samples": total, "busy": round(1 - idle / total, 3)}
+            else:
+                status[key] = {"ok": False, "log": "py-spy wrote no stack of the event loop's thread"}
+                srv["stacks"] = {"how": done.get("how"), "why": status[key]["log"]}
+        elif done is not None:
+            status[key] = {"ok": False, "log": str(done.get("why") or "py-spy did not run")}
+            srv["stacks"] = {"how": done.get("how"), "why": status[key]["log"]}
+        servers.append(srv)
+    return ({"servers": servers} if servers else None), flames, status
 
 
 def clean_frame(f):
@@ -914,6 +1022,8 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
         if m.caps.get("OPENENV_HARBOR_MAX_SANDBOX_STARTS"):
             series["start_cap"] = [m.caps["OPENENV_HARBOR_MAX_SANDBOX_STARTS"]] * len(ts)
 
+    envsrv, srv_flames, srv_status = build_envsrv(m, T0, END)
+    srv_summ = [{k: s[k] for k in ("i", "span_s", "lag_n", "lag_s", "lag_max_s", "cpu_share", "stacks")} for s in (envsrv or {}).get("servers", ())]
     levels = collections.Counter(cols["level"])
     n_in = [n for n in cols["n_cmd"] if n is not None]
     summ = {
@@ -935,7 +1045,8 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
                    if any(x is not None for x in stk_info["stk"]) else None),
         "stacks_every": m.stacks_every,
         "stacks_cost": stacks_cost(cols, ins, m.stacks_every) if cols["sb"] else None,
-        "slow": slow_phases(cols) if cols["sb"] else None,
+        "slow": slow_phases(cols, srv_summ) if cols["sb"] else None,
+        "envsrv": srv_summ or None,
     }  # fmt: skip
 
     def annotate(rollouts):
@@ -965,7 +1076,8 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
             rollouts["agent_split"].append(split.get(th) if th else None)
 
     return {"rollout": out_rollout, "req_done": req_done, "sandboxes": sandboxes, "series": series, "summary": summ,
-            "annotate": annotate, "sbcmds": sbcmds, "sbprocs": sbprocs, "sbstacks": sbstacks}  # fmt: skip
+            "annotate": annotate, "sbcmds": sbcmds, "sbprocs": sbprocs, "sbstacks": sbstacks, "envsrv": envsrv,
+            "flames": srv_flames, "flame_status": srv_status}  # fmt: skip
 
 
 # --------------------------------------------------------------------------------------------- text timeline

@@ -125,6 +125,7 @@ function flameKeys(node) {
   if (node === "rollout") return Object.keys(F).filter((k) => k.startsWith("rollout"));
   if (node.startsWith("trainer_r")) return Object.keys(F).filter((k) => k === node);
   if (node.startsWith("vllm_")) return Object.keys(F).filter((k) => k.startsWith("vllm") && k.endsWith("_" + node.slice(5)));
+  if (node.startsWith("envsrv_")) return F[node] ? [node] : [];
   return [];
 }
 // force: redraw the Sandboxes section even when it already shows this tab (it does not depend on the window, so a pan
@@ -164,6 +165,11 @@ function renderDrill(force) {
   } else if (id === "sandboxes" && R.sbx) {
     title = "Sandboxes"; desc = "One sandbox per rollout, started by the env server: each rollout's phases (start, agent install, agent run, verifier, stop), the commands the agent ran inside, the processes, and CPU stacks of the Python processes in sampled sandboxes.";
     sbxTabsFor(T);
+  } else if (id.startsWith("envsrv_") && R.srv.find((s) => s.key === id)) {
+    const s = R.srv.find((x) => x.key === id);
+    title = srvName(s); desc = "The Harbor/OpenEnv server that runs every sandbox: their start, commands, file copies and stop, and the proxy for the agents' model calls, on one asyncio event loop in one thread. While that loop is blocked, every sandbox call waits.";
+    T("loop", "Event loop", (p) => paneSrvLoop(p, s));
+    for (const k of flameKeys(id)) T("cpu:" + k, "CPU stacks", (p) => paneCpu(p, k));
   } else if (id === "queue") {
     title = "Rollout queue"; desc = "Multiprocessing queue between the rollout child and trainer rank 0. Depth near zero while the trainer waits means generation is the limit.";
     T("q", "Depth and staleness", paneQueue);
@@ -174,7 +180,7 @@ function renderDrill(force) {
   $("#d-eyebrow").textContent = `drilldown · window ${fmtS(S.w0)} → ${fmtS(S.w1)}`;
   $("#d-title").textContent = title; $("#d-desc").textContent = desc;
   // component picker: the only way to change component while the system map is collapsed
-  const comps = [...R.trainers.map((t) => [t, `Trainer rank ${t.slice(9)}`]), ["rollout", "Rollout worker"], ...(R.sbx ? [["sandboxes", "Sandboxes"]] : []), ["queue", "Rollout queue"], ...R.vllms.map((v) => [v, `vLLM ${v.slice(5)}`]), ["sync", "Weight sync"], ...(R.kernels ? [["__gpu", "GPU kernels"]] : []), ["system", "Whole system"]];
+  const comps = [...R.trainers.map((t) => [t, `Trainer rank ${t.slice(9)}`]), ["rollout", "Rollout worker"], ...(R.sbx ? [["sandboxes", "Sandboxes"]] : []), ...R.srv.map((s) => [s.key, srvName(s)]), ["queue", "Rollout queue"], ...R.vllms.map((v) => [v, `vLLM ${v.slice(5)}`]), ["sync", "Weight sync"], ...(R.kernels ? [["__gpu", "GPU kernels"]] : []), ["system", "Whole system"]];
   $("#d-pick").innerHTML = comps.map(([k, l]) => `<button data-n="${k}" aria-pressed="${k === "__gpu" ? id === "trainer_r0" && DRILL.tab === "gpu" : k === id && !(k === "trainer_r0" && DRILL.tab === "gpu" && R.kernels)}">${l}</button>`).join("");
   $$("#d-pick button").forEach((b) => (b.onclick = () => { if (b.dataset.n !== "__gpu") return select(b.dataset.n); select("trainer_r0"); DRILL.tab = "gpu"; renderDrill(); }));
   if (!DRILL.tab || !tabs.find((t) => t.k === DRILL.tab)) DRILL.tab = tabs[0].k;
@@ -193,7 +199,7 @@ function paneWall(p, id) {
 function paneCpu(p, key) {
   const F = R.flames[key];
   const tot = Object.values(F.stacks).reduce((a, b) => a + b, 0);
-  p.innerHTML = `<div class="small">py-spy, ${fmtN(tot)} samples at ${esc(F.rate_hz)} Hz over ${fmtS(F.window[1] - F.window[0])} (t = ${fmtS(F.window[0])} → ${fmtS(F.window[1])}) of <b>${esc(key)}</b>. Hatched red frames are blocking calls (waits, locks, sleeps, socket reads, CUDA syncs).</div>
+  p.innerHTML = `<div class="small">py-spy, ${fmtN(tot)} samples at ${esc(F.rate_hz)} Hz over ${fmtS(F.window[1] - F.window[0])} (t = ${fmtS(F.window[0])} → ${fmtS(F.window[1])}) of <b>${esc(key)}</b>${F.thread ? `, its ${esc(F.thread)} thread only (“${esc(SRV_IDLE)}” is the loop waiting for I/O: ${pct((F.idle_samples || 0) / Math.max(1, F.total_samples || tot))} of the samples)` : ""}. Hatched red frames are blocking calls (waits, locks, sleeps, socket reads, CUDA syncs).</div>
   <div class="crumbs"></div><canvas class="flame"></canvas>
   <div class="legend" style="border:0;padding:0">${Object.entries(KIND_COL).map(([k, c]) => `<span><i style="background:var(${c})"></i>${{ block: "blocking", torch: "torch / CUDA", vllm: "vLLM", trl: "TRL", io: "asyncio / HTTP / IPC", py: "other Python", native: "native" }[k]}</span>`).join("")}</div>
   <h4 style="margin:8px 0 0;font-size:14px">Top self time</h4><div class="selftop"></div>`;
