@@ -45,6 +45,7 @@ _LIB_PATH = re.compile(r"\((?:[^():]*/)?(?:site-packages|dist-packages|lib/pytho
 _ANY_PATH = re.compile(r"\((/[^():]*/)([^/():]+):(\d+)\)")
 _STACK_LINE = re.compile(r"(.{1,8000}) (\d{1,9})")
 MAX_FRAME = 200  # characters per frame name
+_PY = re.compile(r"python[0-9.]*")  # a Python process's comm, as capture/sandbox_stacks.py tells one
 
 
 def jl(path):
@@ -321,7 +322,8 @@ def _num(*vs):
 def _dedup(cmds):
     """A Python agent's `bash -c` is in both hooks' logs: the agent's row (`py`) and the bash's own (`sh`), same pid,
     the bash's start inside the agent's window. Keep the agent's row (start, end, the exit code it got); its CPU from
-    the bash's row (the poller's, own only) when the agent's hook left it out. (A shell string the agent ran through
+    the bash's row (the poller's, own only: `own`, so the builder adds what it ran) when the agent's hook left it
+    out. (A shell string the agent ran through
     `sh -c` forks its bash: two processes, two rows, nested.) `cmds` sorted by start."""
     py = collections.defaultdict(list)
     for c in cmds:
@@ -333,7 +335,7 @@ def _dedup(cmds):
             hit = next((p for p in py.get(c.get("pid"), ()) if p["t0"] <= c["t0"] and (p.get("t1") is None or c["t0"] <= p["t1"])), None)
             if hit is not None:
                 if hit.get("u") is None:
-                    hit.update(u=_num(c.get("u"), c.get("cu")), s=_num(c.get("s"), c.get("cs")))
+                    hit.update(u=_num(c.get("u"), c.get("cu")), s=_num(c.get("s"), c.get("cs")), own=True)
                 continue
         out.append(c)
     return out
@@ -432,23 +434,25 @@ class Inside:
         spid = self.stk.get("pid") if self.stk.get("how") == "inside" else None
         if spid is not None:  # the inside stacks sampler's processes (its sleeps, subshells, py-spy) go into its own row, as the poller's do
 
-            def sampler(p):
+            me0 = next((p for p in procs if p.get("pid") == spid), None)
+
+            def sampler(p):  # the sampler's pid at the time, not a later process that got the same pid
                 pid, t = p.get("pid"), p["t0"] if p.get("t0") is not None else p["t1"]
                 for _ in range(32):
                     if pid == spid:
-                        return True
+                        return proc_at(pid, t) is me0
                     q = proc_at(pid, t)
                     if q is None or q.get("ppid") in (None, pid):
                         return False
                     pid = q["ppid"]
                 return False
 
-            own = [p for p in procs if p.get("pid") != spid and sampler(p)]
-            me = next((p for p in procs if p.get("pid") == spid), None)
-            if me is not None:
-                me = dict(me, u=_num(me.get("u"), *(p.get("u") for p in own)), s=_num(me.get("s"), *(p.get("s") for p in own)))
+            own = [p for p in procs if p is not me0 and sampler(p)]
+            me = None
+            if me0 is not None:
+                me = dict(me0, u=_num(me0.get("u"), *(p.get("u") for p in own)), s=_num(me0.get("s"), *(p.get("s") for p in own)))
             drop = {id(p) for p in own}
-            procs = [me if me is not None and p.get("pid") == spid else p for p in procs if id(p) not in drop]
+            procs = [me if p is me0 else p for p in procs if id(p) not in drop]
         parent =[owner(c.get("ppid"), c["t0"], skip=i) for i, c in enumerate(cmds)]
         depth = [0] * len(cmds)
         for i in range(len(cmds)):
@@ -466,10 +470,11 @@ class Inside:
         def wall(r):
             return (r.get("t1_hi") or r.get("t1") or 0) - (r.get("t0") or r.get("t1") or 0)
 
-        subs = collections.defaultdict(list)  # command -> the commands it started
+        subs, subs_i = collections.defaultdict(list), collections.defaultdict(list)  # command -> the commands it started
         for j, i in enumerate(parent):
             if i is not None:
                 subs[i].append(cmds[j])
+                subs_i[i].append(j)
         names = []
         for i, c in enumerate(cmds):
             name = c.get("name")
@@ -494,10 +499,13 @@ class Inside:
              "run": False}
             for i, c in enumerate(cmds)
         ]  # fmt: skip
-        for i, c in enumerate(self.cmds):  # a bash command's own pid has only its own CPU: add the processes it ran
-            if c["src"] == "sh" and kids[i]:
-                c["u"] = _num(c["u"], *(p.get("u") for p in kids[i]))
-                c["s"] = _num(c["s"], *(p.get("s") for p in kids[i]))
+        # a bash command's own pid has only its own CPU: add the processes it ran and the commands under it, deepest
+        # first, as RUSAGE_CHILDREN gives an agent's subprocess row (which already holds everything under it)
+        for i in sorted(range(len(cmds)), key=lambda i: -depth[i]):
+            c = self.cmds[i]
+            if c["src"] == "sh" or cmds[i].get("own"):
+                c["u"] = _num(c["u"], *(p.get("u") for p in kids[i]), *(self.cmds[j]["u"] for j in subs_i[i]))
+                c["s"] = _num(c["s"], *(p.get("s") for p in kids[i]), *(self.cmds[j]["s"] for j in subs_i[i]))
         self.procs = [
             {"pid": p.get("pid"), "ppid": p.get("ppid"), "comm": p.get("comm"), "t0": H(p.get("t0")), "t1": H(p.get("t1")),
              "t1_hi": H(p.get("t1_hi")), "u": p.get("u"), "s": p.get("s"), "rss": p.get("rss"), "cmd": p_cmd[k],
@@ -513,10 +521,13 @@ class Inside:
         for p in self.procs:  # the command that holds the agent process is the agent run, not a tool call
             if p["agent"] and p["cmd"] is not None:
                 self.cmds[p["cmd"]]["run"] = True
-        # stacks on, the agent lived past py-spy's 1 s, and no chunk of it: not a Python process (pi is Node)
+        # stacks on, the agent lived past py-spy's 1 s, and no chunk of it: not a Python process (pi is Node), or a
+        # Python agent py-spy did not sample
         ag = [p for p in self.procs if p["agent"] and p["wall"] >= 1]
         sampled = {c.get("pid") for c in self.chunks}
-        self.stk_skip = ag[0]["comm"] or "?" if self.stk.get("on") and ag and self.agent_pid not in sampled else None
+        miss = bool(self.stk.get("on") and ag and self.agent_pid not in sampled)
+        self.stk_skip = ag[0]["comm"] or "?" if miss and not _PY.fullmatch(ag[0]["comm"] or "") else None
+        self.stk_miss = miss and self.stk_skip is None
         self.in_pid1 = H(b.get("in_pid1")) if self.clk != "dur" else None
 
     def host(self, t):
@@ -717,7 +728,7 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
     frames, fid, stacks, sid = [], {}, [], {}
     stk_cols = ("sb", "ro", "pid", "t0", "t1", "cmd", "stack", "n")
     sbstacks = {k: [] for k in stk_cols}
-    stk_info = {k: [] for k in ("stk", "stk_how", "stk_why", "stk_n", "stk_rate", "stk_skip")}
+    stk_info = {k: [] for k in ("stk", "stk_how", "stk_why", "stk_n", "stk_rate", "stk_skip", "stk_miss")}
     base = 0
     for g in cols["sb"]:
         I, ro = ins[g], trial_ro.get(m.boxes[g].get("trial"), -1)
@@ -761,6 +772,7 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
         stk_info["stk_n"].append(n_s if st else None)
         stk_info["stk_rate"].append(st.get("rate"))
         stk_info["stk_skip"].append(I.stk_skip)
+        stk_info["stk_miss"].append(I.stk_miss)
     if cols["sb"]:
         cols.update(stk_info)
     sbstacks = dict(sbstacks, frames=frames, stacks=stacks) if sbstacks["sb"] else None
@@ -786,10 +798,12 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
         out = {"window": round(w1 - w0, 4), "between": round(between, 4), "calls": len(m.calls.get(th, ()))}
         tc = I.tool_calls()
         if tc:
+            # a bash command's end is known to one poller tick, [t1, t1_hi]: the middle of it, as the viewer counts it
+            end = {id(c): (c["t1"] + c["t1_hi"]) / 2 if (c.get("t1_hi") or 0) > c["t1"] else c["t1"] for c in tc}
             if I.clk == "dur":  # positions unknown: count lengths, at most the time between calls
-                tools_s, out["approx"] = min(between, _union((c["t0"], c["t1"]) for c in tc)), True
+                tools_s, out["approx"] = min(between, _union((c["t0"], end[id(c)]) for c in tc)), True
             else:
-                tools_s = between - sum(b - a for a, b in _cut(gaps, _merge([c["t0"], c["t1"]] for c in tc)))
+                tools_s = between - sum(b - a for a, b in _cut(gaps, _merge([c["t0"], end[id(c)]] for c in tc)))
             cpu = None if I.agent_cpu is None else min(I.agent_cpu, max(0.0, between - tools_s))
             out.update(tools=round(tools_s, 4), agent_cpu=None if cpu is None else round(cpu, 4),
                        other=round(max(0.0, between - tools_s - (cpu or 0)), 4), n_tools=len(tc))  # fmt: skip
@@ -910,7 +924,8 @@ def timeline_text(raw, which=None):
                      + (f", {clock}, {len(I.cmds)} commands inside" if I.cmds else "")
                      + ("" if not I.stk else f", stacks off: {I.stk.get('why')}" if not I.stk.get("on")
                         else f", stacks: {sum(c.get('n') or 0 for c in I.chunks)} samples in {len(I.chunks)} chunks at {I.stk.get('rate')} Hz"
-                        + (f" (the agent, {I.stk_skip}, is not a Python process: no stacks of it)" if I.stk_skip else "")))
+                        + (f" (the agent, {I.stk_skip}, is not a Python process: no stacks of it)" if I.stk_skip else "")
+                        + (" (the agent process was not sampled)" if I.stk_miss else "")))
     rows = []
     for t, ev in m.tevs.get(th, ()):
         rows.append((t, None, "event", ev, ""))

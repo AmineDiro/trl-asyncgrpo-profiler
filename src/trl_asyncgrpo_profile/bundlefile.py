@@ -46,7 +46,7 @@ def index_row(path, file=None):
         m = json.loads(z.read("manifest.json"))
         row, ex = dict(m["summary"]), m.get("extras") or {}
         if "sandboxes" in ex:  # the run table counts sandboxes, rollouts and commands run inside them
-            n = lambda k, col: len(json.loads(z.read(ex[k]))[col]) if k in ex else 0  # noqa: E731
+            n = lambda k, col: len(json.loads(z.read(ex[k]))[col]) if k in ex else None  # noqa: E731
             row.update(sandboxes=n("sandboxes", "sb"), rollouts=n("rollouts", "id"), commands=n("sbcmds", "sb"))
     row["file"] = file or os.path.basename(path)
     return row

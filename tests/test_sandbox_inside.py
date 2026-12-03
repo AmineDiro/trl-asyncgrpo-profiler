@@ -98,6 +98,13 @@ def test_commands_land_under_their_command_exec_and_rollout(tmp_path):
     agent = [p for p in procs if p["sb"] == 0 and p["agent"]]
     assert len(agent) == 1 and C["depth"][agent[0]["cmd"]] == 0
     assert root["src"] == "sh" and root["u"] + root["s"] >= agent[0]["u"] + agent[0]["s"] > 0
+    # a bash command's CPU is everything under it, counted once: its own process, the processes it ran, the commands it
+    # started (a `py` row already holds its children), as RUSAGE_CHILDREN gives a `py` row
+    cpu = lambda r: (r["u"] or 0) + (r["s"] or 0)  # noqa: E731
+    ri = C["sb"].index(0)
+    under = [p for p in procs if p["sb"] == 0 and p["cmd"] == ri] + [r for r in rows if r["parent"] == ri]
+    own = cpu(root) - sum(map(cpu, under))  # the agent-run bash's own few ms (the poller's row for its pid)
+    assert 0 <= own < 0.05 and cpu(root) > cpu(busy[0]) + cpu(agent[0])
     # the grader's pytest ran with no hook: a process with no command
     assert any(p["comm"] == "pytest" and p["cmd"] is None for p in procs if p["sb"] == 0)
     # the HF box is 37.25 s ahead: its commands are back on the host clock, inside their exec, with the bound
@@ -239,21 +246,34 @@ def test_stacks_interned_and_tied_to_their_commands(tmp_path):
 
 
 def test_an_agent_with_no_stacks_is_named_in_the_note(tmp_path):
-    """A Node agent (pi): py-spy samples its Python tools but never the agent itself. The sandbox says so."""
+    """A Node agent (pi): py-spy samples its Python tools but never the agent itself. The sandbox says so; a Python
+    agent with no sample is said to be not sampled, not to be other than Python."""
 
-    def edit(path):  # sandbox 0's agent leaves no chunk, as a non-Python agent does
-        recs = [json.loads(line) for line in open(path) if line.strip()]
-        agent = collections.Counter(r["ppid"] for r in recs if r["k"] == "icmd" and r["sb"] == 0).most_common(1)[0][0]
-        with open(path, "w") as f:
-            f.writelines(json.dumps(r) + "\n" for r in recs if not (r["k"] == "istk" and r["sb"] == 0 and r["pid"] == agent))
+    def edit(node):
+        def go(path):  # sandbox 0's agent leaves no chunk, as a non-Python agent does
+            recs = [json.loads(line) for line in open(path) if line.strip()]
+            agent = collections.Counter(r["ppid"] for r in recs if r["k"] == "icmd" and r["sb"] == 0).most_common(1)[0][0]
+            for r in recs:
+                if node and r["k"] == "iproc" and r["sb"] == 0 and r["pid"] == agent:
+                    r["comm"] = "node"
+            with open(path, "w") as f:
+                f.writelines(json.dumps(r) + "\n" for r in recs if not (r["k"] == "istk" and r["sb"] == 0 and r["pid"] == agent))
 
-    e, _ = built(tmp_path, edit=edit)
+        return go
+
+    e, _ = built(tmp_path / "node", edit=edit(True))
+    S = e["extra/sandboxes.json"]
+    i0, i3 = S["sb"].index(0), S["sb"].index(3)
+    assert S["stk_skip"][i0] == "node" and not S["stk_miss"][i0] and S["stk_skip"][i3] is None and not S["stk_miss"][i3]
+    assert S["stk_n"][i0] > 0  # its tools still were
+    out, ok = timeline_text(str(tmp_path / "node" / "cap"))
+    assert ok and "(the agent, node, is not a Python process: no stacks of it)" in out
+    e, _ = built(tmp_path / "py", edit=edit(False))
     S, P = e["extra/sandboxes.json"], e["extra/sbprocs.json"]
-    agent = next(P["comm"][p] for p in range(len(P["sb"])) if P["sb"][p] == 0 and P["agent"][p])
-    assert S["stk_skip"][S["sb"].index(0)] == agent and S["stk_skip"][S["sb"].index(3)] is None  # 3's agent was sampled
-    assert S["stk_n"][S["sb"].index(0)] > 0  # its tools still were
-    out, ok = timeline_text(str(tmp_path / "cap"))
-    assert ok and f"(the agent, {agent}, is not a Python process: no stacks of it)" in out
+    assert next(P["comm"][p] for p in range(len(P["sb"])) if P["sb"][p] == 0 and P["agent"][p]).startswith("python")
+    assert S["stk_skip"][i0] is None and S["stk_miss"][i0] is True
+    out, ok = timeline_text(str(tmp_path / "py" / "cap"))
+    assert ok and "(the agent process was not sampled)" in out and "is not a Python process" not in out
 
 
 def test_stack_files_out_of_place_or_garbled_are_skipped(tmp_path):
