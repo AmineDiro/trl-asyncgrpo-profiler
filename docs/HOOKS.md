@@ -52,6 +52,22 @@ Exit, on every rank, also on exception or `KeyboardInterrupt`:
 
 A failure inside a hook must never fail training. Each hook body is `try: record() except Exception: count the error`, the wrapped call always runs, and the record writer itself never raises. The error count goes into the manifest.
 
+## Without the context: `agprof exec --out`
+
+```bash
+agprof exec --out profiles/my-run --pyspy-steps 20:40 --kernel-steps 30:32 --meta dataset=gsm8k -- python train.py ...
+```
+
+The training script is not changed. Every `transformers.Trainer` the command builds, subclasses included (TRL's `AsyncGRPOTrainer`, `GRPOTrainer`, `SFTTrainer`, ...), has its `train()` run inside `profile(trainer, DIR, pyspy=..., kernels=..., meta=...)`.
+
+- How: the `sitecustomize` that `agprof exec` puts on `PYTHONPATH` arms a post-import hook on `transformers.trainer`. When that module loads, `Trainer.__init__` is wrapped, and each new trainer gets `train` replaced on the instance by one that enters `profile()`, calls the original (the subclass's own `train()` if it has one), and exits `profile()` when it returns or raises. Nothing is imported in processes that never import transformers.
+- Why not a `TrainerCallback`: `AsyncGRPOTrainer` starts its rollout child in its own `on_train_begin` callback, and `train()` hands `trainer.rollout_queue` to the dataset in `get_train_dataloader` before any callback runs. A callback added at construction fires after TRL's, so the child would already be running, and the queue would not be timed. Wrapping `train()` enters the context where the script would have.
+- Options: `--pyspy-steps FIRST:LAST`, `--kernel-steps FIRST:LAST` and `--meta KEY=VALUE` (repeatable) set `AGPROF_PYSPY_STEPS`, `AGPROF_KERNEL_STEPS` and `AGPROF_META` (a JSON object), which can also be set by hand. Everything else takes `profile()`'s defaults.
+- Every `train()` call is profiled, each as its own run: the first into `DIR`, the next ones into `DIR.1`, `DIR.2`, ... (the rule for `out` above). A script that calls `profile()` itself keeps its own capture: a `train()` inside an open `profile()` block is not profiled again, with one status line.
+- The rollout child, the sidecar and the build are the context's own, as with `profile()` in the script. They inherit `PYTHONPATH`, so the hook is armed in them too, but they build no trainer.
+- A failure in the hook never stops training: the trainer trains unprofiled after one `agprof: ...` line on stderr.
+- `--out` on an OpenEnv server (`openenv harbor serve`) records its sandboxes into `DIR/ext/` ([SANDBOX.md](SANDBOX.md)). Give the trainer and the OpenEnv server the same `DIR`. The OpenEnv server log opens only in a process that imports Harbor itself (`harbor.*`), so a trainer, which imports only the `harbor_env` client, does not write one.
+
 ## Hook points
 
 Names as of TRL main at `39a92dee8`. "Private" means the name starts with an underscore or is an internal attribute, so it can change without notice.

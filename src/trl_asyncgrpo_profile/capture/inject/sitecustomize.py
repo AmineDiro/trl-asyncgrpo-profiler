@@ -23,15 +23,23 @@ for _p in sys.path:
         _spec.loader.exec_module(importlib.util.module_from_spec(_spec))
         break
 
-# `agprof exec --out OUT`: record the sandboxes, trials and model calls of this server (capture/sandbox.py) into
-# OUT/ext/envsrv-<pid>.jsonl. Only hooks are armed here; the log opens when Harbor or OpenEnv is first imported.
+# `agprof exec --out OUT`: record the sandboxes, trials and model calls of an OpenEnv server (capture/sandbox.py) into
+# OUT/ext/envsrv-<pid>.jsonl, and profile the train() of every transformers Trainer into OUT (capture/exec_trainer.py).
+# Only hooks are armed here; nothing is recorded until Harbor is imported or a trainer trains.
 if os.environ.get("AGPROF_OUT"):
     try:
-        try:
-            from trl_asyncgrpo_profile.capture import sandbox as _sbx
-        except ImportError:  # the package is not installed in this environment: use the copy this file belongs to
-            sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(_here))))
-            from trl_asyncgrpo_profile.capture import sandbox as _sbx
+        import trl_asyncgrpo_profile.capture  # noqa: F401
+    except ImportError:  # the package is not installed in this environment: use the copy this file belongs to
+        sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(_here))))
+    try:
+        from trl_asyncgrpo_profile.capture import sandbox as _sbx
+
         _sbx.install(out=os.environ["AGPROF_OUT"])
     except Exception as _e:  # noqa: BLE001
         sys.stderr.write(f"agprof: sandbox capture is off in this process ({_e!r})\n")
+    try:
+        from trl_asyncgrpo_profile.capture import exec_trainer as _et
+
+        _et.install(out=os.environ["AGPROF_OUT"])
+    except Exception as _e:  # noqa: BLE001
+        sys.stderr.write(f"agprof: trainers are not profiled in this process ({_e!r})\n")

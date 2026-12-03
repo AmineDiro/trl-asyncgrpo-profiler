@@ -36,7 +36,8 @@ Share and annotate
 Capture (in the training environment)
   agprof exec -- COMMAND                 start vLLM so its CPU stacks can be sampled
                                            agprof exec -- vllm serve MODEL --port 8000
-  agprof exec --out DIR -- COMMAND       also record an OpenEnv server's sandboxes into the capture DIR
+  agprof exec --out DIR -- COMMAND       profile the command's trainer into DIR, or record an OpenEnv server's sandboxes
+                                           agprof exec --out profiles/my-run -- python train.py
                                            agprof exec --out profiles/my-run -- openenv harbor serve ...
   agprof sandbox CAPTURE_DIR [TRIAL]     a trial's sandbox timeline: phases, commands, model calls
                                            agprof sandbox profiles/my-run
@@ -44,7 +45,7 @@ Capture (in the training environment)
                                            agprof build profiles/my-run
 
 `agprof COMMAND --help` explains each one.
-In the training script: with profile(trainer, "profiles/my-run"): trainer.train()
+Or in the training script: with profile(trainer, "profiles/my-run"): trainer.train()
 """
 
 
@@ -74,10 +75,28 @@ def cmd_exec(args):
     cmd = args.cmd[1:] if args.cmd[:1] == ["--"] else args.cmd
     if not cmd:
         _fail("usage: agprof exec -- COMMAND [ARGS...]   e.g. agprof exec -- vllm serve MODEL --port 8000")
+    if not args.out and (args.pyspy_steps or args.kernel_steps or args.meta):
+        _fail("--pyspy-steps, --kernel-steps and --meta profile a trainer: they need --out DIR")
+    for flag, v in (("--pyspy-steps", args.pyspy_steps), ("--kernel-steps", args.kernel_steps)):
+        a, _, b = (v or "").partition(":")
+        if v and not (a.isdigit() and b.isdigit() and int(a) < int(b)):
+            _fail(f"{flag} {v}: give optimizer steps as FIRST:LAST, e.g. 20:40 (steps 20 to 39)")
+    meta = {}
+    for kv in args.meta:
+        k, sep, v = kv.partition("=")
+        if not sep or not k:
+            _fail(f"--meta {kv}: give KEY=VALUE")
+        meta[k] = v
     os.environ["PYTHONPATH"] = INJECT + (os.pathsep + os.environ["PYTHONPATH"] if os.environ.get("PYTHONPATH") else "")
     if args.out:
         os.makedirs(os.path.join(args.out, "ext"), exist_ok=True)
         os.environ["AGPROF_OUT"] = os.path.abspath(args.out)
+    if args.pyspy_steps:
+        os.environ["AGPROF_PYSPY_STEPS"] = args.pyspy_steps
+    if args.kernel_steps:
+        os.environ["AGPROF_KERNEL_STEPS"] = args.kernel_steps
+    if meta:
+        os.environ["AGPROF_META"] = json.dumps({**json.loads(os.environ.get("AGPROF_META") or "{}"), **meta})
     try:
         os.execvp(cmd[0], cmd)
     except FileNotFoundError:
@@ -426,13 +445,18 @@ def parser():
     p.add_argument("--tag", help="short tag shown next to the label, e.g. baseline, fix")
     p.add_argument("--show", action="store_true", help="print the bundle's findings and change nothing")
 
-    p = add("exec", cmd_exec, "run a command so py-spy can attach to its Python processes",
+    p = add("exec", cmd_exec, "run a command so py-spy can attach to its Python processes, and profile its trainer",
             "examples:\n  agprof exec -- vllm serve MODEL --port 8000\n"
-            "  agprof exec --out profiles/my-run -- openenv harbor serve --dataset D --port 8200 ...\n\n"
+            "  agprof exec --out profiles/my-run -- openenv harbor serve --dataset D --port 8200 ...\n"
+            "  agprof exec --out profiles/my-run --pyspy-steps 20:40 -- python train.py ...\n\n"
             "Adds a directory to PYTHONPATH and runs the command. Use it to start vLLM when you\nprofile with pyspy=Steps(...); "
-            "without it everything else is still captured.\nWith --out, an OpenEnv server also records its sandboxes, trials and model calls\n"
-            "into DIR/ext/ (give it the directory profile() writes to, so one build has both).")  # fmt: skip
-    p.add_argument("--out", metavar="DIR", help="capture directory to record an OpenEnv server's sandboxes into")
+            "without it everything else is still captured.\nWith --out, every transformers Trainer the command builds (TRL's included) has its train()\n"
+            "run inside profile(trainer, DIR): no change to the training script. An OpenEnv server\nrecords its sandboxes, "
+            "trials and model calls into DIR/ext/; give it the trainer's DIR,\nso one build has both.")  # fmt: skip
+    p.add_argument("--out", metavar="DIR", help="capture directory: profile the command's trainer, or record an OpenEnv server's sandboxes, into it")
+    p.add_argument("--pyspy-steps", metavar="FIRST:LAST", help="with --out: CPU stacks over optimizer steps FIRST to LAST - 1 (AGPROF_PYSPY_STEPS)")
+    p.add_argument("--kernel-steps", metavar="FIRST:LAST", help="with --out: GPU kernels over optimizer steps FIRST to LAST - 1 (AGPROF_KERNEL_STEPS)")
+    p.add_argument("--meta", action="append", default=[], metavar="KEY=VALUE", help="with --out: a field for the run's metadata; repeatable (AGPROF_META)")
     p.add_argument("cmd", nargs=argparse.REMAINDER, metavar="-- COMMAND")
 
     p = add("sandbox", cmd_sandbox, "print the sandbox timeline of one trial from a capture directory",
