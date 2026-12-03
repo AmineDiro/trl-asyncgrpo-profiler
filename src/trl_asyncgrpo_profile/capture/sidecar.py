@@ -339,6 +339,10 @@ class PySpy:
             self.t0 = time.time()
             by_role = {r: pid for pid, r in self.procs.roles.items()}
             targets = {lane: by_role.get(lane) for lane in self.LANES}
+            # one API server (vLLM's default without data parallelism) runs in the `vllm serve` process itself: there is
+            # no VLLM::APIServer_0 child, so the launcher is the API server
+            if targets["vllm_api_0"] is None and not any(r.startswith("vllm_api_") for r in by_role):
+                targets["vllm_api_0"] = by_role.get("vllm_launcher")
             if self.bin is None:
                 for lane in self.LANES:
                     open(os.path.join(self.out, f"pyspy_{lane}.log"), "w").write("py-spy not found on PATH\n")

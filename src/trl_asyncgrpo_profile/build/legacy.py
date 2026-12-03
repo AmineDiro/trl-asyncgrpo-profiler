@@ -347,13 +347,15 @@ def build_run(RAW, NAME, warmup_steps=5):
     role_of_pid = {}
     for p in processes:
         role_of_pid[p["pid"]] = p["role"]
-    gpu_role = {}
+    gpu_roles = {}
     for r in tel:
         for idx, d in r["gpu"].items():
             for pid in d.get("pids", []):
                 role = role_of_pid.get(pid)
                 if role and (role.startswith("trainer_r") or role.startswith("vllm_engine_") or role.startswith("vllm_worker_")):
-                    gpu_role[idx] = role
+                    gpu_roles.setdefault(idx, set()).add(role)
+    # a GPU the trainer shares with vLLM (both on one device) is the trainer's, and also names the vLLM engine on it
+    gpu_role = {idx: min(rs, key=lambda x: (0 if x.startswith("trainer") else 1, x)) for idx, rs in gpu_roles.items()}
     order = sorted(gpu_role, key=lambda i: (0 if gpu_role[i].startswith("trainer") else 1, gpu_role[i]))
     fields = sampler_status.get("fields", {})
     gpus_meta = []
@@ -364,6 +366,9 @@ def build_run(RAW, NAME, warmup_steps=5):
         entry = {"index": job_idx, "name": info["name"], "mem_total_gb": round(info["mem_total_gb"])}
         if role.startswith("trainer"):
             entry.update(role="trainer", rank=int(role.split("_r")[1]))
+            shared = sorted(int(x.split("_")[-1]) for x in gpu_roles[nv_idx] if x.startswith("vllm_"))
+            if shared:
+                entry["vllm_engine"] = shared[0]
         else:
             entry.update(role="vllm", engine=int(role.split("_")[-1]))
         gpus_meta.append(entry)
@@ -964,7 +969,7 @@ def build_run(RAW, NAME, warmup_steps=5):
         "duration_s": r3(DUR),
         "model": cap.get("model"),
         "dataset": cap.get("dataset"),
-        "hardware": f"1 node, {len(gpus_meta)} x {gpu_name} ({sum(g['role'] == 'trainer' for g in gpus_meta)} trainer{dist_label}, {sum(g['role'] == 'vllm' for g in gpus_meta)} vLLM)",
+        "hardware": f"1 node, {len(gpus_meta)} x {gpu_name} ({sum(g['role'] == 'trainer' for g in gpus_meta)} trainer{dist_label}, {sum(g['role'] == 'vllm' for g in gpus_meta)} vLLM{', shared with vLLM' if any('vllm_engine' in g for g in gpus_meta) else ''})",
         "versions": {"trl": trl_sha, "vllm": ver.get("vllm"), "torch": ver.get("torch"), "cuda": ver.get("cuda"),
                      "transformers": ver.get("transformers"), "nvidia_driver": sampler_status.get("driver")},  # fmt: skip
         "config": config,

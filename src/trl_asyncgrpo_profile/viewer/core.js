@@ -105,6 +105,7 @@ function prep(run) {
   for (const g of run.meta.gpus || []) {
     const node = g.role === "trainer" ? "trainer_r" + g.rank : g.role === "vllm" ? "vllm_" + (g.rank ?? g.engine) : null;
     if (node) (R.gpuOf[node] ||= []).push(String(g.index));
+    if (g.vllm_engine != null) (R.gpuOf["vllm_" + g.vllm_engine] ||= []).push(String(g.index));   // one GPU shared by the trainer and vLLM
   }
   R.gpuMeta = Object.fromEntries((run.meta.gpus || []).map((g) => [String(g.index), g]));
   R.procIds = Object.keys(run.series?.proc || {});
@@ -126,7 +127,8 @@ function procsFor(node) {
   if (node.startsWith("trainer_r")) return R.procIds.filter((p) => p === node);
   if (node.startsWith("vllm_")) {
     const i = node.slice(5);
-    const own = (p) => /^vllm_(api|engine)_/.test(p);
+    // one API server runs in the `vllm serve` process itself: the launcher is the API server then
+    const own = (p) => /^vllm_(api|engine)_/.test(p) || (p === "vllm_launcher" && !R.procIds.some((q) => q.startsWith("vllm_api_")));
     // with a single engine every API server feeds it
     return R.procIds.filter((p) => own(p) && (R.vllms.length === 1 || p.endsWith("_" + i)));
   }
