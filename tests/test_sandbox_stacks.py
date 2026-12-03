@@ -78,7 +78,7 @@ async def agent_run(cls, tmp_path, wait_for_thread):
 def check_chunks(log, clk):
     recs = records(log)
     on = [r for r in recs if r["k"] == "sbstk" and "on" in r]
-    assert on and on[0]["on"] and on[0]["rate"] == 20 and on[0]["chunk_s"] == 2, on
+    assert on and on[0]["on"] and on[0]["rate"] == 10 and on[0]["chunk_s"] == 2, on
     end = [r for r in recs if r["k"] == "sbstk" and "chunks" in r]
     assert end and end[0]["why"] is None and end[0]["samples"] > 0, end
     chunks = [r for r in recs if r["k"] == "istk"]
@@ -90,8 +90,8 @@ def check_chunks(log, clk):
     assert {r["pid"] for r in agent} == {a_pid} and len(agent) >= 2  # back-to-back windows of the same process
     for r0, r1 in zip(agent, agent[1:]):  # windows of at most 2 s, in order, never overlapping
         assert r1["t0"] >= r0["t1"] - 1e-6 and r0["t1"] - r0["t0"] <= 2.0 + 1e-6
-    # a chunk's samples are its time on the process at 20 Hz (the agent thinks 2.5 s, waits on its tool, thinks 1.5 s)
-    assert 0.7 * 20 * (agent[-1]["t1"] - agent[0]["t0"]) <= sum(r["n"] for r in agent) <= 1.2 * 20 * (agent[-1]["t1"] - agent[0]["t0"])
+    # a chunk's samples are its time on the process at 10 Hz (the agent thinks 2.5 s, waits on its tool, thinks 1.5 s)
+    assert 0.7 * 10 * (agent[-1]["t1"] - agent[0]["t0"]) <= sum(r["n"] for r in agent) <= 1.2 * 10 * (agent[-1]["t1"] - agent[0]["t0"])
     # the tool's ancestry, in box pids, goes through the agent: that is how a chunk finds its command
     assert all(a_pid in r["anc"] for r in tool) and all(r["pid"] != a_pid for r in tool)
     assert all(r["pid"] < 1000 for r in chunks)  # box pids, not host pids

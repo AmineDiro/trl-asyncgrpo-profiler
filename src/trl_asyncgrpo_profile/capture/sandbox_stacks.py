@@ -3,7 +3,7 @@ Stack samples of the agent's Python processes inside a sandbox: opt-in, one sand
 
 Only processes started while an agent-phase exec runs are sampled (the agent and the Python tools it starts), never
 the box's exec server or other long-lived daemons, at most 4 at once per box. Each gets one long-lived py-spy
-(`--rate 20 --idle --nonblocking --format chrometrace`) that runs until the process exits, `stop`, or
+(`--rate 10 --idle --nonblocking --format chrometrace`) that runs until the process exits, `stop`, or
 `AGPROF_SANDBOX_PULL_S` seconds (then a new one starts). chrometrace stamps every stack change, so the samples are
 cut into `AGPROF_SANDBOX_STACKS_CHUNK_S` windows afterwards; each window keeps the process's ancestry, which ties it to
 the command that ran it. Who runs py-spy depends on where the box is:
@@ -52,7 +52,7 @@ import time
 from . import tools as T
 
 
-RATE = 20  # Hz
+RATE = 10  # Hz: half the CPU of 20 Hz, and inside run-to-run noise in the bench (docs/SANDBOX.md)
 CHUNK_S = 2.0  # samples are cut into windows of this length (one `istk` record each)
 SCAN_S = 1.0  # how often the box is searched for Python processes, while an agent-phase exec runs
 MIN_AGE_S = 1.0  # a process is sampled once it has lived this long
