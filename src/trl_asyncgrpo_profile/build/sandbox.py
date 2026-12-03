@@ -340,6 +340,29 @@ def stacks_cost(cols, ins, every):
             "agent_p50_on": a_on, "agent_p50_off": a_off, "agent_delta": delta, "warn": warn}  # fmt: skip
 
 
+SLOW_PHASE_S = 3.0  # a median sandbox start or agent install above this gets a finding
+FAST_DOC = "docs/SANDBOX.md, Making sandboxes start fast"
+
+
+def slow_phases(cols):
+    """Findings for a slow sandbox start or agent install: the median over the agent sandboxes (start without its wait
+    for a start slot) when above SLOW_PHASE_S, from the sandboxes table alone. The cause is what Harbor usually does in
+    every box; the phases cannot tell more."""
+    env = [i for i, r in enumerate(cols["role"]) if r in (None, "env")]
+    start = _q([cols["phase_s"][i]["start"] - (cols["start_wait"][i] or 0) for i in env if cols["phase_s"][i].get("start")], 0.5)
+    setup = _q([cols["phase_s"][i]["setup"] for i in env if cols["phase_s"][i].get("setup")], 0.5)
+    apptainer = any(cols["backend"][i] in ("singularity", "apptainer") for i in env)
+    out = []
+    if start is not None and start > SLOW_PHASE_S:
+        out.append(f"Sandbox start takes {start:.1f} s (median): " + (
+            "Harbor's Apptainer bootstrap usually runs apt-get and pip in every box, and a mounted .sif adds FUSE per box. "
+            "Pre-bake the image and run it from an unpacked directory" if apptainer else
+            "the box's bootstrap usually installs its exec server in every box. Pre-bake the image") + f" ({FAST_DOC})")
+    if setup is not None and setup > SLOW_PHASE_S:
+        out.append(f"Agent install takes {setup:.1f} s (median): Harbor usually installs the agent in every box. Pre-bake it into the image ({FAST_DOC})")
+    return out or None
+
+
 def clean_frame(f):
     f = _LIB_PATH.sub(r"(\1:\2)", f)
     return _ANY_PATH.sub(r"(\2:\3)", f)[:MAX_FRAME]
@@ -912,6 +935,7 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
                    if any(x is not None for x in stk_info["stk"]) else None),
         "stacks_every": m.stacks_every,
         "stacks_cost": stacks_cost(cols, ins, m.stacks_every) if cols["sb"] else None,
+        "slow": slow_phases(cols) if cols["sb"] else None,
     }  # fmt: skip
 
     def annotate(rollouts):

@@ -124,6 +124,8 @@ def check_bundle(path):
         warn = ((((m.get("meta") or {}).get("summary") or {}).get("sandbox") or {}).get("stacks_cost") or {}).get("warn")
         if warn:
             notes.append(f"WARNING {warn}")
+        for slow in ((((m.get("meta") or {}).get("summary") or {}).get("sandbox") or {}).get("slow") or ()):
+            notes.append(f"SLOW {slow}")
         if "findings.json" in names:
             f = json.loads(z.read("findings.json"))
             notes.append(f"findings: label {f.get('label')!r}, tag {f.get('tag')!r}, {len(f.get('items') or [])} item(s)")

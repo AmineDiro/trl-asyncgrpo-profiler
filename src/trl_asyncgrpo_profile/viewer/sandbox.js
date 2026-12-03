@@ -164,6 +164,7 @@ function sbxAll(el) {
     + `${alive ? `<span class="chip warn">${alive} left running at the end</span>` : ""}${lost ? `<span class="chip warn">${lost} with inside records cut or lost</span>` : ""}${opens ? `<span class="chip warn">${opens} command${opens === 1 ? "" : "s"} with no end recorded</span>` : ""}${sbxCapNote()}</div>`;
   const stkWarn = R.meta?.summary?.sandbox?.stacks_cost?.warn;
   if (stkWarn) h += `<p class="small sbx-cov"><span class="chip warn">stacks cost</span> ${esc(stkWarn[0].toUpperCase() + stkWarn.slice(1))}. Sample fewer sandboxes (AGPROF_SANDBOX_STACKS=N) or at a lower rate (AGPROF_SANDBOX_STACKS_RATE) when these timings matter.</p>`;
+  for (const f of sbSlowStart()) h += `<p class="small sbx-cov"><span class="chip warn">slow start</span> ${f}.</p>`;
   h += sbxWhere(ros);
   // ---- all rollouts
   const list = sbxList(), pages = Math.max(1, Math.ceil(list.length / SB_PAGE));
@@ -669,7 +670,7 @@ function sbxWaterfall() {
   const r = SBV.cur, X = R.sbx, S = X.S, ext = X.ext.get(r.g) || {}, T = R.tl?.T;
   let vis = sbFlat(SBV.rows); const cut = vis.length > 400 ? vis.length - 400 : 0; if (cut) vis = vis.slice(0, 400);
   // a narrow window (a phone) keeps the bars on screen: a shorter label column, and no CPU or status column
-  const narrow = box.clientWidth < 640, W = narrow ? Math.max(320, box.clientWidth) : Math.max(860, box.clientWidth), LBL = narrow ? 128 : 300, DUR = narrow ? 58 : 72, CPU = narrow ? 0 : 64, ST = narrow ? 0 : 74;
+  const narrow = box.clientWidth < 640, W = narrow ? Math.max(320, box.clientWidth) : Math.max(860, box.clientWidth), LBL = narrow ? 116 : 300, DUR = narrow ? 56 : 72, CPU = narrow ? 0 : 64, ST = narrow ? 0 : 74;
   const X0 = LBL + DUR + CPU + ST, RW = W - 14, rh = 22, axisH = 46;
   const pad = (r.end - r.base) * 0.01, [va, vb] = SBV.range || [r.base - pad, r.end + pad];
   const x = (t) => X0 + ((t - va) / (vb - va)) * (RW - X0), xc = (t) => clamp(x(t), X0 - 2, RW + 2);
@@ -1168,11 +1169,20 @@ function sbLaneLegend() {
   return `<span class="sep">sandboxes:</span><span><i style="background:${L.busy}"></i>busy (a call running)</span><span><i style="background:${L.idle}"></i>idle</span><span><i style="background:${hatchCss(L.starting)}"></i>starting</span>${cap.envs || cap.starts ? `<span><i style="background:${hatchCss(L.waiting)}"></i>waiting for a start slot</span>` : ""}<span><i style="background:${L.stopping}"></i>stopping</span>`
     + `<div class="tl-note" style="border-left-color:var(--ph-agent)"><b>Sandboxes lane.</b> How many sandboxes are alive, stacked by state: busy while the env server runs a call in them (setup, the agent run, grading), idle while up with no call, starting from the moment one is asked for until it is up, stopping until it is gone. ${cap.envs ? `The dashed line is the env server's MAX_CONCURRENT_ENVS = ${cap.envs}; grey hatching is sandboxes asked for and waiting for a start slot.` : cap.starts ? `The env server allows ${cap.starts} sandbox starts at once; grey hatching is sandboxes waiting for a start slot.` : "No cap was set on the env server, so there is no line and nothing to wait for."} Click the lane to list the rollouts alive at that moment in the drilldown's Sandboxes section. A rollout shown here from its sandbox view (Show on the timeline) draws its phases and its agent loop along the bottom of the lane: magenta model calls, blue tool commands, grey hatching the agent's own time.</div>`;
 }
+// a slow sandbox start or agent install: the median of r.ph over the rollouts that have the phase, above 3 s (the
+// builder's slow_phases says the same from the sandboxes table, for `agprof check`)
+function sbSlowStart() {
+  const X = R.sbx, med = (k) => { const v = X.ros.map((r) => r.ph[k]).filter((x) => x > 0); return v.length ? quant(v, 0.5) : null; };
+  const start = med("start"), setup = med("setup"), apptainer = X.ros.some((r) => ["singularity", "apptainer"].includes(X.S.backend[r.i])), doc = "(docs/SANDBOX.md, Making sandboxes start fast)", out = [];
+  if (start > 3) out.push(`Sandbox start takes ${fmtS(start)} (median): ${apptainer ? "Harbor's Apptainer bootstrap usually runs apt-get and pip in every box, and a mounted .sif adds FUSE per box. Pre-bake the image and run it from an unpacked directory" : "the box's bootstrap usually installs its exec server in every box. Pre-bake the image"} ${doc}`);
+  if (setup > 3) out.push(`Agent install takes ${fmtS(setup)} (median): Harbor usually installs the agent in every box. Pre-bake it into the image ${doc}`);
+  return out;
+}
 // a phase-ranked bottleneck line for a sandbox run (every rollout's time is a sandbox call, so "running tools" says nothing)
 function sbFinding() {
   const ros = R.sbx?.ros; if (!ros?.length) return null;
   const wall = ros.reduce((a, r) => a + r.wall, 0); if (!wall) return null;
   const tot = {}; for (const r of ros) for (const p of ["wait", ...SB_PH]) tot[p] = (tot[p] || 0) + r.ph[p];
   const [p, v] = Object.entries(tot).sort((a, b) => b[1] - a[1])[0], name = p === "wait" ? "waiting for a sandbox start slot" : `sandbox ${SB_PH_LABEL[p]}`;
-  return [v / wall, { h: `${name[0].toUpperCase() + name.slice(1)} takes ${pct(v / wall)} of rollout time`, p: `${fmtS(v / ros.length)} per rollout on average, over ${ros.length} rollouts with a sandbox.${(() => { const nx = Object.entries(tot).filter(([k, x]) => k !== p && x / wall > 0.05).sort((a, b) => b[1] - a[1]).map(([k, x]) => `${k === "wait" ? "start-slot wait" : SB_PH_LABEL[k]} ${pct(x / wall)}`); return nx.length ? ` Next: ${nx.join(", ")}.` : ""; })()}`, go: { sbx: true }, btn: "Show the sandboxes" }];
+  return [v / wall, { h: `${name[0].toUpperCase() + name.slice(1)} takes ${pct(v / wall)} of rollout time`, p: `${fmtS(v / ros.length)} per rollout on average, over ${ros.length} rollouts with a sandbox.${(() => { const nx = Object.entries(tot).filter(([k, x]) => k !== p && x / wall > 0.05).sort((a, b) => b[1] - a[1]).map(([k, x]) => `${k === "wait" ? "start-slot wait" : SB_PH_LABEL[k]} ${pct(x / wall)}`); return nx.length ? ` Next: ${nx.join(", ")}.` : ""; })()}${sbSlowStart().map((f) => ` ${f}.`).join("")}`, go: { sbx: true }, btn: "Show the sandboxes" }];
 }

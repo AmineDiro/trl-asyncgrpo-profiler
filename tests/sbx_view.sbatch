@@ -4,7 +4,8 @@
 # fixture capture with the inside of six sandboxes (tests/sbx_fixture.py), with a trainer; the same, ext/-only.
 #   sbatch -p <cpu partition> tests/sbx_view.sbatch
 #   AGPROF_CHROMIUM_ENV: script printing the LD_LIBRARY_PATH lines headless Chromium needs on this node
-#   SBX_BUNDLES: bundles of real captures to give the checks on every rollout, the pager, keys and phone width (--quick)
+#   SBX_BUNDLES: bundles of real captures to give the checks on every rollout, the pager, keys and phone width (--quick),
+#     each as path[:1|0]: 1 when a slow start or install finding must show, 0 when it must not
 #SBATCH --job-name=agprof-sbx-view
 #SBATCH --time=00:30:00
 #SBATCH --output=tests/logs/%x-%j.out
@@ -32,7 +33,7 @@ run $W/shots/server $W/server.agprof --min-cmds 0 --cap 0 --calls "start,exec so
 run $W/shots/inside $W/inside.agprof --ro 0 --cap 4 --stacks
 run $W/shots/inside-hf $W/inside.agprof --ro 3 --cap 4 --stacks
 run $W/shots/inside-ext $W/inside-ext.agprof --cap 4
-for B in ${SBX_BUNDLES:-}; do run $W/shots/$(basename $B .agprof) $B --quick; done
+for B in ${SBX_BUNDLES:-}; do IFS=: read f slow <<< "$B"; run $W/shots/$(basename $f .agprof) $f --quick ${slow:+--slow $slow}; done
 # a bundle from anyone: HTML in its numbers and names neither injects an element nor runs a handler
 uv run --no-project --with playwright==1.55.0 python sbx_xss_check.py $W/xss $W/inside.agprof || rc=1
 echo "viewer rc=$rc"

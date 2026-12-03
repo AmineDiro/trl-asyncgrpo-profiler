@@ -363,3 +363,22 @@ def test_no_agent_without_an_agent_run(tmp_path):
     assert not any(a for g, a in zip(P["sb"], P["agent"]) if g == 2)
     # the other boxes still find their agent: the process that started the tool calls under the agent run
     assert [c for g, c, a in zip(P["sb"], P["comm"], P["agent"]) if g == 0 and a] == ["python3"]
+
+
+def test_slow_start_and_install_get_a_finding(tmp_path):
+    """The fixture's boxes start in 1.1 to 8 s (median 4 s, Apptainer) and install the agent in 2.5 s: one finding, for
+    the start. With every start call cut to 1 s, none."""
+    _, manifest = built(tmp_path)
+    slow = manifest["meta"]["summary"]["sandbox"]["slow"]
+    assert len(slow) == 1 and slow[0].startswith("Sandbox start takes 4.0 s (median): Harbor's Apptainer bootstrap usually runs apt-get")
+    assert slow[0].endswith("(docs/SANDBOX.md, Making sandboxes start fast)")
+
+    def fast(path):
+        recs = [json.loads(line) for line in open(path)]
+        for r in recs:
+            if r["k"] == "tool" and r["name"] == "start":
+                r["t1"] = r["t0"] + 1.0
+        open(path, "w").write("\n".join(json.dumps(r) for r in recs) + "\n")
+
+    _, manifest = built(tmp_path / "fast", edit=fast)
+    assert manifest["meta"]["summary"]["sandbox"]["slow"] is None

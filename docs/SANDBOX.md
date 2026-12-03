@@ -4,47 +4,109 @@ What a rollout's sandbox does: when it was asked for, came up, ran each command,
 
 ## Use
 
-TRL with OpenEnv's `harbor_env` server (`examples/async_grpo_harbor`): start the server under `agprof exec` with the same directory `profile()` writes to.
+TRL with OpenEnv's `harbor_env` server, as in `examples/async_grpo_harbor` in the TRL repo: profile the trainer as usual, and start the env server under `agprof exec --out` with the same directory, so both write one capture.
+
+```python
+with profile(trainer, "profiles/my-run"):
+    trainer.train()
+```
 
 ```bash
-agprof exec --out profiles/my-run -- openenv harbor serve --dataset D --port 8200 --capture-port 8300 --sandbox singularity
+AGPROF_SANDBOX_STACKS=1 agprof exec --out profiles/my-run -- openenv harbor serve --dataset D --port 8200 --capture-port 8300 --sandbox singularity
 ```
+
+On HF Jobs, the example's `launcher.py` starts `openenv harbor serve` itself, next to vLLM and the trainer: put `agprof exec --out <the trainer's profile directory> --` in front of the server command it builds (the `harbor serve` line in `launcher.py`), and set the variables below in the job's environment.
 
 Harbor used inside the rollout child (an `environment_factory` that builds Harbor trials): nothing to add, the `sandbox` layer is on with `profile()`.
 
-Then `agprof build profiles/my-run` as usual (a directory with only the server's records builds too: an env server profiled on its own opens in the viewer like any run), and:
+Then build and read it:
 
 ```bash
+agprof build profiles/my-run            # writes profiles/my-run.agprof; a directory with only the env server's records builds too
 agprof sandbox profiles/my-run          # the trials, then the first one: phases, every call with wall and exit code, model calls, commands inside
 agprof sandbox profiles/my-run 1a2b     # one trial, by hash prefix or number
-agprof view profiles/my-run.agprof      # Drilldown -> Sandboxes: All rollouts and one rollout; the timeline's "sandboxes" lane
+agprof check profiles/my-run.agprof     # problems, plus WARNING (stacks cost) and SLOW (start or install) lines
+agprof view profiles/my-run.agprof      # serves the viewer on http://127.0.0.1:8123/ (--port to change it)
 ```
+
+`agprof view` opens a browser on your own machine. In a remote shell (over SSH) it prints the tunnel to open instead, `ssh -N -L 8123:127.0.0.1:8123 <you>@<host>`, then the URL to open locally. An env server profiled on its own (no trainer) opens with the drilldown on its sandboxes.
+
+### Settings
+
+All are read by the env server (or the rollout child, for Harbor inside it), from its environment.
+
+| Variable | Default | What it does | What it costs |
+|---|---|---|---|
+| `AGPROF_SANDBOX_STACKS` | unset (off) | `N`: CPU stacks of the agent's Python processes in one agent sandbox in N; `1` samples every one (recommended) | at 10 Hz, about 4.5 ms of CPU a second per sampled process plus 14 ms per py-spy start, and at most one `/proc` walk a second per box during its agent phase; on HF Sandboxes an 8 MB py-spy upload on each sampled box's start path (bounded to 8 s). See [Cost of stacks](#cost-of-stacks) |
+| `AGPROF_SANDBOX_STACKS_RATE` | `10` (Hz, 1-200) | py-spy's sampling rate | py-spy's CPU grows with it: 20 Hz cost +2.5 % rollout wall with every box sampled on the CPU bench |
+| `AGPROF_SANDBOX_STACKS_CHUNK_S` | `2` (s, 1-60) | the length of the windows samples are cut into (one `istk` record each, the finest time a flame can be cut to) | shorter windows, more rows in `extra/sbstacks.json` |
+| `AGPROF_SANDBOX_PULL_S` | `30` (s) | how often the in-box kit's records (and, on HF Sandboxes, the stacks files) are pulled; also how long one py-spy run lasts before a new one starts | one exec into the box per pull; a longer period loses more of a box that dies between pulls |
+| `AGPROF_SANDBOX_ARGS` | unset | `1`: also record each command's text (first 120 characters) | privacy: command text can hold paths, task content and secrets passed on the command line |
+| `AGPROF_PYSPY` | `py-spy` on `PATH`, else next to the env server's Python | the py-spy binary to use | none |
 
 ## What the viewer shows
 
-Everything below sits in the drilldown's **Sandboxes** section (next to Trainer, Rollout worker and vLLM in its component picker), with two tabs, **All rollouts** and **One rollout**, plus one lane on the timeline. Clicking the sandboxes lane, a row of Tools → Slowest rollouts, Tools → One rollout's "Open rollout N in Sandboxes", or a row of the long, open and failed commands opens that section; a rollout's "Show on the timeline" goes back to the timeline with the rollout pinned. A capture with no trainer (an env server profiled on its own) opens with the drilldown on that section. Nothing is drawn for data that was not captured: a sandbox without the in-box kit has no command rows, not empty ones, and its note says why.
+Everything sits in the drilldown's **Sandboxes** section (next to Trainer, Rollout worker and vLLM in its component picker), with two tabs, **All rollouts** and **One rollout**, plus a lane on the timeline. The sandboxes lane, Tools → Slowest rollouts, Tools → One rollout's "Open rollout N in Sandboxes", a finding's "Show the sandboxes" and a row of the long, open and failed commands all open that section; a finding and the Tools button open the whole list, with no filter left from before. Nothing is drawn for data that was not captured: a sandbox without the in-box kit has no command rows, not empty ones, and its note says why.
 
-**One rollout.** The rollout's lanes as before (its model calls are the generation lane), then, per sandbox it used:
+**Phase seconds.** A rollout's wall, from its start to its end, is cut in time order: every instant counts once, to the phase running then (waiting for a start slot, start, agent install, agent run, download, verifier, stop), else to the time outside them: before the sandbox was asked for, between phases, and after the last phase ("after the sandbox stopped" when its stop was recorded, "after its last recorded call" when not, "still running at the end" when the capture ended with the box up). A phase's seconds are its share of that cut, so a rollout's phases and its outside time add up to its wall, and the list's columns, the Where bar, the run's finding, the rollout's headline and the waterfall's phase rows give the same number. The agent run is the agent-phase host calls, from the first asked to the last done; with no agent-phase call, the command that holds the agent (to the rollout's end when it has no end); with neither, the first to the last model call. A phase's span on the waterfall (first call asked → last call done) can be longer than its seconds when it overlaps another phase or reaches outside the rollout; its detail panel gives both.
 
-- a note: the sandbox number, backend, its level and why not more, how many commands and processes were seen inside, and its clock: "same clock as the host", "sandbox clock aligned to ±6 ms from 14 pulls", or "durations only".
-- a sandbox lane: every host call to the sandbox (start, setup execs and uploads, the agent run, download, grade, stop), coloured by phase. Starting is hatched; the time a start waited for a start slot before it began is drawn as waiting (hatched red). A sandbox with no stop recorded has a dashed red outline to the end.
-- one row per command run inside, indented under the command that started it: the agent-run bash at the top (named after the agent process it holds, drawn faint), the agent's tool calls under it, and any bash a tool call started under that. A command that exited with a code other than 0 has a red edge and its code in the label. Its hover card gives wall time, exit code, CPU, which hook saw it, and the clock bound. A command only the bash hook saw (an agent that runs its tools with `bash -c` itself, not through Python) has no exit code, and its end is known to within one poller tick (`t1` last seen running, `t1_hi` seen gone). Where walls are added up or compared (the Programs table's walls, the ▲ slower-than-usual flag, the turn-by-turn view's command bars, the agent's own time) such a command counts the middle of that tick.
-- under each command, its processes (up to 6 per command): hatched for the time off CPU with the share on CPU solid (the poller knows a process's CPU total, not when it was spent), and a fuzzy end when the poller only knows the process was gone by the next tick. Processes that belong to no command (setup, the grader, the kit's own poller) are listed after the commands.
-- the list under the chart gets the commands too, with exit code and CPU.
-- with stacks on for this sandbox: a flame of the stacks of its Python processes (each under its process: the agent and its Python tools), and a click on a command row redraws it as the flame of that command and the commands under it. The note says "stacks: 3,200 samples at 20 Hz", or "stacks off:" and why.
+### All rollouts
 
-It answers: what did the agent run, in what order, which call failed, which one took the time, and was it on CPU or waiting; with stacks, which functions the agent and its Python tools spent that time in.
+- A header: rollouts, sandboxes and backends, rollout wall p50 and p90, model calls, commands inside the boxes and how many exited non-zero; capture-level chips (click one to keep only that level, again to drop it), and chips for boxes left running, inside records cut or lost, commands with no end, the env server's caps.
+- Findings when the cost shows: stacks sampling's load (see [Cost of stacks](#cost-of-stacks)), and a slow start or install when the median sandbox start or agent install is over 3 s, with what Harbor usually does in every box and what to change ([Making sandboxes start fast](#making-sandboxes-start-fast)). The same lines reach the run's bottleneck finding and, from the builder, `agprof check`.
+- **Where sandbox time goes**: one bar, the mean seconds per rollout by phase and outside any phase, which add up to the mean wall. Under it, **inside the agent run**, split as One rollout splits it: model calls, tool commands, and the agent's own time (start-up before its first model call, between calls, wrap-up), averaged over the rollouts with inside records.
+- The list, 50 a page with a pager: one bar per rollout, its phases at their real places on one axis from the rollout's start, a marker at the wall p50; then wall, start (with its wait for a slot), install, agent, verifier, **outside** (before, between and after the phases: a slow wall with ordinary phases is explained there), commands, exit ≠ 0 (and `+N?` for commands with no end), model calls. A cell at or above the run's p90 for its column (and over 1.1 × its median) is shaded. The headers sort (click again to flip), and a sort or a filter goes back to page 1. Back from a rollout lands on the page that holds it.
+- **Long, open and failed commands**: commands with no end recorded, the longest single commands (▲ when one took more than twice its program's usual wall here), and the non-zero exit codes by program. A row opens its rollout with the command selected.
+- **Details** (folded): why the capture levels are not full; becoming ready (asked → ready for the agent) by bucket and by image, cold and warm; every program the agent ran (calls, exit ≠ 0, wall p50/p90, longest, self time, CPU); the host's calls into the sandboxes by name; boxes left running.
 
-**Tools → Overview**, after the rollout time bar:
+### One rollout
 
-- *Sandboxes*: how many, the levels they reached and, grouped, why not more.
-- *Becoming ready*: a histogram of asked → ready for the agent (AGENT_START), cold starts (the first start of an image hash in the run) and warm ones in two colours, with p50, p90 and max. Below it, for the fastest half, the p50-p90 band and the slowest tenth: the mean time per sandbox waiting for a start slot, starting (split into "box process starting" and "bootstrap until it answered" when the box's PID 1 start time is known), setup, and setup done → agent start. Then a table per image: starts, cold, p50, p90, failures. It answers: how long does a rollout wait for its sandbox, and is it the queue, the image, the boot or the agent install.
-- *Sandbox time*: the wall time of the rollouts that had a sandbox, split into waiting for a start slot, starting, setup, the agent run (model calls / tool calls / agent on CPU / other), download, grade, teardown, and outside the sandbox. It answers: what share of a rollout is the sandbox, and which part.
-- *Commands*: every command run inside, by program: calls, failures (`–` when none of them has a known exit code), wall p50 and p90, total, and CPU share (on-CPU over wall). It answers: which tools are slow, which fail, which are compute and which wait.
-- *Agent between model calls*: inside the agent run, the time with no model call in flight, split into tool calls, the agent process on CPU with no tool running, and the rest. It answers: when the model is not generating, is the agent running tools, thinking on CPU, or idle.
-- *Left running*: sandboxes with no stop recorded when the capture ended, their age, rollout and last inside record; else "0 sandboxes alive".
+- A header: the rollout's wall, its level, trial, sandbox and backend, model calls, the commands inside the box and how many of them are tool commands the agent ran (the agent process's own commands; the rest ran under them or outside the agent run), failures, when it started; previous and next in the list's order; "Show on the timeline" pins the rollout's phases and agent loop to the bottom of the sandboxes lane.
+- **The headline**: a sentence, "49.2 s rollout = 35 ms before the sandbox + 16.5 s start + 17.4 s agent install + 14.1 s agent run + 1.11 s stop. Agent run 14.1 s: 1.30 s waiting on 8 model calls, 90 ms running 7 tool commands, 12.8 s the agent's own time, of which 11.5 s start-up before its first model call", and its two bars: the rollout by phase, and the agent run opened out under its segment (model calls, tool commands, start-up, own time). With no inside records the agent run is split into model calls and the rest only.
+- **The agent run on one lane**: every model call, tool command and stretch of the agent's own time at its real place; hover for the details (tokens, status, exit code, CPU), click to open it below, ←/→ to step. **Agent run** zooms on the agent run; **Whole rollout** draws the other phases around it. An agent run with no recorded end ends in a "no end recorded" stretch, counted to the rollout's end.
+- **The detail panel** of what is selected (a model call, a command, a stretch of own time, a process, a host call, a phase, the sandbox): its facts, and with stacks a flame of the samples taken in it, widest first (click a frame to zoom, the crumbs to go back), frames coloured by kind (agent code, importing, library, stdlib, waiting), and a self-time table: where the samples end.
+- **Turn by turn**: a row per turn on the agent run's clock, from agent start-up to wrap-up (or "no end recorded"), so the rows cut the agent run end to end; each turn starts at its model call, then the tool commands the agent ran, then its own time until the next call. A click (or ↑/↓, ←/→) opens a turn in the side panel: its model call with tokens and status, its commands with wall, exit code and CPU, its own time, each a link to the detail panel. Drag to zoom, double-click to zoom out. With no model call or command in the agent run, the section is one line saying so.
+- **Processes and host calls**: the waterfall of the whole rollout, phase by phase: the host's calls into the box (short ones folded into one row), every command inside under the command that started it, and the processes under each, with wall, CPU and status columns (exit code, ▲ slower than usual, failures inside a folded row). The agent run sits under the agent phase, or under the phase it overlaps when there is none. Drag across the time axis to zoom, double-click to reset; ▸ folds a row. On a narrow window (a phone) the label column shrinks and the CPU and status columns go, so the bars stay on screen.
+- A command only the bash hook saw (an agent that runs its tools with `bash -c` itself) has no exit code, and its end is known to one poller tick (`t1` last seen running, `t1_hi` seen gone). Everywhere its wall is printed it is the middle of that tick, ± half of it (`1.23 s ±250 ms`; the waterfall's wall column, which is narrow, gives the middle), and sums and comparisons use the middle.
+- Keyboard: Tab reaches the list's rows (Enter opens one) and its sort buttons, the agent run's lane and the turn chart (arrow keys step through them), and the waterfall's rows (Enter selects, ←/→ fold and unfold).
 
-**Timeline.** A "sandboxes" lane: how many sandboxes are alive, stacked by state (busy while a call runs in them, idle while up with none, starting hatched, stopping). Counted exactly from the sandboxes and their calls, so a capture without telemetry has it too. A dashed line at `MAX_CONCURRENT_ENVS`, and the starting band's part spent waiting for a start slot hatched red, appear only when the env server had `MAX_CONCURRENT_ENVS` or `OPENENV_HARBOR_MAX_SANDBOX_STARTS` set; without one the label says "no cap set". It answers: how many sandboxes run at once, are they busy or sitting idle, and do starts pile up against the cap.
+**Timeline.** A "sandboxes" lane: how many sandboxes are alive, stacked by state (busy while a call runs in them, idle while up with none, starting hatched, stopping). Counted exactly from the sandboxes and their calls, so a capture without telemetry has it too. A dashed line at `MAX_CONCURRENT_ENVS`, and the starting band's part spent waiting for a start slot hatched grey, appear only when the env server had `MAX_CONCURRENT_ENVS` or `OPENENV_HARBOR_MAX_SANDBOX_STARTS` set; without one the label says "no cap set". A click lists the rollouts alive at that moment in All rollouts. It answers: how many sandboxes run at once, are they busy or sitting idle, and do starts pile up against the cap.
+
+## Making sandboxes start fast
+
+With Harbor 0.25 on Apptainer and mini-swe-agent, most of a short rollout can be the box getting ready: on the base task image a GPU run spent 12.1 s starting each sandbox and 11.2 s installing the agent, of a 35.7 s rollout. The viewer's slow start or install finding points here. Neither is a pull or an image conversion; both are work Harbor redoes in every box, because `--writable-tmpfs` throws everything away between boxes:
+
+- **Start**: Harbor's singularity `bootstrap.sh` runs `apt-get update` (on apt-based images, every time: 1.9 s on that image), creates `/opt/harbor-server` with `python3 -m venv --without-pip`, downloads `get-pip.py` and runs `pip install uvicorn fastapi` for its in-box exec server. It then polls the server's `/health` once a second.
+- **Agent install**: `MiniSweAgent.install()` always runs: `curl` uv's installer when `uv` is missing, `uv python install 3.12`, `uv tool install --python 3.12 mini-swe-agent --with litellm --with orjson --with fastapi`, `mini-swe-agent --help`.
+
+Both skip what the image already has: the venv when `/opt/harbor-server/bin/python3` exists, the pip install when it can `import uvicorn, fastapi`, and every install step finds its work done when uv, Python 3.12 and the same tool install are there (re-running the install line then took 0.3 s). So bake them in once. Inside a writable copy of the image (`apptainer build --sandbox`, then `apptainer exec --fakeroot --writable`), run:
+
+```bash
+export HOME=/root UV_COMPILE_BYTECODE=1        # compile the tool's .pyc at bake time
+# MiniSweAgent.install()'s command, word for word, so the in-box run finds everything installed
+bash -c 'set -euo pipefail; if ! command -v uv >/dev/null 2>&1; then curl -LsSf https://astral.sh/uv/install.sh | sh; fi && export PATH="$HOME/.local/bin:$PATH" && uv python install 3.12 && uv tool install --python 3.12 mini-swe-agent --with litellm --with orjson --with fastapi'
+# bootstrap.sh's server venv, made as bootstrap.sh makes it
+/usr/bin/python3 -m venv --without-pip /opt/harbor-server
+uv pip install --python /opt/harbor-server/bin/python3 uvicorn fastapi
+```
+
+then `apptainer build` it back to a `.sif` and point the tasks' `docker_image` at it. For a faster start still, move `/etc/apt/sources.list*` out of the way in the image, so the unconditional `apt-get update` has nothing to fetch (1.87 → 0.09 s). The trade-off: a task or agent that runs `apt-get install` at run time fails on that image.
+
+**Run it from an unpacked directory.** Each box on a mounted `.sif` runs its own `squashfuse_ll` and `fuse-overlayfs`; a directory gets a kernel overlay and no FUSE helper. Harbor takes `docker_image` as a prebuilt image only when the name ends in `.sif` (and the path exists, which a directory passes), and Apptainer runs a directory as a sandbox whatever its name. So unpack the image to node-local disk inside the job, under a name that still ends in `.sif`, and point the tasks there:
+
+```bash
+apptainer build --sandbox /scratch/$USER/img/task-fast-noapt.sif task-fast-noapt.sif   # 4 s, 2.1 GB on /scratch
+```
+
+Measured (`agprof-sandbox/fast/RESULTS.md`, Qwen3-1.7B with LoRA on one H100, the same tasks; medians per rollout):
+
+| | base image (4 in flight) | baked, no apt sources, `.sif` (4 in flight) | the same, unpacked on `/scratch` (32 in flight) |
+|---|---|---|---|
+| sandbox start | 12.1 s | 3.1 s | 1.6 s |
+| agent install | 11.2 s | 2.3 s | 0.6 s |
+| rollout wall | 35.7 s | 16.3 s | 11.2 s |
+
+The unpacked directory also took the agent's `import litellm` from about 6 s to 1.2 s at 32 boxes at once, since reads no longer go through FUSE. What is left: Apptainer itself (0.35 s), the exec server importing uvicorn and fastapi (about 0.7 s), Harbor's once-a-second health poll, and about eight round trips of the install command finding its work done; Harbor has no setting to skip the install.
 
 ## Stacks
 
@@ -57,7 +119,7 @@ Opt-in: `AGPROF_SANDBOX_STACKS=N` in the env server's environment samples one ag
 | HF Sandboxes, dedicated | the box itself, as root | the static py-spy binary (8 MB) goes in with the environment's `upload_file`; a small `sh` sampler starts with `exec` and writes one file per py-spy run that an exec of the same script brings back every `AGPROF_SANDBOX_PULL_S` seconds (default 30) and once at `stop` (bounded to 3 s). The whole start (sampler script, upload, start exec) is bounded to 8 s; a slower upload turns stacks off for that sandbox. The agent phase reaches the sampler as a marker file, written by an exec that runs beside the agent's and that nothing waits for, so a process started up to 2 s before the marker landed still counts. The sampler also stops when the kit's final pull runs, so one left behind by a timed-out start does not outlive the trial | real HF Sandboxes (dedicated, `cpu-basic`, `python:3.12`, 4 sandboxes on 2026-12-03: on in all 4, 19 chunks, 1,732 samples, start with the 8 MB upload 50-100 ms), and a local stand-in (a namespaced box, root inside, ptrace allowed, that calls itself `hf-sandbox`). The sampler and everything it runs (a `sleep 1` a second, a subshell and a py-spy per sampled process) are the profiler's: the builder folds them into the sampler's own process row, as the poller's are |
 | HF Sandboxes, pooled | nobody | py-spy cannot attach there (only `py-spy record -- cmd`, which would rewrite the agent's command), and the agent runs as uid 20000; Harbor does not run on pools, and the sampler turns itself off when it is not root | |
 
-A non-Python agent (pi is Node) is never sampled, and its Python tools and the in-box exec server still are; the sandbox's note, the agent run's flame and `agprof sandbox` then say "the agent (pi) is not a Python process: no stacks of it". Every failure turns stacks off for that sandbox with one phrase in its note, never an error: `no py-spy binary`, `ptrace denied`, `nsenter missing`, `not root inside`, `in-box kit not installed`, `the sandbox's processes are not visible from the host`, `the sandbox shares the env server's pid namespace`, `py-spy does not run in the sandbox`, `upload or start timed out`. The host sampler stops at once at `stop` (SIGINT makes py-spy write what it has; its thread writes the last chunks within ~3 s); the HF sampler does one pull, at the same time as the kit's final pull, so `stop` waits at most 3 s for both. Samplers and pullers still running when the profile ends (`restore`) are stopped then, and a puller gives up after 3 failed pulls in a row.
+A non-Python agent (pi is Node) is never sampled, and its Python tools still are; the sandbox's note, the agent run's flame and `agprof sandbox` then say "the agent (pi) is not a Python process: no stacks of it". Every failure turns stacks off for that sandbox with one phrase in its note, never an error: `no py-spy binary`, `ptrace denied`, `nsenter missing`, `not root inside`, `in-box kit not installed`, `the sandbox's processes are not visible from the host`, `the sandbox shares the env server's pid namespace`, `py-spy does not run in the sandbox`, `upload or start timed out`. The host sampler stops at once at `stop` (SIGINT makes py-spy write what it has; its thread writes the last chunks within ~3 s); the HF sampler does one pull, at the same time as the kit's final pull, so `stop` waits at most 3 s for both. Samplers and pullers still running when the profile ends (`restore`) are stopped then, and a puller gives up after 3 failed pulls in a row.
 
 What py-spy records: function names, file names shortened to the module path or base name (its default) and line numbers; the builder cuts any path left to the module path or base name. No local variables (that needs `py-spy dump --locals`), no arguments, no command lines, no environment. A file's base name can still say something about the task (`solve_parser.py`): bundles with stacks show the agent's and its tools' own file names.
 
@@ -178,7 +240,7 @@ Times are seconds since the run's start (`meta.t0_unix`), on the host clock. A v
 - `extra/rollouts.json` gains `sb`, `sb_s` (seconds by phase), `trial`, `join` (`trial`, `same process`, `time`, or null) and `agent_split`: inside the agent-run exec, `window`, `between` (no model call in flight), `calls`, and with inside records `tools`, `agent_cpu`, `other`, `n_tools` (`approx: true` on a durations-only sandbox, where tool time is the sum of the calls' lengths).
 - Model calls become the rollout's requests (its generation lane).
 - Series `sandbox/{starting,idle,busy,stopping,waiting}` on the telemetry grid when there is one; `sandbox/cap` and `sandbox/start_cap` only when the env server had `MAX_CONCURRENT_ENVS` or `OPENENV_HARBOR_MAX_SANDBOX_STARTS` set. The viewer's lane counts from the table instead, so it needs no telemetry.
-- `meta.summary.sandbox`: trials, sandboxes, joins (`rollouts_joined_by_time`, `trials_without_rollout`), model calls, levels, clocks, `commands`, `commands_failed`, `processes`, ready p50/p90/max, `alive_at_end`, caps, `stacks` (sampled sandboxes and samples), `stacks_every` (`AGPROF_SANDBOX_STACKS`: 1 sandbox in N, 0 off, null when the capture predates it), `stacks_cost` (`peak` sampled sandboxes alive at once, py-spy `runs` and `samples`, `cores`: py-spy's estimated CPU while they ran, `agent_p50_on` / `agent_p50_off` / `agent_delta` with 1 in N > 1, and `warn`: see "Cost of stacks").
+- `meta.summary.sandbox`: trials, sandboxes, joins (`rollouts_joined_by_time`, `trials_without_rollout`), model calls, levels, clocks, `commands`, `commands_failed`, `processes`, ready p50/p90/max, `alive_at_end`, caps, `stacks` (sampled sandboxes and samples), `stacks_every` (`AGPROF_SANDBOX_STACKS`: 1 sandbox in N, 0 off, null when the capture predates it), `stacks_cost` (`peak` sampled sandboxes alive at once, py-spy `runs` and `samples`, `cores`: py-spy's estimated CPU while they ran, `agent_p50_on` / `agent_p50_off` / `agent_delta` with 1 in N > 1, and `warn`: see "Cost of stacks"), `slow` (the slow start or install findings, null when the medians are 3 s or less; see "Making sandboxes start fast").
 
 ## Hook points
 

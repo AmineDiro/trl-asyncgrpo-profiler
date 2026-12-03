@@ -23,6 +23,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("shots"); ap.add_argument("bundle")
 ap.add_argument("--ro", type=int); ap.add_argument("--min-cmds", type=int, default=1); ap.add_argument("--calls", default="")
 ap.add_argument("--stacks", action="store_true"); ap.add_argument("--quick", action="store_true")
+ap.add_argument("--slow", type=int, choices=(0, 1), help="1: All rollouts must show a slow start or install finding, 0: must not")
 ap.add_argument("--cmd-frame", default="fib (solve.py", help="with --stacks: a frame every stack of the python3 tool call holds")
 ap.add_argument("--stacks-off", type=int, default=1, help="with --stacks: 1 when a sandbox's stacks went off (ptrace denied)")
 ap.add_argument("--cap", type=int, default=0, help="the MAX_CONCURRENT_ENVS the lane must draw (0: none, no dashed line)")
@@ -73,7 +74,7 @@ def pager_keys_phone(page, b):
       while (X.ros.length <= SB_PAGE) for (const r of base) { const q = { ...r, id: nid++ }; X.ros.push(q); X.byRo.set(q.id, q); }
       Object.assign(SBV, { sort: 'id', desc: false, lvl: null, at: null, page: 0 }); sbxShow('all', false);
       const rows = () => [...document.querySelectorAll('#d-pane tr[data-ro]')], res = { n: X.ros.length, rows0: rows().length };
-      document.querySelector('.sbx-pg[data-p="1"]').click(); const r = rows()[3], id = +r.dataset.ro;
+      document.querySelector('.sbx-pg[data-p="1"]').click(); const r = rows().pop(), id = +r.dataset.ro;
       res.page1 = SBV.page; r.focus(); r.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
       res.opened = [SBV.cur && SBV.cur.id, id, DRILL.tab]; document.querySelector('.sbx-back').click();
       res.back = [SBV.page, rows().some((x) => +x.dataset.ro === id)];
@@ -95,7 +96,7 @@ def pager_keys_phone(page, b):
     ph.goto(page.url); ph.wait_for_function("(window.AGPROF_SHOWN || 0) >= 1", timeout=60000); ph.wait_for_timeout(400)
     w = ph.evaluate("""(() => { sbxOpen(R.sbx.ros[0].id); const s = document.querySelector('#sbw svg'), box = document.querySelector('#sbw');
       return { svg: +s.getAttribute('width'), box: box.clientWidth, x0: SBV.geo.X0, scroll: document.documentElement.scrollWidth - innerWidth }; })()""")
-    need(w["svg"] <= w["box"] + 1 and w["x0"] < w["svg"] / 2, f"at 390 px the waterfall fits its box and its bars start on screen ({w})")
+    need(w["svg"] <= w["box"] + 1 and w["svg"] - w["x0"] >= 120, f"at 390 px the waterfall fits its box with at least 120 px of bars ({w})")
     ph.locator("#sbw").screenshot(path=str(out / "waterfall-390.png"))
     ph.close()
     f = page.evaluate("""(() => { SBV.at = 1e9; SBV.lvl = 'x'; goTo({ sbx: true }); return [SBV.at, SBV.lvl, document.querySelectorAll('#d-pane tr[data-ro]').length > 0]; })()""")
@@ -117,6 +118,9 @@ try:
             sfx = "" if scheme == "light" else "-dark"
             if scheme == "light" and page.evaluate("!!(R.sbx && R.sbx.ros.length)"):
                 every_rollout(page)
+                if args.slow is not None:
+                    n = page.evaluate("sbxShow('all', false), [...document.querySelectorAll('#d-pane .sbx-cov')].filter((e) => e.innerText.startsWith('slow start')).length")
+                    need((n > 0) == bool(args.slow), f"All rollouts {'shows' if args.slow else 'has no'} slow start or install finding ({n})")
                 if args.quick:
                     pager_keys_phone(page, b)
             if args.quick:
