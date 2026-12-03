@@ -21,9 +21,10 @@ Stacks (capture/sandbox_stacks.py: `istk` chunks of py-spy samples, `sbstk` stat
 per (chunk, stack) in `extra/sbstacks.json`, each chunk tied to the command its process ran under, by the process's
 ancestry (box pids) at the chunk's middle.
 
-The env servers (`ext/envsrv-<pid>.jsonl`, numbered 0, 1, ... in file order): their event loop's lag (`lag`), the loop
-thread's CPU (`lcpu`) and their own py-spy run (`srvstk`, `ext/flame_envsrv-<pid>.txt`) -> `extra/envsrv.json` and one
-flame per server, `envsrv_<i>`, of the loop's thread only.
+The env servers (`ext/envsrv-<host>-<pid>.jsonl`, `envsrv-<pid>.jsonl` in older captures; numbered 0, 1, ... in file
+order): their event loop's lag (`lag`), the loop thread's CPU (`lcpu`), their caps (`sbsrv`) and their own py-spy run
+(`srvstk`, `ext/flame_<log name>.txt`) -> `extra/envsrv.json` and one flame per server, `envsrv_<i>`, of the loop's
+thread only. Host names stay out of the bundle: a server's host is an index, 0, 1, ... in file order.
 """
 
 import collections
@@ -184,6 +185,21 @@ def pair_by_time(lost, free):
     return {ths[0]: ro for ro, ths in cand.items() if len(ths) == 1 and back[ths[0]] == 1}
 
 
+def server_names(names):
+    """{log name: (name for the bundle, host index, pid)} of the env server logs among `names`, in file order. Host
+    names stay out of bundles: `envsrv-<host>-<pid>` becomes `envsrv-h<i>-<pid>` with host index i (0, 1, ... in file
+    order); an older `envsrv-<pid>` keeps its name, with no host."""
+    out, hosts = {}, {}
+    for name in names:
+        mt = re.fullmatch(r"envsrv-(?:(.+)-)?(\d+)", name)
+        if mt is None:
+            continue
+        host, pid = mt.group(1), int(mt.group(2))
+        h = None if host is None else hosts.setdefault(host, len(hosts))
+        out[name] = (name if h is None else f"envsrv-h{h}-{pid}", h, pid)
+    return out
+
+
 class Model:
     """Everything the sandbox layer wrote, joined. `files`: [(name, records)], the rollout child's first."""
 
@@ -196,12 +212,13 @@ class Model:
         self.stacks_every = None  # AGPROF_SANDBOX_STACKS: N samples one agent sandbox in N, 0 off; None in older captures
         self.tools = []  # (file index, record): every tool record of ext files, and sandbox ones of the rollout child
         self.limits = []
+        self.names = server_names(name for name, _ in files[1:])
         # env servers, in file order: (file name, {"lag": [...], "lcpu": [...], "srvstk": [...], "t": stamps on the host clock})
-        self.servers = [(name, {**{k: [r for r in recs if r["k"] == k] for k in ("lag", "lcpu", "srvstk")},
+        self.servers = [(name, {**{k: [r for r in recs if r["k"] == k] for k in ("lag", "lcpu", "srvstk", "sbsrv")},
                                 "t": [r[k] for r in recs if r["k"] not in INNER for k in ("t", "t0", "t1") if isinstance(r.get(k), (int, float))],
                                 "n": collections.Counter(r["k"] for r in recs)})
                         for name, recs in files[1:] if name.startswith("envsrv-")]  # fmt: skip
-        local, stops, kits = {}, [], []
+        local, stops, kits, caps_of = {}, [], [], {}
         inner = collections.defaultdict(lambda: {k: [] for k in INNER})
         for fi, (name, recs) in enumerate(files):
             for r in recs:
@@ -223,14 +240,21 @@ class Model:
                 elif k == "preq":
                     self.preqs.append(r)
                 elif k == "sbsrv":
-                    self.caps.update(r.get("caps") or {})
+                    caps_of[name] = r.get("caps") or {}
                     self.stacks_every = r.get("stacks_every", self.stacks_every)
                 elif k == "auto" and r.get("sandbox"):
-                    self.status[name] = r["sandbox"]
+                    self.status[self.names.get(name, (name,))[0]] = r["sandbox"]
                 elif k == "tool" and (fi > 0 or (r.get("a") or {}).get("src") == "sandbox"):
                     self.tools.append((fi, r))
                 elif k == "tool_limit" and fi > 0:
                     self.limits.append(r)
+        # each server's caps, in file order; the run's cap is their sum (each server caps only its own sandboxes)
+        self.caps_by = collections.defaultdict(list)
+        for c in caps_of.values():
+            for k, v in c.items():
+                if isinstance(v, int):
+                    self.caps_by[k].append(v)
+        self.caps = {k: sum(v) for k, v in self.caps_by.items()}
         for fi, r in stops:
             b = local.get((fi, r.get("sb")))
             if b is not None:
@@ -385,14 +409,22 @@ def slow_phases(cols, servers=None):
 
 
 # py-spy frames where an event loop waits for I/O: the stdlib loop's selector called by the loop itself (a select under
-# subprocess.run is a blocking call, not idle), or (uvloop, whose wait is native) the loop runner as the innermost frame
+# subprocess.run is a blocking call, not idle), or (uvloop, whose wait is native) a loop runner as the innermost frame:
+# asyncio.run and its Runner, uvicorn's asyncio_run (the innermost one under uvloop on Python 3.10), the stdlib loop's own
 _SELECT = re.compile(r"^(?:\w+\.)?select \((?:[^()]*/)?selectors\.py:\d+\)$")
 _RUN_ONCE = re.compile(r"^(?:\w+\.)?_run_once \((?:[^()]*/)?asyncio/base_events\.py:\d+\)$")
-_RUNNER = re.compile(r"^(?:Runner\.run|run_until_complete|run_forever) \((?:[^()]*/)?asyncio/(?:runners|base_events)\.py:\d+\)$")
+_RUNNER = re.compile(r"^(?:(?:Runner\.)?run \((?:[^()]*/)?asyncio/runners\.py:\d+\)|asyncio_run \((?:[^()]*/)?uvicorn/_compat\.py:\d+\)"
+                     r"|(?:\w+\.)?(?:run_until_complete|run_forever) \((?:[^()]*/)?asyncio/base_events\.py:\d+\))$")
 
 
 def _idle(frames):
     return bool(_RUNNER.match(frames[-1]) or (len(frames) > 1 and _SELECT.match(frames[-1]) and _RUN_ONCE.match(frames[-2])))
+
+
+def _on_loop(frames):
+    return any(_RUN_ONCE.match(f) or _RUNNER.match(f) for f in frames)
+
+
 _THREAD = re.compile(r"^thread \((?:0x)?[0-9A-Fa-f]{1,16}\)(?:: ?(.*))?$")
 IDLE_FRAME = "event loop idle (waiting for I/O)"
 NO_PY_FRAME = "(no Python frame)"  # a sample of the loop's thread outside Python code (py-spy saw no frame)
@@ -400,7 +432,7 @@ NO_PY_FRAME = "(no Python frame)"  # a sample of the loop's thread outside Pytho
 
 def loop_flame(path):
     """({stack: samples}, idle samples) of the event loop's thread in one env server's py-spy raw file (`--idle
-    --threads`): the MainThread's stacks (the busiest thread when py-spy names none), with an idle sample's stack
+    --threads`): the thread with the most samples under a loop runner or `_run_once`, with an idle sample's stack
     replaced by IDLE_FRAME."""
     by = collections.defaultdict(collections.Counter)
     try:
@@ -415,9 +447,10 @@ def loop_flame(path):
                 by[name][";".join(clean_frame(x) for x in (frames[1:] if t else frames)) or NO_PY_FRAME] += int(m.group(2))
     except OSError:
         return {}, 0
-    if not by:
+    loop = {name: sum(n for st, n in c.items() if _on_loop(st.split(";"))) for name, c in by.items()}
+    if not any(loop.values()):
         return {}, 0
-    main = by.get("MainThread") or max(by.values(), key=lambda c: sum(c.values()))
+    main = by[max(loop, key=loop.get)]
     out, idle = collections.Counter(), 0
     for st, n in main.items():
         if _idle(st.split(";")):
@@ -432,9 +465,11 @@ def build_envsrv(m, T0, END):
     """The env servers: ({"servers": [...]} for `extra/envsrv.json`, {flame key: flame}, {flame key: status}), or
     (None, {}, {}) when no env server log is in the capture. Per server: its loop's stalls `lag` [[t, s]], the loop
     thread's CPU `cpu` [[t0, t1, share]], the trials (sessions), sandboxes and model calls (through its capture proxy) it
-    recorded, and the numbers the viewer and the findings quote."""
+    recorded, its caps, its host as an index (None in older captures, whose log names have no host), and the numbers the
+    viewer and the findings quote. A flame py-spy wrote after the server was killed (no end `srvstk`) is used too."""
     servers, flames, status = [], {}, {}
     for i, (name, R) in enumerate(m.servers):
+        public, host, pid = m.names.get(name, (name, None, None))
         lag = sorted((r["t0"], r["t1"]) for r in R["lag"] if isinstance(r.get("t0"), (int, float)) and isinstance(r.get("t1"), (int, float))
                      and r["t1"] >= T0 and r["t0"] <= END)  # fmt: skip
         cpu = sorted((r["t0"], r["t1"], r["cpu"]) for r in R["lcpu"] if all(isinstance(r.get(k), (int, float)) for k in ("t0", "t1", "cpu"))
@@ -443,23 +478,28 @@ def build_envsrv(m, T0, END):
         span = (min(ts), max(ts)) if ts else None
         durs = [b - a for a, b in lag]
         key = f"envsrv_{i}"
-        srv = {"i": i, "name": name, "key": key, "lag": [[round(a - T0, 3), round(b - a, 4)] for a, b in lag],
+        srv = {"i": i, "name": public, "pid": pid, "host": host, "key": key,
+               "caps": next((r.get("caps") for r in reversed(R["sbsrv"]) if isinstance(r.get("caps"), dict)), None) or None, "lag": [[round(a - T0, 3), round(b - a, 4)] for a, b in lag],
                "cpu": [[round(a - T0, 3), round(b - T0, 3), round(min(1.0, c / (b - a)), 3)] for a, b, c in cpu],
                "span_s": round(span[1] - span[0], 3) if span else 0.0, "lag_n": len(lag), "lag_s": round(sum(durs), 3),
                "lag_max_s": round(max(durs), 3) if durs else None,
                "cpu_share": round(sum(c for _, _, c in cpu) / sum(b - a for a, b, _ in cpu), 3) if cpu else None,
                "trials": R["n"]["trial"], "sandboxes": R["n"]["sbx0"], "model_calls": R["n"]["preq"], "stacks": None}  # fmt: skip
         done = next((r for r in reversed(R["srvstk"]) if "t1" in r or r.get("on") is False), None)
+        began = next((r for r in R["srvstk"] if r.get("on") is True and isinstance(r.get("t"), (int, float))), None)
+        flame = os.path.join(m.raw, "ext", f"flame_{name}.txt")
+        if done is None and began is not None and os.path.isfile(flame):
+            # the server was killed before its end record; py-spy, in a session of its own, still wrote its file
+            done = {"how": began.get("how"), "t0": began["t"], "t1": os.path.getmtime(flame), "rate": began.get("rate"), "file": f"flame_{name}.txt"}
         if done is not None and done.get("file"):
             d = os.path.join(m.raw, "ext")
             path = os.path.normpath(os.path.join(d, str(done["file"])))
             stacks, idle = loop_flame(path) if path.startswith(os.path.normpath(d) + os.sep) else ({}, 0)
             total = sum(stacks.values())
             if total:
-                kept = stacks  # every stack: the loop runs many short ones, which the vLLM flames' 0.2 % cut would drop by a quarter
+                # every stack: the loop runs many short ones, which the vLLM flames' 0.2 % cut would drop by a quarter
                 flames[key] = {"window": [round(done["t0"] - T0, 3), round(done["t1"] - T0, 3)], "rate_hz": done.get("rate"),
-                               "total_samples": total, "kept_samples": sum(kept.values()), "stacks": kept, "thread": "event loop",
-                               "idle_samples": idle}  # fmt: skip
+                               "total_samples": total, "stacks": stacks, "thread": "event loop", "idle_samples": idle}  # fmt: skip
                 status[key] = {"ok": True, "samples": total}
                 srv["stacks"] = {"how": done.get("how"), "window": flames[key]["window"], "samples": total, "busy": round(1 - idle / total, 3)}
             else:
@@ -1024,7 +1064,7 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
             series["start_cap"] = [m.caps["OPENENV_HARBOR_MAX_SANDBOX_STARTS"]] * len(ts)
 
     envsrv, srv_flames, srv_status = build_envsrv(m, T0, END)
-    srv_summ = [{k: s[k] for k in ("i", "span_s", "lag_n", "lag_s", "lag_max_s", "cpu_share", "trials", "sandboxes", "model_calls", "stacks")} for s in (envsrv or {}).get("servers", ())]
+    srv_summ = [{k: s[k] for k in ("i", "host", "caps", "span_s", "lag_n", "lag_s", "lag_max_s", "cpu_share", "trials", "sandboxes", "model_calls", "stacks")} for s in (envsrv or {}).get("servers", ())]
     levels = collections.Counter(cols["level"])
     n_in = [n for n in cols["n_cmd"] if n is not None]
     summ = {
@@ -1037,6 +1077,7 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
         "phase_s": {k: round(v, 2) for k, v in sorted(phase_tot.items())},
         "ready_p50_s": _q(ready, 0.5), "ready_p90_s": _q(ready, 0.9), "ready_max_s": round(max(ready), 3) if ready else None,
         "alive_at_end": sum(cols["alive_at_end"]), "levels": dict(levels), "caps": m.caps or None,
+        "caps_by": {k: v for k, v in m.caps_by.items() if len(v) > 1} or None,
         "clocks": dict(collections.Counter(c for c, n in zip(cols["clk"], cols["n_cmd"]) if n is not None)) or None,
         "commands": sum(n_in) if n_in else None,
         "commands_failed": sum(n for n in cols["n_cmd_failed"] if n is not None) if n_in else None,
