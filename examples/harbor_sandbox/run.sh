@@ -1,9 +1,9 @@
 #!/bin/bash
 # A profiled AsyncGRPO + OpenEnv + Harbor run on one GPU: vLLM, the OpenEnv server (`openenv harbor serve`, the process
 # that runs the Harbor sandboxes and the capture proxy) with its local sandboxes, and TRL's
-# examples/async_grpo_harbor trainer (through train.py), then the bundle. Run from this directory:
+# examples/async_grpo_harbor trainer, then the bundle. Run from this directory:
 #   TRL_SRC=/path/to/trl TASK_IMAGE=/path/to/image.sif ./run.sh
-# The two `agprof exec` prefixes and train.py are the only differences from an unprofiled launch.
+# The `agprof exec` prefixes are the only differences from an unprofiled launch.
 #
 # Settings (environment, with their defaults):
 #   TRL_SRC          required: a TRL checkout with examples/async_grpo_harbor
@@ -38,7 +38,7 @@ OUT=$(realpath -m "${OUT:-profiles/harbor-run}")
 [ -e "$OUT" ] && { echo "$OUT already exists: pick another OUT"; exit 1; }
 LOGS=$OUT-logs   # vllm.log, harbor.log, train.log, Harbor's trial files
 mkdir -p "$LOGS/trials" "$LOGS/tmp"
-export PROFILE_OUT=$OUT TRL_SRC PYTHONUNBUFFERED=1 TRL_EXPERIMENTAL_SILENCE=1
+export PYTHONUNBUFFERED=1 TRL_EXPERIMENTAL_SILENCE=1
 VLLM=http://127.0.0.1:$VLLM_PORT SERVER=http://127.0.0.1:$SERVER_PORT
 
 # The tasks, pointed at your image
@@ -79,8 +79,10 @@ SERVER_PID=$!
 wait_up $SERVER $SERVER_PID "$LOGS/harbor.log"
 echo "OpenEnv server ready on $SERVER"
 
-# 3. The trainer: TRL's example, unchanged, with train() inside profile($OUT)
-python "$HERE/train.py" --server $SERVER --vllm-url $VLLM --model "$MODEL" --split "$DATASET" \
+# 3. The trainer: TRL's example, unchanged. `agprof exec --out $OUT --` runs its trainer's train() inside
+#    profile($OUT), the same directory as the OpenEnv server's.
+$AGPROF exec --out "$OUT" ${PYSPY_STEPS:+--pyspy-steps $PYSPY_STEPS} --meta example=async_grpo_harbor -- \
+    python "$TRL_SRC/examples/async_grpo_harbor/async_grpo_harbor.py" --server $SERVER --vllm-url $VLLM --model "$MODEL" --split "$DATASET" \
     --harness mini-swe-agent --sandbox $SANDBOX --n-tasks 3 --lora-r $LORA_R --learning-rate 1e-5 \
     --max-concurrent-rollouts $CONCURRENCY --num-generations $NUM_GENERATIONS --max-steps $MAX_STEPS \
     --max-staleness $MAX_STALENESS --agent-step-limit $STEP_LIMIT --output-dir "$LOGS/out" > "$LOGS/train.log" 2>&1

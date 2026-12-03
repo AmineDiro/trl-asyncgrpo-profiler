@@ -16,7 +16,7 @@ Checked against Harbor 0.25.0 and OpenEnv 0.15.0 ([Hook points](SANDBOX.md#hook-
 
 ```mermaid
 flowchart LR
-  subgraph tr["training script: with profile(trainer, OUT)"]
+  subgraph tr["training script, under agprof exec --out OUT"]
     T["TRL trainer ranks<br/>steps, weight syncs"]
     R["rollout worker<br/>one session per rollout"]
   end
@@ -42,7 +42,7 @@ flowchart LR
 
 What each piece records:
 
-- **`profile()` in the training script.** The trainer's steps and weight syncs, and in the rollout worker each rollout's phases, its event-loop stalls, and which Harbor trial each rollout became (the `ext` record, from `HarborSession.wait_for_completion`). The `sandbox` layer is on by default and does nothing unless Harbor or OpenEnv is imported.
+- **`agprof exec --out OUT` on the training command.** It runs the trainer's `train()` inside `profile(trainer, OUT)`, with no change to the script, and records the trainer's steps and weight syncs, and in the rollout worker each rollout's phases, its event-loop stalls, and which Harbor trial each rollout became (the `ext` record, from `HarborSession.wait_for_completion`). The `sandbox` layer is on by default and does nothing unless Harbor or OpenEnv is imported.
 - **`agprof exec --out OUT` on the OpenEnv server.** It changes the environment and execs the command, so it adds no process. Inside the server, hooks on Harbor and OpenEnv record every sandbox (asked, up, ready, stopped), every call into it (start, each exec, uploads, stop) with its phase, every trial event, and every model call through the capture proxy. A heartbeat records the server's event-loop stalls and its loop thread's CPU, and the server samples its own stacks once with py-spy. Everything goes to `OUT/ext/envsrv-<host>-<pid>.jsonl`.
 - **The kit, inside each box.** One exec right after `start` writes three small files into `/tmp` and starts a poller:
   - a bash hook (`BASH_ENV`, on the agent-run exec only): one line per bash the agent starts;
@@ -55,16 +55,14 @@ What each piece records:
 
 ## How to run it
 
-**1. Two lines in the training script.** Wrap `trainer.train()`, as for any profile:
+**1. One prefix on the training command.** The script stays as it is:
 
-```python
-from trl_asyncgrpo_profile import profile
-
-with profile(trainer, "profiles/my-run"):
-    trainer.train()
+```bash
+agprof exec --out profiles/my-run --pyspy-steps 2:4 --meta example=async_grpo_harbor -- \
+    python examples/async_grpo_harbor/async_grpo_harbor.py --server http://127.0.0.1:8200 ...
 ```
 
-TRL's `async_grpo_harbor.py` builds and trains its trainer inside `main()`; [examples/harbor_sandbox/train.py](../examples/harbor_sandbox/train.py) runs it under `profile()` without editing it.
+`--pyspy-steps` (CPU stacks over those optimizer steps) and `--meta` are optional. In your own script, `with profile(trainer, "profiles/my-run"): trainer.train()` does the same ([HOOKS.md](HOOKS.md)).
 
 **2. One prefix on the OpenEnv server**, with the same directory:
 
@@ -82,7 +80,7 @@ Start the server first and the trainer second, with a fresh directory each run: 
 AGPROF_SANDBOX_STACKS=1 agprof exec --out profiles/my-run -- openenv harbor serve ...
 ```
 
-**4. Build and look.** `profile()` builds a bundle when `train()` returns, while the server may still be writing. Stop the server, then rebuild:
+**4. Build and look.** The trainer builds a bundle when `train()` returns, while the server may still be writing. Stop the server, then rebuild:
 
 ```bash
 agprof build profiles/my-run            # profiles/my-run.agprof

@@ -32,19 +32,15 @@ uvx --from git+https://github.com/AmineDiro/trl-asyncgrpo-profiler agprof view r
 
 ### 2. Capture
 
-Wrap `trainer.train()`. Nothing else in the training script changes, and you keep your own trainer class and `loop_cls`.
+Put `agprof exec --out` in front of the training command. The script doesn't change, and you keep your own trainer class and `loop_cls`.
 
-```python
-from trl import AsyncGRPOTrainer
-from trl_asyncgrpo_profile import Steps, profile
-
-trainer = AsyncGRPOTrainer(model=..., args=..., train_dataset=..., reward_funcs=...)
-
-with profile(trainer, "profiles/my-run",
-             pyspy=Steps(26, 32),      # optional: CPU stacks over these optimizer steps
-             kernels=Steps(45, 47)):   # optional: GPU kernels over these steps
-    trainer.train()
+```bash
+agprof exec --out profiles/my-run --pyspy-steps 26:32 --kernel-steps 45:47 -- python train.py ...
 ```
+
+`--pyspy-steps` (CPU stacks) and `--kernel-steps` (GPU kernels) are optional and take optimizer steps `FIRST:LAST`, last one excluded.
+
+Every transformers `Trainer` the command trains (`AsyncGRPOTrainer` and TRL's other trainers included) has its `train()` run inside `profile(trainer, "profiles/my-run")`. To do it in the script instead, wrap the call yourself: `with profile(trainer, "profiles/my-run", pyspy=Steps(26, 32)): trainer.train()` (`from trl_asyncgrpo_profile import Steps, profile`).
 
 Start vLLM through `agprof exec` if you want its CPU stacks (everything else is captured without it):
 
