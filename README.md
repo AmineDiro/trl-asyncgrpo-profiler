@@ -100,13 +100,14 @@ The figures are generated in the viewer's dark theme from a real bundle by `sbat
 | [docs/GUIDE.md](docs/GUIDE.md) | How to read a profile, section by section, with a glossary |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | What has to be fixed before wider use, what comes next, a map of the code |
 | [docs/DESIGN.md](docs/DESIGN.md) | Goals, the three parts (capture, bundle, viewer), what is measured, milestones |
+| [docs/SANDBOX_QUICKSTART.md](docs/SANDBOX_QUICKSTART.md) | Sandboxed rollouts, start here: what is profiled, how the pieces fit, the commands to run, what the viewer shows, costs |
 | [docs/SANDBOX.md](docs/SANDBOX.md) | Sandboxed rollouts (Harbor, OpenEnv, HF Sandboxes): `agprof exec --out` on the env server, its settings, the viewer's Sandboxes section, CPU stacks and their cost, making sandboxes start fast, what is recorded, the hook points |
 | [docs/TOOLS.md](docs/TOOLS.md) | Tool calls: what is recorded automatically in the rollout worker (stock tool calls, thread-pool calls, waits on asyncio primitives, event-loop lag, by default), `tool_span` for detail, what the profile shows |
 | [docs/HOOKS.md](docs/HOOKS.md) | How the context attaches to a trainer, every hook point in TRL, what happens when TRL changes |
 | [docs/FORMAT.md](docs/FORMAT.md) | The capture directory and the `.agprof` bundle |
 | [docs/VIEWER.md](docs/VIEWER.md) | CLI, publishing to a Space, how loading stays fast on long runs |
 | [docs/sketch/](docs/sketch/) | The pseudocode the implementation started from |
-| [examples/](examples/) | A real training script with `profile()` and its Slurm job |
+| [examples/](examples/) | A real training script with `profile()` and its Slurm job; [examples/harbor_sandbox/](examples/harbor_sandbox/) profiles TRL's Harbor example with its sandboxes |
 
 ## What was checked
 

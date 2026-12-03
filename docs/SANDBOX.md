@@ -2,6 +2,8 @@
 
 What a rollout's sandbox does: when it was asked for, came up, ran each command, was torn down, and the model calls the agent made from inside it (the host floor); and, when the in-box kit runs, what happened inside: each command the agent ran, the processes it spawned, and where the agent's time went between model calls.
 
+New to this? [SANDBOX_QUICKSTART.md](SANDBOX_QUICKSTART.md) is the short version: how the pieces fit, the commands, what you see, and what it costs. [examples/harbor_sandbox/](../examples/harbor_sandbox/) runs it on one GPU.
+
 ## Use
 
 TRL with OpenEnv's `harbor_env` server, as in `examples/async_grpo_harbor` in the TRL repo: profile the trainer as usual, and start the env server under `agprof exec --out` with the same directory, so both write one capture.
@@ -12,7 +14,7 @@ with profile(trainer, "profiles/my-run"):
 ```
 
 ```bash
-AGPROF_SANDBOX_STACKS=1 agprof exec --out profiles/my-run -- openenv harbor serve --dataset D --port 8200 --capture-port 8300 --sandbox singularity
+AGPROF_SANDBOX_STACKS=1 agprof exec --out profiles/my-run -- openenv harbor serve --dataset D --port 8200 --capture-port 8300
 ```
 
 On HF Jobs, the example's `launcher.py` starts `openenv harbor serve` itself, next to vLLM and the trainer: put `agprof exec --out <the trainer's profile directory> --` in front of the server command it builds (the `harbor serve` line in `launcher.py`), and set the variables below in the job's environment.

@@ -1,0 +1,13 @@
+[task]
+name = "agprof-example/count"
+description = "Tiny graded task with partial credit, so GRPO groups get different rewards"
+
+[environment]
+docker_image = "TASK_IMAGE"
+workdir = "/app"
+
+[agent]
+timeout_sec = 300.0
+
+[verifier]
+timeout_sec = 60.0
