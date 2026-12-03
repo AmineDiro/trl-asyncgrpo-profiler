@@ -211,7 +211,7 @@ async function boot() {
     } catch (e) { console.info("dropping an unreadable stored bundle:", f.name, e.message); await AG.forgetLocal(f.name); }
   }
   ALLRUNS = [...local, ...ALLRUNS];
-  let file = params.get("run") || ALLRUNS[0]?.file;
+  let file = params.get("run") || local[0]?.file || (ALLRUNS.find((r) => r.step_mean != null) || ALLRUNS[0])?.file;   // the newest training run first
   // ?run= can name any URL, and a bundle is drawn as part of this page: one from another origin is opened only if the
   // reader agrees
   if (file && !file.startsWith("local:") && !ALLRUNS.some((r) => r.file === file)) {
