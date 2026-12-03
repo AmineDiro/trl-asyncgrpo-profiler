@@ -16,7 +16,7 @@ The defaults follow a run that worked on one 80 GB H100: Qwen3-1.7B with LoRA r8
 - A TRL checkout with `examples/async_grpo_harbor`, and the environment its README sets up: TRL, vLLM, peft, OpenEnv with `openenv[harbor]` and its `envs/` directory on `PYTHONPATH` (the wheel lacks `harbor_env`). The profiler's hooks were checked against Harbor 0.25.0 and OpenEnv 0.15.0.
 - The profiler in the same environment: `uv pip install "trl-asyncgrpo-profile[capture,flames] @ git+https://github.com/AmineDiro/trl-asyncgrpo-profiler"`. The `flames` extra brings py-spy, needed for CPU stacks.
 - Apptainer (`singularity` on `PATH`, as Harbor calls it) or Docker, for the sandboxes.
-- A task image: bash, and curl for the agent install. A prebuilt `.sif` path or an image name Harbor can pull. Pre-baking the agent into it makes every rollout faster ([Making sandboxes start fast](../../docs/SANDBOX.md#making-sandboxes-start-fast)).
+- A task image: bash, and curl for the agent install. A prebuilt `.sif` path or an image name Harbor can pull. Pre-baking the agent into it makes every rollout faster ([SANDBOX_CASE_STUDY.md](../../docs/SANDBOX_CASE_STUDY.md) does it for this setup).
 
 ## Run
 

@@ -323,7 +323,7 @@ class Model:
         return out
 
 
-# CPU of sampling on the OpenEnv server's node, measured on hopper-cpu (docs/SANDBOX.md, "Cost of stacks"): py-spy per run
+# CPU of sampling on the OpenEnv server's node, measured on hopper-cpu (docs/SANDBOX.md, "Costs"; docs/SANDBOX_CASE_STUDY.md): py-spy per run
 # (start, attach, symbol load, through nsenter) and per sample (--idle, 20 Hz or 10 Hz alike); and, in captures from
 # before long-lived runs (no `runs` in `sbstk`), the OpenEnv server's own walks of /proc, 4 a second per sampled box
 PYSPY_RUN_S = 0.014
