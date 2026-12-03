@@ -354,12 +354,14 @@ run)
         k=0
         while [ -d "/proc/$p" ] && [ ! -e "$S/stop" ]; do
           t0=$(date +%s.%N)
+          case $t0 in *.) t0=${t0}0 ;; *[!0-9.]*) t0=$(date +%s).0 ;; esac  # busybox prints %N as nothing or as is
           "$S/py-spy" record --pid "$p" --rate "$rate" --duration "$chunk" --format raw --idle --nonblocking -o "$S/c.$p.$k" > "$S/e.$p" 2>&1 &
           printf '%s\n' "$!" > "$S/sp.$p"
           [ -e "$S/stop" ] && kill -INT "$!" 2>/dev/null  # the final pull may have read the previous chunk's pid
           wait $!
           rc=$?
           t1=$(date +%s.%N)
+          case $t1 in *.) t1=${t1}0 ;; *[!0-9.]*) t1=$(date +%s).0 ;; esac
           if [ -s "$S/c.$p.$k" ]; then
             printf 'k %s %s %s %s %s %s\n' "$p" "${a:--}" "$t0" "$t1" "$k" "$rc" >> "$S/index"
           elif [ $rc != 0 ]; then
