@@ -39,8 +39,10 @@ async def main(a):
             break
     print(f"{a.name}: pidns {pidns} after {time.time() - t_run:.1f} s", flush=True)
     await stk.start(None, box, {"pidns": pidns, "uid": 0, "d": "/tmp"})
+    stk.agent(None, box, True)  # the box starts its agent 8 s in: a process started in the agent window
     while p.poll() is None:
         await asyncio.sleep(0.2)
+    stk.agent(None, box, False)
     await stk.stop(None, box)
     for _ in range(100):
         log._f.flush()

@@ -60,7 +60,9 @@ async def agent_run(cls, tmp_path, wait_for_thread):
         kit.mkdir()
         info = {"pidns": facts[0], "uid": int(facts[1]), "d": str(kit)}
         await stk.start(env, box, info)
+        stk.agent(env, box, True)
         r = await env.exec(f"python3 {tmp_path}/agent.py {tmp_path}/tool.py; echo pid1=$(cat /proc/1/comm)")
+        stk.agent(env, box, False)
         assert r.return_code == 0 and "pid1=sleep" in r.stdout  # the agent ran inside the box, untouched
         await stk.stop(env, box)
         if wait_for_thread:  # the host sampler writes its last chunks from its thread
@@ -85,7 +87,11 @@ def check_chunks(log, clk):
     tool = [r for r in chunks if "tool_work" in stacks_of(log, r)]
     assert agent and tool, [(r["pid"], r["anc"]) for r in chunks]
     a_pid = agent[0]["pid"]
-    assert {r["pid"] for r in agent} == {a_pid} and len(agent) >= 2  # back-to-back chunks of the same process
+    assert {r["pid"] for r in agent} == {a_pid} and len(agent) >= 2  # back-to-back windows of the same process
+    for r0, r1 in zip(agent, agent[1:]):  # windows of at most 2 s, in order, never overlapping
+        assert r1["t0"] >= r0["t1"] - 1e-6 and r0["t1"] - r0["t0"] <= 2.0 + 1e-6
+    # a chunk's samples are its time on the process at 20 Hz (the agent thinks 2.5 s, waits on its tool, thinks 1.5 s)
+    assert 0.7 * 20 * (agent[-1]["t1"] - agent[0]["t0"]) <= sum(r["n"] for r in agent) <= 1.2 * 20 * (agent[-1]["t1"] - agent[0]["t0"])
     # the tool's ancestry, in box pids, goes through the agent: that is how a chunk finds its command
     assert all(a_pid in r["anc"] for r in tool) and all(r["pid"] != a_pid for r in tool)
     assert all(r["pid"] < 1000 for r in chunks)  # box pids, not host pids
@@ -100,6 +106,97 @@ def test_host_py_spy_on_a_box_in_its_own_pid_namespace(log, tmp_path):
     chunks = check_chunks(log, "host")
     on = [r for r in records(log) if r["k"] == "sbstk" and "on" in r][0]
     assert on["how"] == "host"  # rootless-container rules: the user owns the box's user namespace
+    end = [r for r in records(log) if r["k"] == "sbstk" and "chunks" in r][0]
+    assert end["runs"] == 2 and end["capped"] == 0  # one long-lived py-spy each for the agent and its tool
+
+
+DAEMON = "import time\ndef serve():\n    time.sleep(60)\nserve()\n"
+LATE = "import time\ndef grade():\n    t = time.time()\n    while time.time() - t < 2.5:\n        pass\ngrade()\n"
+
+
+async def agent_among_others(cls, tmp_path, kill_box=False):
+    """A box with a long-lived Python daemon started before the agent (like Harbor's in-box exec server), the agent
+    run, then a Python process from a later exec (like the verifier). With `kill_box`, the box dies 3 s into the
+    agent run. Returns the box pids of the daemon and the late process (or None)."""
+    (tmp_path / "agent.py").write_text(sbx_stacks_box.AGENT)
+    (tmp_path / "tool.py").write_text(sbx_stacks_box.TOOL)
+    (tmp_path / "daemon.py").write_text(DAEMON)
+    (tmp_path / "late.py").write_text(LATE)
+    env = sbx_stacks_box.make(cls, tmp_path)
+    box = Box(0, "a0000001", "env")
+    await env.start(force_build=False)
+    late = None
+    try:
+        facts = (await env.exec("readlink /proc/self/ns/pid; id -u")).stdout.split()
+        kit = tmp_path / "kit"
+        kit.mkdir()
+        await stk.start(env, box, {"pidns": facts[0], "uid": int(facts[1]), "d": str(kit)})
+        daemon = int((await env.exec(f"setsid python3 {tmp_path}/daemon.py </dev/null >/dev/null 2>&1 & echo $!")).stdout.split()[-1])
+        await asyncio.sleep(3.5)  # the daemon is old enough to be picked, were it eligible (and older than the inside slack)
+        stk.agent(env, box, True)
+        run = asyncio.ensure_future(env.exec(f"python3 {tmp_path}/agent.py {tmp_path}/tool.py"))
+        if kill_box:
+            await asyncio.sleep(3.0)
+            os.kill(env.pid1, 9)  # the box's PID 1: every process of the box dies with it
+        await run
+        stk.agent(env, box, False)
+        if not kill_box:
+            await asyncio.sleep(3.0)  # past the scan's tail after the agent window
+            late = int((await env.exec(f"python3 {tmp_path}/late.py & echo $!; wait")).stdout.split()[0])
+        await stk.stop(env, box)
+        for _ in range(100):
+            if [x for x in records(tools._LOG) if x["k"] == "sbstk" and "chunks" in x]:
+                break
+            await asyncio.sleep(0.1)
+    finally:
+        await env.stop(delete=True)
+    return daemon, late
+
+
+@pytest.mark.parametrize("cls", [sbx_stacks_box.NsBox, sbx_stacks_box.HFStandIn], ids=["host", "inside"])
+def test_only_the_agents_processes_are_sampled(log, tmp_path, monkeypatch, cls):
+    monkeypatch.setenv("AGPROF_SANDBOX_PULL_S", "3")
+    daemon, late = asyncio.run(agent_among_others(cls, tmp_path))
+    chunks = [r for r in records(log) if r["k"] == "istk"]
+    pids = {r["pid"] for r in chunks}
+    text = "".join(stacks_of(log, r) for r in chunks)
+    assert daemon not in pids and late not in pids and "serve (" not in text and "grade (" not in text, pids
+    assert "agent_think (agent.py:" in text and "tool_work (tool.py:" in text
+
+
+def test_long_runs_restart_and_keep_their_windows(log, tmp_path, monkeypatch):
+    """A py-spy run ends after AGPROF_SANDBOX_PULL_S; a process that outlives it gets another, and the windows of both
+    runs cover the process with no gap longer than the restart."""
+    monkeypatch.setenv("AGPROF_SANDBOX_PULL_S", "2")
+    asyncio.run(agent_run(sbx_stacks_box.NsBox, tmp_path, True))
+    recs = records(log)
+    end = [r for r in recs if r["k"] == "sbstk" and "chunks" in r][0]
+    agent = sorted((r for r in recs if r["k"] == "istk" and "agent_loop" in stacks_of(log, r)), key=lambda r: r["t0"])
+    assert end["runs"] >= 4 and len(agent) >= 3, (end, agent)  # the agent lives ~5.5 s: three runs of 2 s, plus the tool's
+    assert all(b["t0"] - a["t1"] < 0.6 for a, b in zip(agent, agent[1:]))
+
+
+def test_a_box_that_dies_keeps_what_was_sampled(log, tmp_path):
+    asyncio.run(agent_among_others(sbx_stacks_box.NsBox, tmp_path, kill_box=True))
+    recs = records(log)
+    agent = [r for r in recs if r["k"] == "istk" and "agent_think" in stacks_of(log, r)]
+    end = [r for r in recs if r["k"] == "sbstk" and "chunks" in r][0]
+    # py-spy writes its file when its process goes away: the ~2 s the agent ran under py-spy before the box died
+    assert agent and sum(r["n"] for r in agent) >= 20 and end["why"] is None, (agent, end)
+
+
+def test_chrometrace_becomes_windows_of_samples():
+    t0 = 1000.0
+    ev = lambda ph, ts, name, line=1, tid=1: {"ph": ph, "ts": ts * 1e6, "pid": 7, "tid": tid, "name": name,  # noqa: E731
+                                              "args": {"filename": f"/usr/lib/python3.12/site-packages/pkg/{name}.py", "line": line}}  # fmt: skip
+    events = [ev("B", 0.0, "main"), ev("B", 0.0, "work"), ev("E", 1.5, "work"), ev("B", 1.5, "wait"),  # main;work 0-1.5 s
+              ev("B", 0.5, "loop", tid=2),  # a second thread from 0.5 s, merged as py-spy's raw format merges them
+              ev("E", 3.0, "wait"), ev("E", 3.0, "main"), ev("E", 3.0, "loop", tid=2)]  # fmt: skip
+    events.sort(key=lambda e: e["ts"])
+    w = stk.windows(json.dumps(events), t0, t0 + 3.2, 2.0, 10)
+    assert w == {t0: {"main (pkg/main.py:1);work (pkg/work.py:1)": 15, "main (pkg/main.py:1);wait (pkg/wait.py:1)": 5, "loop (pkg/loop.py:1)": 15},
+                 t0 + 2.0: {"main (pkg/main.py:1);wait (pkg/wait.py:1)": 10, "loop (pkg/loop.py:1)": 10}}  # fmt: skip
+    assert stk.windows("not json", t0, t0 + 1, 2.0, 10) == {} and stk.short_file("/srv/app/run.py") == "run.py"
 
 
 def test_inside_py_spy_through_upload_and_exec(log, tmp_path, monkeypatch):
@@ -146,4 +243,4 @@ def test_pull_parser_is_strict():
     assert ok and why == "ptrace denied rm rf"
     assert index == [{"pid": 12, "anc": [7, 1], "t0": 100.5, "t1": 102.5, "k": 0, "rc": 0},
                      {"pid": 13, "anc": [], "t0": 101.0, "t1": 103.0, "k": 0, "rc": 0}]  # fmt: skip
-    assert chunks == {"c.12.0": {"main (a.py:3);work (b.py:9)": 17}, "c.13.0": {}}
+    assert chunks == {"c.12.0": "main (a.py:3);work (b.py:9) 17\nnot a stack line", "c.13.0": "\x01bin 4"}
