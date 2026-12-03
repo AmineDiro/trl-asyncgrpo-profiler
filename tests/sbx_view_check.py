@@ -141,7 +141,7 @@ def envsrv_check(page, sfx):
     else:
         x, y = at("*")
     page.mouse.click(x, y); page.wait_for_timeout(600)
-    st = page.evaluate("({sel: selNode, cur: SRVV.cur, title: document.querySelector('#d-title').innerText, tabs: [...document.querySelectorAll('#d-tabs button')].map((b) => b.innerText), pick: [...document.querySelectorAll('#d-pick button')].filter((b) => /OpenEnv/.test(b.innerText)).map((b) => [b.innerText, b.getAttribute('aria-pressed')]), pane: document.querySelector('#d-pane').innerText, stalls: document.querySelectorAll('#d-pane .srv-at').length})")
+    st = page.evaluate("({sel: selNode, cur: SRVV.cur, title: document.querySelector('#d-title').innerText, tabs: [...document.querySelectorAll('#d-tabs button')].map((b) => b.innerText), pick: [...document.querySelectorAll('#d-pick button')].filter((b) => /OpenEnv/.test(b.innerText)).map((b) => [b.innerText, b.getAttribute('aria-pressed')]), pane: document.querySelector('#d-pane').innerText, stalls: document.querySelectorAll('#d-pane .srv-at, #d-pane .loop-stalls tr[data-i]').length})")
     pick = "OpenEnv server" if n == 1 else f"OpenEnv servers ({n})"
     need(st["sel"] == "envsrv" and st["pick"] == [[pick, "true"]], f"the drilldown picker has one entry for the OpenEnv servers, open ({st['pick']})")
     need(st["title"] == ("OpenEnv server" if n == 1 else "OpenEnv server 0"), f"a click on a server's row opens that server's view ({st['title']!r})")
@@ -161,16 +161,16 @@ def envsrv_check(page, sfx):
         page.locator("#d-pane .loop-fns tr[data-fn]").nth(0).click(); page.wait_for_timeout(300)
         need(page.locator("#d-pane .loop-stalls tr[data-i]").count() == 40, "a click on a function lists only its stalls")
         page.locator("#d-pane .loop-fns tr[data-fn]").nth(0).click(); page.wait_for_timeout(300)
-        page.locator("#d-pane .loop-stalls tr[data-i]").first.click(); page.wait_for_timeout(300)
-        page.locator("#d-pane .loop-at").first.click(); page.wait_for_timeout(500)
-        if not args.quick:
-            page.evaluate("select('rollout')"); page.wait_for_timeout(300)
+        if not args.quick and page.evaluate("!!R.loop_stalls"):
+            page.evaluate("select('rollout'); zoomTo(0, 1e6)"); page.wait_for_timeout(400)
             tabs = page.evaluate("[...document.querySelectorAll('#d-tabs button')].map((b) => b.innerText)")
             need("Event loop" in tabs, f"the rollout worker has an Event loop tab ({tabs})")
             page.locator('#d-tabs button[data-k="loop"]').click(); page.wait_for_timeout(300)
             need("score (reward.py)" in page.locator("#d-pane").inner_text(), "the rollout worker's stalls name their function")
             page.locator("#drill").screenshot(path=str(out / f"rollout-loop{sfx}.png"))
-            page.evaluate("select('envsrv')"); page.wait_for_timeout(300)
+            page.evaluate("select('envsrv'); zoomTo(0, 1e6)"); page.wait_for_timeout(300)
+        page.locator("#d-pane .loop-stalls tr[data-i]").first.click(); page.wait_for_timeout(300)
+        page.locator("#d-pane .loop-at").first.click(); page.wait_for_timeout(500)
     else:
         page.locator("#d-pane .srv-at").first.click(); page.wait_for_timeout(500)
     v = page.evaluate(f"[VIEW[0] <= {t} && {t + d} <= VIEW[1], VIEW[1] - VIEW[0]]")

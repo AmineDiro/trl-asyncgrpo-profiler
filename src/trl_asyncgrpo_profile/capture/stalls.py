@@ -133,6 +133,7 @@ class Watch:
             self.fd = os.open(f"/proc/self/task/{self.tid}/schedstat", os.O_RDONLY)
         except OSError:
             self.fd = None
+        self.lock = threading.Lock()
         self.beat, self.due, self.armed, self.end, self.on = 0, None, None, None, True
         self.thread = threading.Thread(target=self._run, daemon=True, name="agprof-loopwatch")
         self.thread.start()
@@ -142,7 +143,8 @@ class Watch:
         if self.fd is None:
             return None
         try:
-            a = os.pread(self.fd, 128, 0).split()
+            with self.lock:  # the heartbeat and the watchdog read the same file
+                a = os.pread(self.fd, 128, 0).split()
             return int(a[0]), int(a[1])
         except (OSError, ValueError, IndexError):
             return None
@@ -180,9 +182,9 @@ class Watch:
             if self.beat != beat:
                 self._missed(beat)
                 continue
-            start, armed = self.snap(), self.armed
+            start = self.snap()
             if start[0] - due > SAMPLE_S:  # the watchdog could not run at `due`: from where the heartbeat slept
-                start = armed
+                start = None
             wait = due + self.thr - time.perf_counter()
             if wait > 0:
                 time.sleep(wait)
@@ -200,7 +202,7 @@ class Watch:
         end = self.end
         if end is not None and end[0] == beat:
             try:
-                self._write(end, start or end[4], collections.Counter(), collections.Counter(), 0, None)
+                self._write(end, start, collections.Counter(), collections.Counter(), 0, None)
             except Exception:
                 pass
 
@@ -227,8 +229,10 @@ class Watch:
         self._write(end, start, stacks, tasks, n, busy)
 
     def _write(self, end, start, stacks, tasks, n, busy):
-        _, (p1, s1, c1), t0, t1, _ = end
-        p0, s0, c0 = start
+        # start None: from the snapshot the heartbeat took when it went to sleep (the late wake-up keeps the one of
+        # its own beat; the watchdog's `self.armed` may already be the next beat's)
+        _, (p1, s1, c1), t0, t1, armed = end
+        p0, s0, c0 = start or armed
         rec = {"t0": t0, "t1": t1, "loop": self.kind, "n": n,
                "stacks": [[s, b, f, c] for (s, b, f), c in stacks.most_common(MAX_STACKS)],
                "tasks": [[name, c] for name, c in tasks.most_common(8)]}  # fmt: skip

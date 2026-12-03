@@ -8,6 +8,7 @@ disk, turned into the viewer's data by build_stalls.
 """
 
 import asyncio
+import dataclasses
 import json
 import os
 import re
@@ -165,6 +166,7 @@ def test_a_thread_holding_the_gil_shows_as_off_cpu_and_other_threads_cpu(log, fa
 
     t0, t1 = run(factory, block)
     s, _, _ = the_stall(log, t0, t1)
+    assert s["off"] is not None, records(log, "stall")
     assert s["off"] > 0.6 and s["cpu"] < 0.3, s
     assert s["oth"] > 0.5, s  # in cores, over the window
 
@@ -213,3 +215,94 @@ def test_overhead_with_no_stall(log, capsys):
         print(f"\nloop watchdog, python {sys.version.split()[0]}: idle loop, watchdog thread {watch_cpu * 1e3:.3f} ms CPU/s, loop thread "
               f"{loop_cpu * 1e3:.3f} ms CPU/s (heartbeat included); busy loop {off:,.0f} callbacks/s without the heartbeat, "
               f"{on:,.0f} with it and its watchdog ({(on - off) / off:+.2%})")
+
+
+@dataclasses.dataclass(frozen=True)
+class LoopCfg:
+    """The fields of capture.context.CaptureConfig the rollout child's hooks read (that module imports torch)."""
+
+    out: str
+    auto: tuple = ()
+    vllm_url: str | None = None
+
+
+@dataclasses.dataclass
+class Rollout:
+    completion_ids: list
+
+
+class RolloutLoop:
+    """Stands in for TRL's AsyncRolloutLoop (which needs a GPU and a vLLM server): the methods the rollout child calls
+    around the hooks, `setup` and `close`, and a rollout that scores on the event loop."""
+
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+
+    async def setup(self):
+        pass
+
+    async def close(self):
+        pass
+
+    async def generate_one(self, prompt, group_id=0):
+        await asyncio.sleep(0.01)
+        score_rewards(0.5)
+        return Rollout(completion_ids=[4, 5])
+
+
+def score_rewards(s):
+    end = time.perf_counter() + s
+    while time.perf_counter() < end:
+        pass
+    return 1.0
+
+
+@pytest.mark.parametrize("factory", LOOPS)
+def test_the_rollout_worker_loop_records_its_stalls(tmp_path, factory):
+    """The rollout child's path: `build_profiled_loop` (what the spawned child calls in place of `loop_cls`) puts the
+    hooks in front of the user's loop class, `setup()` starts the heartbeat and its watchdog, a rollout blocks the loop
+    in a reward function, `close()` stops them. Then the builder's `loop_stalls` (the rollout worker's Event loop tab)."""
+    from trl_asyncgrpo_profile.build.legacy import build_run
+    from trl_asyncgrpo_profile.capture.loop_hooks import build_profiled_loop
+
+    out = str(tmp_path / "cap")
+    loop_obj = build_profiled_loop(RolloutLoop, LoopCfg(out=out, auto=("lag",)), n=1)
+
+    async def main():
+        await loop_obj.setup()
+        await asyncio.sleep(0.35)
+        t0 = time.time()
+        await loop_obj.generate_one([1, 2, 3])
+        t1 = time.time()
+        await asyncio.sleep(0.35)
+        await loop_obj.close()
+        await asyncio.sleep(0.15)
+        return t0, t1
+
+    loop = factory()
+    try:
+        t0, t1 = loop.run_until_complete(main())
+    finally:
+        loop.close()
+        auto.restore()
+        tools._activate(None)
+        loop_obj._ag.close()
+    recs = [json.loads(line) for line in open(os.path.join(out, "rollout.jsonl"))]
+    stalls = [r for r in recs if r["k"] == "stall" and r["t1"] - r["t0"] > 0.3]
+    assert len(stalls) == 1 and stalls[0]["cpu"] / stalls[0]["win"] > 0.85, stalls
+    (rec,) = stalls
+    # the rollout's task, through the hook's generate_one into the user's
+    assert re.search(r"main > (LoopHooks\.)?generate_one > (RolloutLoop\.)?generate_one$", rec["tasks"][0][0]), rec["tasks"]
+    s, b, f, _ = max(rec["stacks"], key=lambda x: x[3])
+    assert s.split(";")[f].startswith("score_rewards (test_stalls.py:"), s
+
+    # the bundle's rollout worker stalls: the capture above, moved onto a trainer's steps so the builder keeps it
+    from test_build import T, write_capture
+
+    shift = T + 12 - rec["t0"]
+    moved = [dict(r, t0=r["t0"] + shift, t1=r["t1"] + shift) for r in recs if r["k"] == "stall"]
+    run, _ = build_run(write_capture(tmp_path / "run", extra_rollout=moved), "run")
+    L = run["loop_stalls"]
+    (big,) = [x for x in L["stalls"] if x["d"] > 0.3]
+    ids, b, f = L["stacks"][max(big["st"], key=lambda v: v[1])[0]]
+    assert L["frames"][ids[f]].startswith("score_rewards (test_stalls.py:") and big["cpu"] > 0.85
