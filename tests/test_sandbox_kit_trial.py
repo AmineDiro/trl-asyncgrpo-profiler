@@ -133,7 +133,7 @@ def test_kit_changes_nothing_the_agent_sees(tmp_path):
     assert kinds(recs, "sbkit")[0]["ok"] and len(kinds(recs, "icmd")) >= 8
 
 
-def test_agent_config_pythonpath_and_bash_env(tmp_path):
+def test_agent_config_pythonpath_and_bash_env(tmp_path, monkeypatch):
     # Harbor puts AgentConfig.env over the per-exec env (a scope): the kit's PYTHONPATH is composed with the config's
     lib = tmp_path / "agent-lib"
     lib.mkdir()
@@ -143,6 +143,7 @@ def test_agent_config_pythonpath_and_bash_env(tmp_path):
     recs = cap.close()
     assert out[2] == 0 and len([r for r in kinds(recs, "icmd") if r["src"] == "py"]) == 8
     assert "kit_bash_env" not in st and st["trial_reads"] == "ok" and st["installed_agent"] == "ok"
+    assert st["environment_reads"] == "ok"  # scoped_exec_env among them
     # the config's own BASH_ENV wins: the bash hook is off for that trial, with a status line
     img = tmp_path / "agent_env.sh"
     img.write_text("AGENT_ENV=1\n")
@@ -152,6 +153,13 @@ def test_agent_config_pythonpath_and_bash_env(tmp_path):
     recs = cap.close()
     assert out[2] == 0 and st["kit_bash_env"].startswith("off:")
     assert [r for r in kinds(recs, "icmd") if r["src"] == "sh"] == [] and len(kinds(recs, "icmd")) == 8
+    # the config's other keys still beat the per-exec env, as without the kit: Harbor's own docstring example
+    monkeypatch.setenv("KIT_EXEC_ENV", json.dumps({"IS_SANDBOX": "1"}))
+    _, off = run_trial(tmp_path, name="oe-kit-is-off", env={"PYTHONPATH": str(lib), "IS_SANDBOX": "0"})
+    cap = Capture(tmp_path / "cap3")
+    _, on = run_trial(tmp_path, name="oe-kit-is-on", env={"PYTHONPATH": str(lib), "IS_SANDBOX": "0"})
+    recs = cap.close()
+    assert "IS_SANDBOX 0\n" in off[0] and on == off and len([r for r in kinds(recs, "icmd") if r["src"] == "py"]) == 8
 
 
 def test_unwritable_tmp_and_home_leave_the_kit_out(tmp_path):

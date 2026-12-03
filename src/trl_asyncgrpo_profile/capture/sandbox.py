@@ -482,6 +482,8 @@ def adopt(env):
         with st.lock:
             st.boxes.setdefault(box.trial, []).append(box)
     st.counts["sandboxes"] += 1
+    missing = [p for p in SANDBOX_READS["environment"] if not resolves(env, p)]
+    st.status["environment_reads"] = "missing: " + ", ".join(missing) if missing else "ok"
     try:
         backend = _label(env.type())
     except Exception:
@@ -551,8 +553,10 @@ def _wrap_exec(env, box, meth, orig):
             name = "exec " + program(a[0] if a else kw.get("command", ""))
             extra = kit_env(box)
             scoped = ((_STATE.trials.get(box.trial) or {}).get("env") or {}) if extra else {}
-            if scoped:  # the agent config's env is a Harbor scope over the per-exec env: ours goes in a scope inside it
-                scope = env.scoped_exec_env(_with_kit_env({**((a[2] if len(a) >= 3 else kw.get("env")) or {}), **scoped}, extra))
+            if scoped and resolves(env, "scoped_exec_env"):  # the agent config's env is a Harbor scope over the per-exec env: ours goes in a scope inside it,
+                # with the kit's own keys only, so the per-exec env does not climb over the agent config's other keys
+                kit = _with_kit_env({**((a[2] if len(a) >= 3 else kw.get("env")) or {}), **scoped}, extra)
+                scope = env.scoped_exec_env({k: kit[k] for k in extra})
             elif extra:  # merged over the caller's own env for this exec
                 if len(a) >= 3:
                     a = (a[0], a[1], _with_kit_env(a[2], extra), *a[3:])
@@ -684,16 +688,16 @@ def _trial_begin(st, trial):
     missing = [p for p in SANDBOX_READS["trial"] if not resolves(trial, p)]
     st.status["trial_reads"] = "missing: " + ", ".join(missing) if missing else "ok"
     agent = trial.config.agent
-    values = [*(agent.env or {}).values(), *(agent.kwargs or {}).values()]
+    values = [(v, 0) for v in [*(agent.env or {}).values(), *(agent.kwargs or {}).values()]]
     strings = []
-    while values:  # at any depth: OpenEnv's pi seam passes the session key inside a kwarg dict (`intercept_config`)
-        v = values.pop()
+    while values and len(strings) < 256:  # nested: OpenEnv's pi seam passes the session key inside a kwarg dict
+        v, d = values.pop()  # (`intercept_config`); 4 levels and 256 strings at most, so a cycle or a huge config ends
         if isinstance(v, str):
             strings.append(v)
-        elif isinstance(v, dict):
-            values += v.values()
-        elif isinstance(v, (list, tuple)):
-            values += v
+        elif isinstance(v, dict) and d < 4:
+            values += [(x, d + 1) for x in v.values()]
+        elif isinstance(v, (list, tuple)) and d < 4:
+            values += [(x, d + 1) for x in v]
     keys = sorted({h8(v) for v in strings if v})
     installed = False
     try:

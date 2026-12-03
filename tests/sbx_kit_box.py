@@ -15,7 +15,8 @@ from harbor.agents.installed.mini_swe_agent import MiniSweAgent
 
 
 AGENT = """
-import subprocess, sys, time
+import os, subprocess, sys, time
+print("IS_SANDBOX", os.environ.get("IS_SANDBOX"), flush=True)
 calls = [("ls / >/dev/null", True, 0), ("cat /etc/hostname >/dev/null", True, 0), ("exit 3", True, 3),
          ([sys.executable, "-c", "import time\\nt=time.time()\\nwhile time.time()-t<2: pass"], False, 0),
          (["bash", "-c", "grep -c root /etc/passwd >/dev/null"], False, 0), (["bash", "-c", "false"], False, 1),
@@ -53,7 +54,8 @@ class ScriptedAgent(MiniSweAgent):
         return None
 
     async def run(self, instruction, environment, context):
-        r = await environment.exec(command=f"set -o pipefail; {sys.executable} {os.environ['KIT_AGENT']} 2>&1 | cat")
+        env = json.loads(os.environ.get("KIT_EXEC_ENV", "null"))  # the per-exec env, as mini-swe-agent passes one
+        r = await environment.exec(command=f"set -o pipefail; {sys.executable} {os.environ['KIT_AGENT']} 2>&1 | cat", env=env)
         (Path(self.logs_dir) / "agent-out.json").write_text(json.dumps([r.stdout, r.stderr, r.return_code]))
 
 
