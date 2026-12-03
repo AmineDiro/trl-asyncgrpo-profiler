@@ -836,7 +836,7 @@ function sbxDetail() {
   } else if (s.type === "own") {
     const it = row.it, C = X.C, run = SBV.track.run;
     q.type = "span"; q.a = it.t0; q.b = it.t1;
-    kv = [["from", rel(it.t0)], ["to", rel(it.t1)], ["wall", fmtS(it.t1 - it.t0)], ["share of the agent run", pct((it.t1 - it.t0) / SBV.track.tot.win, 1)], ["what", OWN_TXT[it.sub]]];
+    kv = [["from", rel(it.t0)], ["to", rel(it.t1)], ["wall", fmtS(it.t1 - it.t0)], ["share of the agent run", pct((it.t1 - it.t0) / SBV.track.tot.win, 1)], ["what", `<span class="sans">${OWN_TXT[it.sub]}</span>`]];
     if (it.sub === "startup" && run != null && C.t0[run] >= it.t0 && C.t0[run] <= it.t1) kv.push(["exec → process start", fmtS(C.t0[run] - it.t0)], ["process start → this ends", fmtS(it.t1 - C.t0[run])]);
     scope = `samples taken in this stretch of ${OWN_LBL[it.sub]}`;
   } else if (s.type === "model") {
