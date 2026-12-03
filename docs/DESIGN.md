@@ -65,12 +65,3 @@ All timestamps are `time.time()` on the node, so every process shares a clock wi
 - py-spy and torch.profiler run only inside their step windows. torch.profiler slows the steps it covers; those steps are marked in the bundle and left out of the summary numbers.
 
 The base install has no dependencies: the commands that look at bundles use the standard library. Extras: `[capture]` (numpy, psutil, nvidia-ml-py) for `profile()` and `agprof build`, in the training environment next to `trl` and `torch`; `[flames]` (py-spy); `[hub]` (huggingface_hub) for push, pull and `view --repo`; `[all]`.
-
-## Milestones
-
-1. **Port.** Move `prof.py`, `sampler.py`, `health_probe.py` and `build_run_json.py` into the package behind `profile()`, still writing the current `run.json`. The viewer does not change. Check: the same training script with `ProfTrainer` replaced by `with profile(trainer, ...)` gives the same summary numbers as a prototype run.
-2. **Bundle.** `.agprof` writer and reader, manifest, columnar sections, overview. Convert the eight existing runs and compare each view against the current Space.
-3. **Viewer and CLI.** `agprof view`, drag and drop, saved runs in the browser, run index from manifests.
-4. **Hub.** `agprof push`, `?repo=` in the viewer, sign-in for private repos.
-5. **Long runs.** Time chunks, rotation of capture files, chunk fetching on zoom. Check with a run of a few thousand steps.
-6. **Compat CI.** A tiny real training run against TRL main every night, failing when a hook stops producing records.

@@ -42,7 +42,7 @@ agprof view profiles/harbor-run.agprof
 
 Over SSH it prints the `ssh -N -L 8123:127.0.0.1:8123 ...` line to open on your own machine. Then:
 
-- the timeline's **sandboxes** and **OpenEnv server event loop** lanes: how many boxes are up and what they're doing, and whether the server's loop stalls;
+- the timeline's **sandboxes** and **OpenEnv server event loop** lanes: how many boxes are up and what they're doing, and whether the server's loop stalls ([the lanes](../../docs/GUIDE.md#the-lanes));
 - **Drilldown → Sandboxes → All rollouts**: where each rollout's wall goes (start, agent install, agent run, verifier), and **One rollout**: one rollout turn by turn, each model call and tool command at its place;
 - **Drilldown → OpenEnv server**: the server's stalls and, with `PYSPY_STEPS`, its event loop's CPU stacks.
 

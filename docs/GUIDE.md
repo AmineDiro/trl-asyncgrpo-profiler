@@ -36,7 +36,7 @@ A run with sandboxes adds three columns: Sandboxes, Rollouts, Commands inside. A
 
 Red bars are "lower is better", blue bars "higher is better". Bars are scaled to the largest value in the column, so they compare runs, not columns.
 
-What a problem looks like: a run whose mean step is fine but with a large "Tokens dropped stale" is generating work it throws away. In the runs this tool was built on, a lookahead accounting bug made 49% of tokens stale; with the fix (TRL #8677) the same job dropped 5% and trained twice as many samples per minute.
+What a problem looks like: a run whose mean step is fine but with a large "Tokens dropped stale" is generating work it throws away.
 
 ## Time budget
 
@@ -112,6 +112,8 @@ Every lane shares one time axis. The strip at the top is the whole run with the 
 
 **OpenEnv server event loop.** With the OpenEnv server ([SANDBOX.md](SANDBOX.md#the-openenv-server)) under `agprof exec --out`: the moments its one event loop was blocked, darker the longer, and a line for the CPU of the loop's thread. With several servers it is one summary row that a click opens into one row per server. A click on a server's row opens its view in the drilldown, with its stalls and CPU stacks.
 
+**sandboxes.** With sandboxed rollouts: how many sandboxes are alive, stacked by state (busy, idle, starting, stopping), counted from the sandboxes table, so a capture without telemetry has it too. A dashed line at the cap and the part of starting spent waiting for a start slot appear only when the server had `MAX_CONCURRENT_ENVS` or `OPENENV_HARBOR_MAX_SANDBOX_STARTS` set; with several servers the line is their sum (`sandbox cap: 8 servers × 48 = 384`). A click lists the rollouts alive at that moment. With Harbor in the rollout child there is no OpenEnv server lane: sandbox calls run on the rollout worker's loop, so their stalls show in its lane.
+
 **API reply delay.** How long a `GET /health` on a new connection took to be answered, probed every 0.5 s. Darker is slower; the scale tops out at 10 s. It measures how responsive vLLM's API servers are, independently of the trainer.
 
 **Resource lanes.** Chosen with the buttons above the timeline: GPU utilization per GPU (default), CPU per process (100% = one core), GPU memory, or NVLink and loopback traffic. From NVML and psutil, sampled twice a second. There is one GPU lane per physical GPU that runs a trainer rank or a vLLM engine, matched by UUID, so a GPU seen by two jobs is one lane. When the GPUs come from more than one job (vLLM started in its own job with `agprof exec --out`, see [HOOKS.md](HOOKS.md#outside-the-trainer-sidecar)), each lane is named after what runs on it, `trainer r0 GPU` or `vLLM 0 GPU`, with `· h0`, `· h1` when the hosts differ. Hosts are numbered, never named.
@@ -119,7 +121,7 @@ Every lane shares one time axis. The strip at the top is the whole run with the 
 ### What problems look like here
 
 - **Generation is the limit.** Long red `waiting for data` blocks on r0, queue depth at zero while they last, and the strip under r0 saying *on hold* or *full load*. If it says *on hold* while "rollouts running" is far below its cap, the staleness budget, not vLLM, is limiting throughput: more engines will not help, a larger `max_staleness` or more tokens per step might.
-- **A slow `/pause`.** A long `sync: /pause request` block on r0 with the API reply delay lane dark over the same seconds, while the vLLM lanes keep generating. The request is waiting in the API servers, not in the engine. This is how the 24.5 s `/pause` stall was found (fixed by `VLLM_V1_OUTPUT_PROC_CHUNK_SIZE=1`).
+- **A slow `/pause`.** A long `sync: /pause request` block on r0 with the API reply delay lane dark over the same seconds, while the vLLM lanes keep generating. The request is waiting in the API servers, not in the engine. The usual fix is `VLLM_V1_OUTPUT_PROC_CHUNK_SIZE=1`.
 - **Stale-drop oscillation.** "rollouts running" swings between its cap and near zero every few steps, the queue fills in bursts, and the steps lane shows large "dropped as stale" counts right after each burst.
 - **A stalled rank.** One trainer lane in `forward` or `backward` much longer than the other for the same step.
 

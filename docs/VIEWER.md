@@ -49,13 +49,12 @@ What "fast" means here, as targets to test against. The reader records its own t
 | Zoom in | the span, request and series chunks that overlap the window | under 300 ms per chunk, cached |
 | Open a drilldown | that flame or `kernels.json` | on demand only |
 
-How (the first item is built; the rest is the plan for long runs):
+How:
 
 - **Never read the whole file.** The zip directory is read from the last 64 KB. Each entry is then one slice (local) or one Range request (remote). If a server ignores Range, the reader falls back to the whole file. Today the page still asks for every entry of the run it opens, and turns the columns back into the objects the drawing code was written for.
-- **Overview first.** At full zoom-out every pixel of the timeline covers more time than a bucket, so the overview is all that is needed. Detail chunks are fetched when the window is narrow enough that a bucket is wider than about two pixels, and only for the visible window.
-- **No parsing for tables.** Column entries become typed arrays over the inflated buffer. Spans are sorted by start time, so the visible range is a binary search.
-- **Inflate and index off the main thread.** A worker owns the bundle reader and posts typed arrays back as transferables. The page stays responsive while a chunk loads.
-- **Cache.** Chunks are kept in an LRU (about 200 MB). Remote bundles are immutable once pushed, so their entries are also cached by the browser.
+- **No parsing for tables.** Column entries become typed arrays over the inflated buffer.
+
+Not built yet: drawing from the overview, fetching chunks on zoom, a worker for inflating, a chunk cache ([ROADMAP.md](ROADMAP.md), item 24).
 
 ## Robustness
 

@@ -174,12 +174,6 @@ Detail sections are split into chunks of consecutive rows (rows are sorted by st
 
 A span that crosses a chunk boundary is stored in the chunk where it starts; `max_span_s` in the manifest is the longest span, so a reader knows how far back to look.
 
-### Why not keep one `run.json`
-
-It works at the current size (3 MB for 60 steps) and stops working with run length: it has to be downloaded and parsed whole before anything draws, and a run index over ten runs loads ten of them or needs a second, separately built index file. The bundle keeps the same content, and the manifest doubles as the index entry.
-
-`agprof build --json` still writes the old `run.json` during the port, so both viewers can be compared on the same capture.
-
 ## Versioning
 
 `format` is an integer. New optional sections and columns do not change it: the viewer ignores what it does not know and reports what is absent. A change that makes old viewers draw wrong data bumps it. `agprof build` can always be rerun on a kept capture directory to produce the newest format.

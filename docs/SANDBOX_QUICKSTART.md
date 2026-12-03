@@ -126,11 +126,7 @@ On a remote machine `agprof view` prints the tunnel to open from your own machin
 
 ## What you see
 
-**Timeline.** Three lanes come from sandbox profiling:
-
-- **TRL rollout worker event loop**: red where the rollout worker's loop was blocked. With Harbor in the rollout child, sandbox calls run on this loop, so their stalls land here.
-- **OpenEnv server event loop**: the server's stalls (red, darker the longer) and its loop thread's CPU (a black line, up to one core). With several servers it is one collapsed row that opens to one row per server.
-- **sandboxes**: how many boxes are alive, stacked by state (starting, busy, idle, stopping), with the `MAX_CONCURRENT_ENVS` cap as a dashed line when it was set. A click lists the rollouts alive at that moment.
+**Timeline.** Three lanes come from sandbox profiling: **TRL rollout worker event loop**, **OpenEnv server event loop** and **sandboxes** ([The lanes](GUIDE.md#the-lanes)).
 
 **Drilldown → Sandboxes.** Two tabs:
 

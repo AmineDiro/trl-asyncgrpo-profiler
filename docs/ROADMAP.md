@@ -63,21 +63,13 @@ Done already: every weight sync is recorded, not only the first (the per-step sy
 | 17 | Tiny-model smoke test on one GPU with a real vLLM server, asserting every hook wrote a record; nightly against TRL main and the latest release | The only test that detects a TRL change | M | 10 |
 | 18 | Move every TRL attribute the hooks read into `compat.py`; stop writing a profiler field into `sample.metrics` | The table is incomplete, and the injected field can leak into the user's logged metrics | M | 8 |
 | 19 | Tool and blocking capture without user declarations: pools and limits discovered from the executors and semaphores observed (TRL's own tool pool named), an asyncio task sampler that shows what each rollout is waiting on, neutral attribute names (`resource`, `shape`, `detail`) and a `kind` for calls, named phases, a cap on attribute size | Users should not need to know what a pool is or where it lives; the viewer's columns are SQL-shaped today | L | 9 |
+| 19a | Tool calls in a custom loop with no declaration: time the gap between a task's request ending and its next request starting, named after the task sampler's innermost user frame | A custom `generate_one` that runs tools itself gets no tool record (TRL's `async_grpo_s3_aggregation` example wrote none) | M | 19 |
+| 19b | `turn` counts the turns of the task, not of the rollout | In a team of agents one agent's turns are mixed with its teammates' | S | 19 |
+| 19c | Build the kernel view without holding the whole trace in memory | A two-step trace (41 MB gzipped, 212k kernels) needed more than 25 GB to build | M | |
 | 20 | Capture window and file rotation | Telemetry grows steadily and the builder loads everything in memory; long runs do not work today | M | 13 |
 | 21 | Non-blocking exit: background build or a timeout | The context holds the GPU allocation while a CPU-only build runs | S | |
 | 22 | Capture options as arguments; environment variables only for paths | Options are split between arguments and five environment variables | S | |
 | 23 | Sidecar finds vLLM by the process tree of the URL's listening pid | Wrong attribution when one user runs two jobs on a node | M | |
-
-### Item 19 after the multi-agent run (2026-12-02)
-
-TRL's `async_grpo_s3_aggregation` example (a team of four agents per rollout, tools that are plain Python methods called on the event loop) was profiled on the branch `tools-s3`. With the default layers the capture wrote no tool record and no wait: nothing it patches is used there. What that run adds to item 19:
-
-- Done on the branch: each second of a rollout counted once when requests overlap; a per-rollout task index (`sub`) on requests and calls, with one lane per task in the One rollout view; a first task sampler (`tasks` layer, opt-in, Python 3.12) that says where rollout tasks wait.
-- Tool calls in a custom loop: the loop hooks only see TRL's `_execute_tool_calls`. A custom `generate_one` that parses and runs tools itself needs a declaration-free signal. Candidate: time the gap between a task's request ending and its next request starting and name it after the task sampler's innermost user frame, so the gap is a "call" even when nothing was patched.
-- The task sampler should carry the rollout id and task index per sampled task (it writes counts per place today), so the One rollout view can draw waits it sampled and a wait can be tied to a turn.
-- Shares for multi-task rollouts need a second denominator: task-seconds (an agent that idles while its teammates generate is invisible in wall-time shares, 21% of agent time in that run).
-- Viewer wording that assumes a pool: "waiting for a tool slot", the slot view and "calls held the slots during the wait" are shown for waits that have no pool (an agent waiting for a message). `kind` on a call (tool, wait, grade) would let the viewer pick the words; `turn` should count the turns of the task, not of the rollout.
-- Builder memory: the kernel trace of two steps (41 MB gzipped, 212k kernels) needed more than 25 GB to build; a rebuild on a 24 GB CPU node was killed after 12 minutes.
 
 ## Later
 

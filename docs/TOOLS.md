@@ -59,15 +59,13 @@ Three more records come from the loop hooks: one `rollout` per `generate_one` (i
 
 ## Limits, slots and task waits
 
-Three different things used to be drawn as "waiting for a slot". They are kept apart:
+Three things are kept apart:
 
 - **A limit** exists only when one was declared (`set_tool_limit`) or found by the capture on something the calls went through: an asyncio semaphore's value, or the `max_workers` of the thread pool a call ran in (when it held no semaphore). Nothing is inferred from how many calls happened to run at once. A tool that is a plain function called on the event loop runs one at a time because the loop does, and that is not a pool of one.
 - **A slot** is one unit of such a limit. The slot view, "calls waiting for a slot" and "who holds the slots" are shown only for a run that has a limit. Without one, calls are drawn as running, and time before a call started is plain "waiting".
 - **A task wait** is a task of a rollout parked on something that is not a call. It comes from `tool_span(kind="wait")` or from the `tasks` layer, which samples once a second where rollout tasks are parked and writes one wait per stretch a task stayed at one place. Task waits hold no slot, are in no tool total and are never counted as calls waiting. A sampled wait that a hand-written wait span of the same task covers is dropped.
 
 Totals are shares of **task time**: the sum, over the tasks of every rollout, of the rollout's wall time (four agents in a 60 s rollout are 240 task-seconds). The Tools tab splits it into generating, parked, calls waiting, calls running, done (after the task's last activity) and other, and lists each wait site with its count, median, longest wait and share. A sum of task-seconds is never shown as a duration.
-
-Why `kind=` on `tool_span` and not a new function: the public API stays `profile`, `Steps`, `tool_span`, and a wait is the same act for the user (time this block, name it, attach attributes), with one word saying it is not a call.
 
 ## Tasks inside a rollout, and their names
 

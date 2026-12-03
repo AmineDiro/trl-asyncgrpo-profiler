@@ -196,7 +196,7 @@ The watchdog needs the GIL, so a stall where C code or another thread holds it g
 
 One `stall` record per stall; its fields are in [FORMAT.md](FORMAT.md#stall-records).
 
-Nothing in the loop is patched, so the same code works on asyncio and uvloop. asyncio's debug mode (`loop.slow_callback_duration`) names a slow handle only after it returns, captures a stack on every handle and future it creates, and uvloop's handles cannot be wrapped from Python, so it is not used.
+Nothing in the loop is patched, so the same code works on asyncio and uvloop.
 
 The builder (`build/stalls.py`) adds to each stall its `dump` (every thread with py-spy's status, the loop thread first), `pd` (seconds from the stall's start to py-spy's start, and how long py-spy took), and `gil` / `gst` (the thread py-spy saw holding the GIL, when it isn't the loop thread, and its stack). The viewer's stall view shows the dump, names the GIL holder, and "Blocked time by function" counts a stall with another thread holding the GIL under `[thread] its innermost frame`; a stall with no sample, under the loop thread's frame in the dump.
 
