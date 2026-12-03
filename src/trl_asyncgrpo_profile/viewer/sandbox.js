@@ -21,6 +21,7 @@ function prepSandbox() {
   const X = (R.sbx = { S, C: R.sbcmds || null, P: R.sbprocs || null, K: R.sbstacks || null, row: new Map(), cmds: new Map(), all: new Map(), kids: new Map(), procs: new Map(), loose: new Map(), calls: new Map(), stk: new Map(), ext: new Map(), usual: new Map(), ros: [], byRo: new Map(), srv: new Map() });
   S.sb.forEach((g, i) => X.row.set(g, i));
   const C = X.C, P = X.P, push = (m, k, v) => { if (!m.has(k)) m.set(k, []); m.get(k).push(v); };
+  if (C && !C.t1_hi) C.t1_hi = [];   // bundles built before f1df1e9 have no end bound on commands
   if (C) for (let i = 0; i < C.sb.length; i++) {
     push(X.all, C.sb[i], i);
     if (C.parent[i] == null) push(X.cmds, C.sb[i], i); else push(X.kids, C.parent[i], i);
@@ -56,6 +57,10 @@ function prepSandbox() {
   X.steps = sbSteps();
 }
 const sbFail = (c) => R.sbx.C.rc[c] != null && R.sbx.C.rc[c] !== 0;
+// rc null on a command that ended: bash alone ran it (no EXIT trap), so its exit code is unknown, not 0 and not failed
+const RC_UNK = "exit code not recorded for commands run by bash alone";
+const sbRcUnk = (c) => { const C = R.sbx.C; return C.rc[c] == null && C.t1[c] != null && C.src[c] === "sh"; };
+const sbRcCell = (c) => { const rc = R.sbx.C.rc[c]; return rc == null ? (sbRcUnk(c) ? `<span data-tip="${RC_UNK}">–</span>` : "–") : rc ? `<b class="fl">exit ${rc}</b>` : "0"; };
 // the order commands are listed in: depth first, each level by start time
 function sbTree(sb) {
   const X = R.sbx, C = X.C, out = [], t0 = (i) => C.t0[i] ?? Infinity;
@@ -219,7 +224,7 @@ function sbxCommands() {
   const byFail = new Map();
   for (const c of ids) if (sbFail(c)) { const k = `${C.name[c]}\u0001${C.rc[c]}`; if (!byFail.has(k)) byFail.set(k, []); byFail.get(k).push(c); }
   const fails = [...byFail.values()].sort((a, b) => b.length - a.length).slice(0, 10);
-  const row = (c, note, extra = "") => { const r = roOf(c); return `<tr ${r ? `data-r="${r.id}" data-c="${c}"` : ""}><td class="mono">${esc(C.name[c])}${C.run[c] ? ' <span class="small">the agent run</span>' : ""}</td><td class="mono">${r ? r.id : "–"}</td><td class="n">${wall(c) == null ? "–" : fmtS(wall(c))}</td><td class="n">${cpu(c)}</td><td class="n">${C.rc[c] == null ? "–" : C.rc[c] ? `<b class="fl">exit ${C.rc[c]}</b>` : "0"}</td><td class="small">${note}${extra}</td></tr>`; };
+  const row = (c, note, extra = "") => { const r = roOf(c); return `<tr ${r ? `data-r="${r.id}" data-c="${c}"` : ""}><td class="mono">${esc(C.name[c])}${C.run[c] ? ' <span class="small">the agent run</span>' : ""}</td><td class="mono">${r ? r.id : "–"}</td><td class="n">${wall(c) == null ? "–" : fmtS(wall(c))}</td><td class="n">${cpu(c)}</td><td class="n">${sbRcCell(c)}</td><td class="small">${note}${extra}</td></tr>`; };
   const grp = (t) => `<tr class="grp"><td colspan="6">${t}</td></tr>`;
   let h = `<h3 class="sbx-h">Long, open and failed commands <span class="small">across the run: did a tool hang? Click a row to open its rollout with the command selected.</span></h3><div class="sbx-scroll"><table class="ttab sbx-cmds"><thead><tr><th>Command</th><th>Rollout</th><th class="n">wall</th><th class="n">CPU</th><th class="n">exit</th><th>Note</th></tr></thead><tbody>`;
   if (open.length) h += grp(`No end recorded (${C.t1.filter((t) => t == null).length})`) + open.map((c) => row(c, "no end recorded: still running when the sandbox stopped, killed, or it replaced its shell")).join("");
@@ -305,7 +310,7 @@ function sbRows(r) {
   };
   const cmdRow = (c, d) => {
     const w = C.t1[c] != null ? C.t1[c] - C.t0[c] : null, cpu = C.u[c] != null || C.s[c] != null ? (C.u[c] || 0) + (C.s[c] || 0) : null;
-    const row = mk({ kind: "cmd", label: C.name[c], t0: C.t0[c], t1: C.t1[c], open: !!C.run[c] || (w != null && w >= 0.5), cpu: w && cpu != null ? cpu / Math.max(1e-6, w) : null, rc: C.rc[c], fail: sbFail(c), noEnd: C.t1[c] == null, durs, slow: C.run[c] ? null : sbSlow(C.name[c], w), sel: { type: "cmd", c } });
+    const row = mk({ kind: "cmd", label: C.name[c], t0: C.t0[c], t1: C.t1[c], t1hi: C.t1_hi[c], rcUnk: sbRcUnk(c), open: !!C.run[c] || (w != null && w >= 0.5), cpu: w && cpu != null ? cpu / Math.max(1e-6, w) : null, rc: C.rc[c], fail: sbFail(c), noEnd: C.t1[c] == null, durs, slow: C.run[c] ? null : sbSlow(C.name[c], w), sel: { type: "cmd", c } });
     for (const p of X.procs.get(c) || []) row.children.push(procRow(p, ""));
     if (d < 64) for (const k of (X.kids.get(c) || []).slice().sort((a, b) => C.t0[a] - C.t0[b])) row.children.push(cmdRow(k, d + 1));
     return row;
@@ -452,6 +457,7 @@ function sbxWaterfall() {
     const sx = LBL + DUR + CPU + 6;
     if (row.fail && row.kind !== "ticks") text(sx, mid, row.rc != null ? `exit ${row.rc}` : "failed", "fl m b s11");
     else if (row.failIn && !row.open) text(sx, mid, `${row.failIn} failed`, "fl b s11");
+    else if (row.rcUnk) text(sx, mid, "–", "mu m s11", `data-tip="${RC_UNK}"`);
     else if (row.slow) text(sx, mid, `▲ ${row.slow >= 10 ? Math.round(row.slow) : row.slow.toFixed(1)}×`, "b s11", `data-tip="${esc(`${fmtS(dur)}, ${row.slow.toFixed(1)}× the usual ${row.label} in this run`)}"`);
     else if (row.failIn) text(sx, mid, `${row.failIn} failed`, "fl s11");
     out.push(`<g clip-path="url(#wfclip)">`);
@@ -463,7 +469,7 @@ function sbxWaterfall() {
   box.innerHTML = out.join("");
   sbxWireWaterfall(box);
   const k = new Set(vis.map((v) => v.kind));
-  $("#sbw-leg").innerHTML = `<b>Work</b>${k.has("cmd") ? `<span><i style="background:var(--k-cmd)"></i>command the agent ran</span><span><i style="background:var(--k-cmd);opacity:.32"></i>process (pale) · CPU = on-CPU share of its wall</span>` : ""}${k.has("model") || k.has("state") ? `<span><i style="background:var(--k-model)"></i>model call in flight</span>` : ""}${k.has("state") ? `<span><i class="hw-own"></i>agent's own time (no command, no model call)</span>` : ""}${k.has("host") || k.has("ticks") ? `<span><i style="background:var(--k-host)"></i>host call into the box</span>` : ""}${S.start_wait[r.i] > 0.01 ? `<span><i class="hw"></i>waiting for a start slot</span>` : ""}<span><i style="background:var(--fail)"></i>exit code ≠ 0 or failed</span><span><b>▲ 2.4×</b> slower than that program's usual run here</span><span><b>bold wall</b> 10% or more of the rollout</span>`;
+  $("#sbw-leg").innerHTML = `<b>Work</b>${k.has("cmd") ? `<span><i style="background:var(--k-cmd)"></i>command the agent ran</span><span><i style="background:var(--k-cmd);opacity:.32"></i>process (pale) · CPU = on-CPU share of its wall</span>` : ""}${k.has("model") || k.has("state") ? `<span><i style="background:var(--k-model)"></i>model call in flight</span>` : ""}${k.has("state") ? `<span><i class="hw-own"></i>agent's own time (no command, no model call)</span>` : ""}${k.has("host") || k.has("ticks") ? `<span><i style="background:var(--k-host)"></i>host call into the box</span>` : ""}${S.start_wait[r.i] > 0.01 ? `<span><i class="hw"></i>waiting for a start slot</span>` : ""}${vis.some((v) => v.t1hi != null && v.t1hi > v.t1) ? `<span><i style="background:none;border-top:2px dashed var(--k-cmd);height:0;align-self:center"></i>ended somewhere in the dotted tail (one poller tick)</span>` : ""}<span><i style="background:var(--fail)"></i>exit code ≠ 0 or failed</span>${vis.some((v) => v.rcUnk) ? `<span><b>–</b> ${RC_UNK}</span>` : ""}<span><b>▲ 2.4×</b> slower than that program's usual run here</span><span><b>bold wall</b> 10% or more of the rollout</span>`;
 }
 function sbBar(out, row, y, rh, x, xc, RW, r) {
   const bar = (t0, t1, fill, extra = "") => { const a = xc(t0), b = xc(t1); out.push(`<rect x="${f1(a)}" y="${y + 5}" width="${f1(Math.max(1.5, b - a))}" height="${rh - 10}" rx="1.5" style="fill:${fill}" ${extra}/>`); };
@@ -493,6 +499,7 @@ function sbBar(out, row, y, rh, x, xc, RW, r) {
     const t1 = row.t1 ?? r.end, col = row.fail ? "var(--fail)" : "var(--k-cmd)";
     if (row.noEnd) { const a = xc(row.t0), b = xc(t1); out.push(`<rect x="${f1(a)}" y="${y + 5}" width="${f1(Math.max(1.5, b - a))}" height="${rh - 10}" style="fill:url(#sbg-open)"/>`); lab(row.t0, t1, "no end recorded"); return; }
     bar(row.t0, t1, col, row.durs ? 'stroke="var(--ink)" stroke-dasharray="2 2"' : "");
+    if (row.t1hi != null && row.t1hi > t1) out.push(`<line x1="${f1(xc(t1))}" x2="${f1(xc(row.t1hi))}" y1="${y + rh / 2}" y2="${y + rh / 2}" style="stroke:${col}" stroke-dasharray="2 2" opacity=".7"/>`);
     if (row.fail) out.push(`<rect x="${f1(xc(row.t0) - 2)}" y="${y + 2}" width="3" height="${rh - 4}" style="fill:var(--fail)"/>`);
     lab(row.t0, t1, fmtS(t1 - row.t0), row.fail ? "fl" : "");
     return;
@@ -507,7 +514,7 @@ function sbBar(out, row, y, rh, x, xc, RW, r) {
 function sbRowTip(row) {
   const r = SBV.cur, rel = (t) => (t == null ? "?" : `+${fmtS(t - r.base)}`), dur = row.dur ?? (row.t0 != null && row.t1 != null ? row.t1 - row.t0 : null);
   if (row.kind === "state") return `<b>agent: what it waits on</b><br>${row.segs.reduce((a, s) => a + (s[2] === "own" ? s[1] - s[0] : 0), 0) > 0 ? `agent's own time (no command, no model call) ${fmtS(row.segs.reduce((a, s) => a + (s[2] === "own" ? s[1] - s[0] : 0), 0))}<br>` : ""}commands ${fmtS(row.segs.reduce((a, s) => a + (s[2] === "cmd" ? s[1] - s[0] : 0), 0))} · model calls ${fmtS(row.segs.reduce((a, s) => a + (s[2] === "model" ? s[1] - s[0] : 0), 0))}`;
-  return `<b>${esc(row.label)}</b>${row.note ? ` <span class="muted">${esc(row.note)}</span>` : ""}<br>${dur != null ? `${fmtS(dur)}` : row.noEnd ? "no end recorded" : ""}${row.cpu != null ? `, ${pct(row.cpu)} on CPU` : ""}${row.rc != null ? `, exit code ${row.rc}` : ""}<br><span class="mono">${rel(row.tq ?? row.t0)} → ${rel(row.t1)}</span>`;
+  return `<b>${esc(row.label)}</b>${row.note ? ` <span class="muted">${esc(row.note)}</span>` : ""}<br>${dur != null ? `${fmtS(dur)}` : row.noEnd ? "no end recorded" : ""}${row.cpu != null ? `, ${pct(row.cpu)} on CPU` : ""}${row.rc != null ? `, exit code ${row.rc}` : row.rcUnk ? `<br><span class="muted">${RC_UNK}</span>` : ""}<br><span class="mono">${rel(row.tq ?? row.t0)} → ${rel(row.t1)}${row.t1hi != null && row.t1hi > row.t1 ? ` (gone by ${rel(row.t1hi)})` : ""}</span>`;
 }
 function sbxWireWaterfall(box) {
   const svg = $("svg", box), G = SBV.geo, selD = $(".wf-sel", box);
@@ -574,7 +581,7 @@ function sbxDetail() {
   if (s.type === "cmd") {
     const c = s.c, w = C.t1[c] != null ? C.t1[c] - C.t0[c] : null, cpu = C.u[c] != null || C.s[c] != null ? (C.u[c] || 0) + (C.s[c] || 0) : null, set = new Set();
     const walk = (x, d) => { set.add(x); if (d < 64) for (const k of X.kids.get(x) || []) walk(k, d + 1); }; walk(c, 0); q.set = set; wallOf = w;
-    kv = [["started", rel(C.t0[c])], ["wall", w == null ? "no end recorded" : fmtS(w)], ["on CPU", cpu == null ? "–" : `${fmtS(cpu)}${w ? ` (${pct(cpu / Math.max(1e-6, w))})` : ""}`], ["exit code", C.rc[c] == null ? "–" : C.rc[c] ? `<b class="fl">${C.rc[c]}</b>` : "0"],
+    kv = [["started", rel(C.t0[c])], ["wall", w == null ? "no end recorded" : `${fmtS(w)}${C.t1_hi[c] != null && C.t1_hi[c] > C.t1[c] ? ` to ${fmtS(C.t1_hi[c] - C.t0[c])} (gone by ${rel(C.t1_hi[c])}: the end is known to one poller tick)` : ""}`], ["on CPU", cpu == null ? "–" : `${fmtS(cpu)}${w ? ` (${pct(cpu / Math.max(1e-6, w))})` : ""}`], ["exit code", sbRcUnk(c) ? `– <span class="small">(${RC_UNK})</span>` : C.rc[c] == null ? "–" : C.rc[c] ? `<b class="fl">${C.rc[c]}</b>` : "0"],
       ["started by", C.run[c] ? "the env server (the agent run)" : C.src[c] === "py" ? "the agent's Python (subprocess)" : "a bash the agent started"], ["pid / parent", `${C.pid[c]} / ${C.ppid[c]}`], ["commands under it", set.size - 1], ["processes", (X.procs.get(c) || []).length]];
     if (C.unc[c] > 0.0005) kv.push(["clock bound", `±${fmtS(C.unc[c])}`]);
     const u = X.usual.get(C.name[c]); if (u && !C.run[c]) kv.push(["usual wall here", `${fmtS(u.p50)} (p50 of ${u.n})`]);
