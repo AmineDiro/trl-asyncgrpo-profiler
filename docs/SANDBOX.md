@@ -8,13 +8,13 @@ Sandbox profiling records what each rollout's sandbox does from the host: when i
 
 **The OpenEnv server.** The main setup: TRL's rollout worker opens one session per rollout on the OpenEnv server (`openenv harbor serve`, the process that runs the Harbor sandboxes and the capture proxy). The server runs a Harbor trial per session: start a sandbox, install the agent, run it, grade, stop. The agent runs its own tool loop inside the box and reaches the model through the server's capture proxy. Start the server under `agprof exec --out` with the trainer's capture directory.
 
-**Harbor in the rollout child.** An `environment_factory` that builds Harbor trials inside TRL's rollout worker, with no separate server. The `sandbox` layer of `profile()` covers it, with nothing to add. There is no OpenEnv server lane: the sandbox calls run on the rollout worker's event loop, so their stalls show in the "TRL rollout worker event loop" lane and the rollout worker's flame.
+**Harbor in the rollout child.** An `environment_factory` (the `AsyncGRPOTrainer` argument) that builds Harbor trials inside TRL's rollout worker, with no separate server. The `sandbox` layer of `profile()` covers it, with nothing to add. There is no OpenEnv server lane: the sandbox calls run on the rollout worker's event loop, so their stalls show in the "TRL rollout worker event loop" lane and the rollout worker's flame.
 
 **One or several OpenEnv servers.** Give every server the same `--out` as the trainer, on a filesystem every host sees. Each server writes its own log (`ext/envsrv-<host>-<pid>.jsonl`), the builder numbers them 0, 1, ... in file order and joins them on wall-clock time, so keep the hosts' clocks in sync (chrony, for example). Spreading rollouts over several servers is the client's job.
 
 **A remote server** (a Hugging Face Space behind a URL) cannot be profiled: `agprof exec` has to start the server's process, and its records have to land in the capture directory. The trainer side still records each session (its call to the server and the trial it names), but no sandbox, loop or stack of the server.
 
-**Agents.** The kit's hooks go on the agent-run exec when the trial's agent runs inside the box: a Harbor installed agent, or the oracle (the task's own solution). Every such agent gets the bash hook and the process poller. Agents listed as Python in `PY_AGENTS` (today mini-swe-agent) also get the Python hook, which gives each tool command an exact end and exit code. A non-Python agent (pi, for example, is Node) is never sampled for stacks; the Python tools it starts still are.
+**Agents.** The kit's hooks go on the agent-run exec when the trial's agent runs inside the box: a Harbor installed agent, or the oracle (the task's own solution). Every such agent gets the bash hook and the process poller. Agents listed as Python in `PY_AGENTS` (today mini-swe-agent) also get the Python hook, which gives each tool command an exact end and exit code. A Node agent such as pi is never sampled for stacks; the Python tools it starts still are.
 
 **Backends.** The trainer picks the backend (`--sandbox singularity`, `docker`, `hf-sandbox`, ...), not the server.
 
@@ -25,32 +25,34 @@ Sandbox profiling records what each rollout's sandbox does from the host: when i
 | Docker | yes | from the host, as Podman (not tested) | the host's |
 | HF Sandboxes (`hf-sandbox`), dedicated | yes | inside the box, as root | the box's, aligned per pull |
 | HF Sandboxes, pooled | yes | no: py-spy cannot attach there and the agent runs as uid 20000 | the box's |
-| other remote backends (`e2b`, `daytona`, `modal`, ...) | yes, through the backend's `exec` (not tested) | no: the box's processes are not visible from the host | the box's |
+| other remote backends (`e2b`, `daytona`, `modal`, `runloop`, `gke`, `islo`, `tensorlake`) | yes, through the backend's `exec` (not tested) | no: the box's processes are not visible from the host | the box's |
 
 Local boxes on Slurm have no cgroup of their own, so they reach the `no-cgroup` level ([Levels](#levels)). On HF Sandboxes the server needs a route the boxes can reach for its capture proxy (`--expose gradio`).
 
 ## Use
 
-```python
-with profile(trainer, "profiles/my-run"):
-    trainer.train()
-```
+Start vLLM, then the OpenEnv server, then the trainer, each under `agprof exec`, with one absolute capture directory for every process. The full commands, and why that order, are in [the quickstart](SANDBOX_QUICKSTART.md#how-to-run-it):
 
 ```bash
-agprof exec --out profiles/my-run -- openenv harbor serve --dataset D --port 8200 --capture-port 8300
+OUT=$PWD/profiles/my-run
+agprof exec -- vllm serve MODEL --port 8000 ...
+MAX_CONCURRENT_ENVS=5 agprof exec --out "$OUT" -- openenv harbor serve --dataset TASKS --llm-url http://127.0.0.1:8000 \
+    --model MODEL --port 8200 --capture-port 8300 --expose direct
+agprof exec --out "$OUT" -- python examples/async_grpo_harbor/async_grpo_harbor.py --server http://127.0.0.1:8200 \
+    --vllm-url http://127.0.0.1:8000 --model MODEL --split TASKS --sandbox singularity --max-concurrent-rollouts 4 ...
 ```
 
-When a launcher starts the server for you, put `agprof exec --out <the trainer's profile directory> --` in front of the server command it builds. Start the server first and the trainer second, with a fresh directory each run: a trainer pointed at a directory that already holds a capture writes into `<dir>.1`, away from the server's records.
+`MAX_CONCURRENT_ENVS` is the trainer's `--max-concurrent-rollouts` plus one (the client keeps one metadata session). `--expose gradio` instead of `direct` when the boxes run elsewhere (HF Sandboxes). When a launcher starts the server for you, put `agprof exec --out "$OUT" --` in front of the server command it builds. A training script can also wrap the call itself: `with profile(trainer, OUT): trainer.train()`.
 
 ```bash
-agprof build profiles/my-run            # profiles/my-run.agprof; a directory with only the OpenEnv server's records builds too
-agprof sandbox profiles/my-run          # the trials, then the first one: phases, every call with wall and exit code, model calls, commands inside
-agprof sandbox profiles/my-run 1a2b     # one trial, by hash prefix or number
-agprof check profiles/my-run.agprof     # problems, plus WARNING (stacks cost), SLOW (start or install) and OpenEnv server lines
-agprof view profiles/my-run.agprof      # the viewer on http://127.0.0.1:8123/ (--port to change it)
+agprof build "$OUT"                     # $OUT.agprof; a directory with only the OpenEnv server's records builds too
+agprof sandbox "$OUT"                   # the trials, then the first one: phases, every call with wall and exit code, model calls, commands inside
+agprof sandbox "$OUT" 1a2b              # one trial, by hash prefix or number
+agprof check "$OUT.agprof"              # problems, plus WARNING (stacks cost), SLOW (start or install) and OpenEnv server lines
+agprof view "$OUT.agprof"               # the viewer on http://127.0.0.1:8123/ (--port to change it)
 ```
 
-`profile()` builds a bundle when `train()` returns, while the server may still be writing: stop the server, then rebuild. Over SSH, `agprof view` prints the tunnel to open from your own machine (`ssh -N -L 8123:127.0.0.1:8123 <you>@<host>`), then the URL. An OpenEnv server profiled on its own opens with the drilldown on its sandboxes.
+The trainer builds a bundle when `train()` returns, while the server may still be writing: stop the server with Ctrl-C or `kill -INT`, wait for it to exit, then rebuild. `kill -9` loses its last records, and boxes still running show as open. Over SSH, `agprof view` prints the tunnel to open from your own machine (`ssh -N -L 8123:127.0.0.1:8123 <you>@<host>`), then the URL. An OpenEnv server profiled on its own opens with the drilldown on its sandboxes.
 
 ## What is captured
 
@@ -58,13 +60,14 @@ Where each record is written, and where it ends up:
 
 ```mermaid
 flowchart LR
-  subgraph TP["training script: profile(trainer, OUT)"]
+  subgraph TP["training script under agprof exec --out OUT"]
     TR["trainer ranks<br/>steps, weight syncs"]
     RW["rollout worker: rollout.jsonl<br/>rollout, ext"]
   end
   subgraph ES["OpenEnv server: agprof exec --out OUT"]
     H["host hooks<br/>sbx0, sbx, tool, tev, trial, preq"]
     L["heartbeat, own py-spy<br/>lag, lcpu, srvstk"]
+    PS["py-spy on the server itself"]
     P["pullers and box samplers<br/>sbkit, sbpull, icmd, iproc, ires, sbstk, istk"]
   end
   subgraph BX["each sandbox"]
@@ -77,6 +80,7 @@ flowchart LR
   RW --> D
   H -->|"ext/envsrv-host-pid.jsonl"| D
   L --> D
+  PS -->|"ext/flame_envsrv-host-pid.txt"| D
   P -->|"same log, plus ext/stacks/"| D
   D -->|"agprof build"| B[["OUT.agprof<br/>extra/sandboxes, sbcmds, sbprocs, sbstacks,<br/>envsrv, rollouts, tools"]]
   B -->|"agprof view"| V["viewer<br/>Sandboxes, OpenEnv server, timeline lanes"]
@@ -120,7 +124,7 @@ The py-spy binary is `AGPROF_PYSPY`, else `py-spy` on `PATH`, else the one next 
 The OpenEnv server runs every sandbox's start, commands, file copies and stop, and proxies the agents' model calls, on one asyncio event loop in one thread. With many rollouts in flight that loop can be the limit, so the server is profiled as a component of its own:
 
 - **Loop stalls.** A heartbeat task asks to wake after 100 ms; every wake-up 50 ms or more late is a stall (`lag`). Once a second the same heartbeat records the CPU time of the loop's thread (`lcpu`).
-- **Its own stacks.** The server samples its own process once, from a thread of its own: `py-spy record --idle --threads --nonblocking --rate 100 --format raw` into `ext/flame_envsrv-<host>-<pid>.txt`. The window is the trainer's py-spy window when the capture has a trainer that samples (`profile(pyspy=Steps(...))`: py-spy starts at `pyspy_go` in the capture directory and stops at `pyspy_stop`, `stop`, or after 600 s), else a fixed one: `AGPROF_ENVSRV_PYSPY=S:D`, D seconds from S seconds after the first trial, default `30:60`, `0` for off. The builder keeps the event loop's thread only and folds the samples where the loop waits for I/O (the selector under `_run_once`, or, under uvloop, a loop runner as the innermost Python frame) into one "event loop idle (waiting for I/O)" block. A `select` under `subprocess.run` is not idle: it blocks the loop.
+- **Its own stacks.** The server samples its own process once, from a thread of its own: `py-spy record --idle --threads --nonblocking --rate 100 --format raw` into `ext/flame_envsrv-<host>-<pid>.txt`. The window is the trainer's py-spy window when the capture has a trainer that samples (`--pyspy-steps` on the trainer's `agprof exec`, or `profile(pyspy=Steps(...))`: py-spy starts at `pyspy_go` in the capture directory and stops at `pyspy_stop`, `stop`, or after 600 s), else a fixed one: `AGPROF_ENVSRV_PYSPY=S:D`, D seconds from S seconds after the first trial, default `30:60`, `0` for off. The builder keeps the event loop's thread only and folds the samples where the loop waits for I/O (the selector under `_run_once`, or, under uvloop, a loop runner as the innermost Python frame) into one "event loop idle (waiting for I/O)" block. A `select` under `subprocess.run` is not idle: it blocks the loop.
 
 py-spy needs ptrace on the server. The `agprof exec` prefix allows it under Yama's `ptrace_scope=1` (`PR_SET_PTRACER`); it does not lift a seccomp filter that blocks `ptrace` or a gVisor sandbox. If py-spy is missing or fails, the server's view, `agprof check` and the flame status say why in one line. When the trainer samples but its window never comes while the server runs, the server writes `the trainer's py-spy window did not come while this server ran`. A server killed during its window writes no end record, but py-spy, in a session of its own, still writes its file, and the builder uses it.
 
@@ -224,6 +228,8 @@ before: before the sandbox was asked for    wait: for a start slot
 after:  after the sandbox stopped, or after its last recorded call, or still running at the end
 ```
 
+**Agent install** is the trial's `setup` phase: every host call between ENVIRONMENT_START and AGENT_START. That's the agent install and anything else the task's setup runs before the agent starts.
+
 A rollout's wall is cut in time order: every instant counts once, to the phase running then (waiting for a start slot, start, agent install, agent run, download, verifier, stop), else to the time outside them (before the sandbox was asked for, between phases, after the last one). So a rollout's phases and its outside time add up to its wall, and every view gives the same numbers. The agent run is the agent-phase host calls, from the first asked to the last done; with none, the command that holds the agent; with neither, the first to the last model call.
 
 **All rollouts.**
@@ -256,7 +262,7 @@ On the host:
 | `tool` | every environment call | `name` (`start`, `stop`, `exec <program>`, `upload_dir`, ...), `tq` (asked), `t0`, `t1`, `ok`, `ro`; `a = {src: "sandbox", phase, sb, rc, in_ms}` |
 | `sbx0`, `sbx` | an environment built, stopped | `sb`, `trial`, `role`, `backend`, `image` (hash); `t_ask`, `t_up`, `t_ready`, `t_down0`, `t_down1`, `ok`, `err`, `n_exec`, `in_state` |
 | `tev` | every Harbor trial event | `ev`, `t`, `ro` (the trial) |
-| `trial` | a trial starts | `trial`, `task` (hashes), `agent`, `keys` (hashes of the agent's env and kwarg strings, at any depth), `ro` (the TRL rollout when the trial runs in the rollout child) |
+| `trial` | a trial starts | `t`, `trial`, `task` (hashes), `agent`, `installed` (the agent is a Harbor installed agent, so it runs inside the box), `keys` (hashes of the agent's env and kwarg strings, at any depth), `ro` (the TRL rollout when the trial runs in the rollout child) |
 | `preq` | a model call through the capture proxy | `cap` (session hash), `t0`, `t1`, `p`, `c`, `st` (HTTP status or error type); one per attempt |
 | `ext` | a TRL rollout's `wait_for_completion` | `ro`, `trial`, `cap`, `ok`, `err` (`transport` when the server call failed and no trial is known), `t0`, `t1` |
 | `sbsrv` | the OpenEnv server's log opens | `caps`: `MAX_CONCURRENT_ENVS`, `OPENENV_HARBOR_MAX_SANDBOX_STARTS` when set; `stacks_every`: `AGPROF_SANDBOX_STACKS` (0 when off) |
@@ -329,6 +335,7 @@ When the slow start or install finding shows up:
 ## Limits
 
 - A remote OpenEnv server, or a backend whose box processes the host cannot see and that is not `hf-sandbox`, gets no stacks inside the box; pooled HF Sandboxes get none either.
+- The Python hook goes to the agents in `PY_AGENTS` (`capture/sandbox.py`), today mini-swe-agent only. Another Python agent gets the bash hook and the poller only: its commands have no exit code and their ends are known to ±0.25 s (half a poller tick).
 - A command only the bash hook saw has no exit code: getting it needs an EXIT trap, which stops bash from exec'ing the last command and changes how the command dies.
 - A Python embedded in another binary is not found by its executable's name and is not sampled.
 - Agent CPU between model calls is the agent process's total over its life, capped by the time left between calls: the poller gives a total, not when it was spent.

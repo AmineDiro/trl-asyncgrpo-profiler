@@ -7,8 +7,8 @@ A short tour of sandbox profiling: what it covers, how the pieces fit, the comma
 Rollouts whose agent runs in a sandbox, with OpenEnv and Harbor (TRL's `examples/async_grpo_harbor` is one such setup):
 
 - **AsyncGRPO + OpenEnv + Harbor, agent in the box.** The trainer's rollout worker opens one session per rollout on the OpenEnv server (`openenv harbor serve`, the process that runs the Harbor sandboxes and the capture proxy). The server runs a Harbor trial: it starts a sandbox, installs the agent (for example mini-swe-agent), runs it, grades, and stops the sandbox. The agent runs its own tool loop inside the box and reaches vLLM through the server's capture proxy. TRL sees one blocking call per rollout; the profiler opens it up.
-- **HarborEnv in the rollout child.** An `environment_factory` that builds Harbor trials inside TRL's rollout worker, with no separate server. The same hooks attach there, with nothing to add.
-- **Backends.** Local Apptainer (Harbor's `singularity` environment), Podman and Docker boxes, sampled from the host. HF Sandboxes (`hf-sandbox`), where the kit runs inside the box and the records come back through Harbor's own exec channel; CPU stacks work on dedicated sandboxes only. Other remote backends (`e2b`, ...) get the kit through their `exec` but no stacks. An OpenEnv server that runs somewhere you can't start it (a Hugging Face Space behind a URL) can't be profiled: you only get the trainer side of each session. The full table is in [Setups](SANDBOX.md#setups).
+- **Harbor in the rollout child.** An `environment_factory` (the `AsyncGRPOTrainer` argument) whose environments run Harbor trials themselves, inside TRL's rollout worker, with no separate server. The same hooks attach there, with nothing to add.
+- **Backends.** Local Apptainer (Harbor's `singularity` environment), Podman and Docker boxes, sampled from the host. HF Sandboxes (`hf-sandbox`), where the kit runs inside the box and the records come back through Harbor's own exec channel; CPU stacks work on dedicated HF Sandboxes only (a box of your own, where the kit runs as root), not on pooled ones (shared boxes where the agent runs as an unprivileged user, uid 20000, and py-spy can't attach). Other remote backends (`e2b`, ...) get the kit through their `exec` but no stacks. An OpenEnv server that runs somewhere you can't start it (a Hugging Face Space behind a URL) can't be profiled: you only get the trainer side of each session. The full table is in [Setups](SANDBOX.md#setups).
 
 Checked against Harbor 0.25.0 and OpenEnv 0.15.0 ([Hook points](SANDBOX.md#hook-points)).
 
@@ -29,6 +29,7 @@ flowchart LR
     K["kit: bash hook, Python hook,<br/>/proc poller, optional py-spy"]
   end
   R -->|session| E
+  T -->|weight sync| V
   E -->|start, exec, stop| box
   A -->|model calls| E
   E -->|forwards| V
@@ -42,7 +43,7 @@ flowchart LR
 
 What each piece records:
 
-- **`agprof exec --out OUT` on the training command.** It runs the trainer's `train()` inside `profile(trainer, OUT)`, with no change to the script, and records the trainer's steps and weight syncs, and in the rollout worker each rollout's phases, its event-loop stalls, and which Harbor trial each rollout became (the `ext` record, from `HarborSession.wait_for_completion`). The `sandbox` layer is on by default and does nothing unless Harbor or OpenEnv is imported.
+- **`agprof exec --out OUT` on the training command.** It runs the trainer's `train()` inside `profile(trainer, OUT)`, with no change to the script, and records the trainer's steps and weight syncs, and in the rollout worker each rollout's phases, its event-loop stalls, and which Harbor trial each rollout became (from `harbor_env`'s `HarborSession.wait_for_completion`). The `sandbox` layer is on by default and does nothing unless Harbor or OpenEnv is imported.
 - **`agprof exec --out OUT` on the OpenEnv server.** It changes the environment and execs the command, so it adds no process. Inside the server, hooks on Harbor and OpenEnv record every sandbox (asked, up, ready, stopped), every call into it (start, each exec, uploads, stop) with its phase, every trial event, and every model call through the capture proxy. A heartbeat records the server's event-loop stalls and its loop thread's CPU, and the server samples its own stacks once with py-spy. Everything goes to `OUT/ext/envsrv-<host>-<pid>.jsonl`.
 - **The kit, inside each box.** One exec right after `start` writes three small files into `/tmp` and starts a poller:
   - a bash hook (`BASH_ENV`, on the agent-run exec only): one line per bash the agent starts;
@@ -55,38 +56,66 @@ What each piece records:
 
 ## How to run it
 
-**1. One prefix on the training command.** The script stays as it is:
+[examples/harbor_sandbox/run.sh](../examples/harbor_sandbox/run.sh) does all of this on one GPU. By hand:
+
+**0. Install.** The profiler goes in every environment that runs one of the three processes:
+
+- the training environment (TRL, vLLM): `uv pip install "trl-asyncgrpo-profile[capture,flames] @ git+https://github.com/AmineDiro/trl-asyncgrpo-profiler"`;
+- the environment that runs `openenv harbor serve`, if it's another one: the same line. `flames` brings py-spy, which the server's own stacks and the stacks inside the boxes need;
+- on the host, for stacks inside Apptainer boxes: `nsenter` (util-linux), since py-spy enters each box's namespaces through it.
+
+Checked on: TRL main at `bcd020cab`, vLLM 0.33.0, torch 2.14.0+cu130, transformers 5.25.1, Harbor 0.25.0, OpenEnv 0.15.0 (`harbor_env` from its v0.15.0 tag), the versions TRL's `examples/async_grpo_harbor/README.md` installs (older TRL checkouts pinned `openenv[harbor]==0.7.0`, which was not checked). With other versions a hook can fail to attach; `agprof check` lists every hook that didn't.
+
+**1. Pick one capture directory**, as an absolute path, and give the same path to every process:
 
 ```bash
-agprof exec --out profiles/my-run --pyspy-steps 2:4 --meta example=async_grpo_harbor -- \
-    python examples/async_grpo_harbor/async_grpo_harbor.py --server http://127.0.0.1:8200 ...
+OUT=$PWD/profiles/my-run
 ```
 
-`--pyspy-steps` (CPU stacks over those optimizer steps) and `--meta` are optional. In your own script, `with profile(trainer, "profiles/my-run"): trainer.train()` does the same ([HOOKS.md](HOOKS.md)).
+Use a fresh one each run: a trainer pointed at a directory that already holds a run's capture writes into `$OUT.1`, away from the server's records.
 
-**2. One prefix on the OpenEnv server**, with the same directory:
+**2. Start vLLM, then the OpenEnv server, then the trainer.** The server probes the engine when it starts, and the trainer opens its sessions on the server and syncs its weights to vLLM, so each needs the one before it to be up (wait for `/health`). The commands below are the ones `run.sh` runs, with Qwen/Qwen3-1.7B and LoRA r8:
 
 ```bash
-MAX_CONCURRENT_ENVS=9 agprof exec --out profiles/my-run -- openenv harbor serve --dataset D --port 8200 --capture-port 8300
+# vLLM: a bare `agprof exec --` only lets py-spy attach to it, for its CPU stacks
+VLLM_SERVER_DEV_MODE=1 VLLM_ALLOW_RUNTIME_LORA_UPDATING=1 agprof exec -- vllm serve Qwen/Qwen3-1.7B \
+    --host 127.0.0.1 --port 8000 --gpu-memory-utilization 0.35 --max-model-len 12288 \
+    --enable-auto-tool-choice --tool-call-parser hermes --reasoning-parser qwen3 \
+    --default-chat-template-kwargs '{"enable_thinking": false}' \
+    --logprobs-mode processed_logprobs --return-tokens-as-token-ids \
+    --enable-lora --max-lora-rank 8 --max-loras 6
+
+# the OpenEnv server: records its sandboxes, trials and model calls into $OUT/ext/
+MAX_CONCURRENT_ENVS=5 agprof exec --out "$OUT" -- openenv harbor serve --dataset path/to/harbor/tasks \
+    --llm-url http://127.0.0.1:8000 --model Qwen/Qwen3-1.7B \
+    --host 127.0.0.1 --port 8200 --capture-port 8300 --expose direct --no-rollouts --no-run-history
+
+# the trainer: TRL's example, unchanged; its train() runs inside profile(trainer, $OUT)
+agprof exec --out "$OUT" --pyspy-steps 2:4 --meta example=async_grpo_harbor -- \
+    python examples/async_grpo_harbor/async_grpo_harbor.py --server http://127.0.0.1:8200 \
+    --vllm-url http://127.0.0.1:8000 --model Qwen/Qwen3-1.7B --split path/to/harbor/tasks \
+    --harness mini-swe-agent --sandbox singularity --n-tasks 3 --lora-r 8 --learning-rate 1e-5 \
+    --max-concurrent-rollouts 4 --num-generations 4 --max-steps 3 --max-staleness 4 --agent-step-limit 8
 ```
 
-The sandbox backend is chosen by the trainer (`--sandbox singularity`, `docker`, `hf-sandbox`, ...), not by the server. For vLLM's CPU stacks, start it under a bare `agprof exec -- vllm serve ...`.
-
-Start the server first and the trainer second, with a fresh directory each run: a trainer pointed at a directory that already holds a run's capture writes into `profiles/my-run.1`, away from the server's records.
+- `MAX_CONCURRENT_ENVS` is the trainer's `--max-concurrent-rollouts` plus one: the client keeps one extra session open for metadata.
+- `--expose direct` serves the capture proxy on the host, which local boxes (Apptainer, Podman, Docker) reach. Boxes that run elsewhere (HF Sandboxes) need `--expose gradio`, a route they can reach.
+- The trainer picks the backend. TRL's example defaults to `--sandbox e2b`, so set it: `singularity` (Apptainer), `docker`, `hf-sandbox`, ...
+- `--pyspy-steps` (CPU stacks over those optimizer steps) and `--meta` are optional. In your own script, `with profile(trainer, OUT): trainer.train()` does the same as the prefix ([HOOKS.md](HOOKS.md)).
 
 **3. Optional: stacks inside the boxes.** `AGPROF_SANDBOX_STACKS=1` in the OpenEnv server's environment samples the agent's Python processes in every box at 10 Hz. That's the recommended setting; `N` samples one box in N. The other settings (pull period, rate, command text) are in [Settings](SANDBOX.md#settings).
 
 ```bash
-AGPROF_SANDBOX_STACKS=1 agprof exec --out profiles/my-run -- openenv harbor serve ...
+AGPROF_SANDBOX_STACKS=1 MAX_CONCURRENT_ENVS=5 agprof exec --out "$OUT" -- openenv harbor serve ...
 ```
 
-**4. Build and look.** The trainer builds a bundle when `train()` returns, while the server may still be writing. Stop the server, then rebuild:
+**4. Stop the server, then build and look.** The trainer builds a bundle when `train()` returns, while the server may still be writing. Stop the server with Ctrl-C or `kill -INT` and wait for it to exit: it writes its last records then. `kill -9` loses them, and boxes still running show as open. Then rebuild:
 
 ```bash
-agprof build profiles/my-run            # profiles/my-run.agprof
-agprof check profiles/my-run.agprof     # what was captured, plus stacks cost, slow start and OpenEnv server lines
-agprof sandbox profiles/my-run          # text: the trials, then the first one's phases, calls and commands
-agprof view profiles/my-run.agprof      # the viewer on http://127.0.0.1:8123/
+agprof build "$OUT"                     # $OUT.agprof
+agprof check "$OUT.agprof"              # what was captured, hooks that didn't attach, stacks cost, slow start, OpenEnv server lines
+agprof sandbox "$OUT"                   # text: the trials, then the first one's phases, calls and commands
+agprof view "$OUT.agprof"               # the viewer on http://127.0.0.1:8123/
 ```
 
 On a remote machine `agprof view` prints the tunnel to open from your own machine, `ssh -N -L 8123:127.0.0.1:8123 <you>@<host>`, then the URL. A directory with only OpenEnv server records (no trainer) builds and opens too.
@@ -99,7 +128,7 @@ On a remote machine `agprof view` prints the tunnel to open from your own machin
 
 **Timeline.** Three lanes come from sandbox profiling:
 
-- **TRL rollout worker event loop**: red where the rollout worker's loop was blocked. With HarborEnv in the rollout child, sandbox calls run on this loop, so their stalls land here.
+- **TRL rollout worker event loop**: red where the rollout worker's loop was blocked. With Harbor in the rollout child, sandbox calls run on this loop, so their stalls land here.
 - **OpenEnv server event loop**: the server's stalls (red, darker the longer) and its loop thread's CPU (a black line, up to one core). With several servers it is one collapsed row that opens to one row per server.
 - **sandboxes**: how many boxes are alive, stacked by state (starting, busy, idle, stopping), with the `MAX_CONCURRENT_ENVS` cap as a dashed line when it was set. A click lists the rollouts alive at that moment.
 

@@ -24,7 +24,7 @@ for _p in sys.path:
         break
 
 # `agprof exec --out OUT`: record the sandboxes, trials and model calls of an OpenEnv server (capture/sandbox.py) into
-# OUT/ext/envsrv-<pid>.jsonl, and profile the train() of every transformers Trainer into OUT (capture/exec_trainer.py).
+# OUT/ext/envsrv-<host>-<pid>.jsonl, and profile the train() of every transformers Trainer into OUT (capture/exec_trainer.py).
 # Only hooks are armed here; nothing is recorded until Harbor is imported or a trainer trains.
 if os.environ.get("AGPROF_OUT"):
     try:

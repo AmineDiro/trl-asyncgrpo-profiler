@@ -7,7 +7,7 @@ TRL's `examples/async_grpo_harbor` on one GPU, with the profiler on every part: 
 | [run.sh](run.sh) | the launcher: vLLM under `agprof exec --`, the OpenEnv server and TRL's `async_grpo_harbor.py` each under `agprof exec --out $OUT --`; after training it stops the server and runs `agprof build`, `check` and `sandbox` |
 | [dataset/](dataset/) | three tiny Harbor tasks with partial credit (write a file, count lines), so a small model gets mixed rewards from the first step |
 
-The defaults follow a run that worked on one 80 GB H100: Qwen3-1.7B with LoRA r8, vLLM at 35 % of the GPU, 4 rollouts in flight, 3 steps. Without the profiler it took about 18 minutes, 2.5 to 4 of them for vLLM to start. That run used its own copy of this launcher; `run.sh` itself has only been checked to parse.
+The defaults follow a run that worked on one 80 GB H100: Qwen3-1.7B with LoRA r8, vLLM at 35 % of the GPU, 4 rollouts in flight, 3 steps. Without the profiler it took about 18 minutes, 2.5 to 4 of them for vLLM to start. `run.sh` itself, as committed, ran on one H100 on 2026-12-03 with `MAX_STEPS=4 CONCURRENCY=8 VLLM_MEM=0.5 PYSPY_STEPS=2:4 AGPROF_SANDBOX_STACKS=1` and the task image unpacked to node-local disk: about 8 minutes from start to bundle, 4 steps, 330 sandboxes, one capture directory.
 
 ## Prerequisites
 

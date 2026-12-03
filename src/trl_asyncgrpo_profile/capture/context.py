@@ -130,9 +130,9 @@ def profile(trainer, out, *, vllm_url=None, pyspy=None, kernels=None, cuda_sync=
 
     `auto`: automatic capture of what rollouts do between generation requests (thread-pool calls, waits on asyncio
     locks and semaphores, HTTP calls to other hosts, subprocesses, reward functions and environments, event-loop lag),
-    with no change to the user's code. True (default) turns on the layers that have run under TRL: threads, waits, lag.
-    http, subprocess and wrap are opt-in by name: pass the list of layers wanted. False turns everything off. An
-    unknown name raises.
+    with no change to the user's code. True (default) turns on the layers that have run under TRL: threads, waits, lag,
+    and sandbox (which does nothing unless Harbor, OpenEnv or harbor_env is imported). http, subprocess, tasks and wrap
+    are opt-in by name: pass the list of layers wanted. False turns everything off. An unknown name raises.
 
     `tool_frames`: substrings of stack frames that belong to tool code (module or function names), used by the viewer to
     filter the rollout worker's CPU stacks down to what tools do.
