@@ -142,10 +142,11 @@ try:
             ro = args.ro if args.ro is not None else page.evaluate("""() => { const C = R.sbx.C; if (!C) return R.sbx.ros[0].id;
                 const n = new Map(); C.ro.forEach((r) => n.set(r, (n.get(r) || 0) + 1)); return [...n.entries()].sort((a, b) => b[1] - a[1])[0][0]; }""")
             page.locator(f'#d-pane tr[data-ro="{ro}"]').click(); page.wait_for_timeout(600)
-            need(page.locator("#sbwd").count() == 1 and not page.evaluate("document.querySelector('#sbwd').open"), "the process and host-call waterfall is folded away under 'Processes and host calls' by default")
+            need(page.locator("#sbwd").count() == 1 and page.locator("#sbwd").is_visible() and page.locator("#sbwd h3").inner_text().startswith("Processes and host calls") and page.locator("#sbw svg").count() == 1,
+                 "'Processes and host calls' is a visible section with its heading and its waterfall drawn, not folded away")
             # ---- the headline split and the turn track, above everything else
             order = page.evaluate("[...document.querySelectorAll('#d-pane .sbx > *')].map((e) => e.id || e.className).join(' ')")
-            need(order.find("sbx-split") < order.find("sbt") < order.find("sbd") < order.find("sbturns") < order.find("sbwd"), f"the rollout reads split, track, detail, turns, then the folded waterfall ({order[:160]})")
+            need(order.find("sbx-split") < order.find("sbt") < order.find("sbd") < order.find("sbturns") < order.find("sbwd"), f"the rollout reads split, track, detail, turn by turn, then processes and host calls ({order[:160]})")
             tk = page.evaluate("""(() => { const T = SBV.track, r = SBV.cur, C = R.sbx.C; if (!T) return null;
                 const part = (k) => { const e = document.querySelector(`.sbx-split [data-part="${k}"]`); return e ? +e.dataset.s : null; };
                 // the model part, again from the bundle: the union of the rollout's model calls inside the agent run
@@ -166,7 +167,59 @@ try:
                 if tk["top"] is not None:
                     need(tk["nCmd"] == tk["top"], f"the track has one segment per top-level command ({tk['nCmd']} of {tk['top']})")
                 need(tk["segs"] == tk["seq"], f"every track item is drawn ({tk['segs']} of {tk['seq']})")
-                need(page.locator("#sbturns tbody tr").count() >= tk["gen"], f"the turn table has a row per model call ({page.locator('#sbturns tbody tr').count()} for {tk['gen']})")
+                # ---- turn by turn: one block per turn in time order, the model line first, then its commands, then own time
+                tl = page.evaluate("""(() => { const T = SBV.track, secs = [...document.querySelectorAll('#sbturns .tl-turn')];
+                  const part = (k) => { const e = document.querySelector(`#sbturns .tl-tot [data-part="${k}"]`); return e ? +e.dataset.s : null; };
+                  const d = (sel) => [...document.querySelectorAll('#sbturns ' + sel)].reduce((s, e) => s + +e.dataset.d, 0);
+                  return {kinds: secs.map((e) => e.className.match(/tl-(startup|turn|wrapup)(?=\\s|$)/g).pop()), ks: secs.filter((e) => e.classList.contains('tl-turn') && !e.classList.contains('tl-startup') && !e.classList.contains('tl-wrapup')).map((e) => +e.dataset.k),
+                    t0: secs.map((e) => +e.dataset.t0), span: secs.reduce((s, e) => s + +e.dataset.t1 - +e.dataset.t0, 0), w0: T.w0, w1: T.w1,
+                    order: secs.map((e) => [...e.querySelectorAll('.tl-line')].map((l) => l.classList.contains('tl-model') ? 'm' : l.classList.contains('tl-cmd') ? 'c' : 'o').join('')),
+                    heads: secs.map((e) => e.querySelector('.tl-th').innerText), folds: document.querySelectorAll('#sbturns .tl-fold').length,
+                    nCmd: document.querySelectorAll('#sbturns .tl-cmd').length, model: d('.tl-model'), own: d('.tl-own'),
+                    totModel: T.tot.model, totOwn: T.tot.own, totTools: T.tot.tools, win: T.tot.win, fW: part('win'), fM: part('model'), fT: part('tools'), fO: part('own'),
+                    clean: T.items.filter((x) => x.kind === 'model').every((m, q, a) => m.t0 >= T.w0 && m.t1 <= T.w1 && (!q || a[q - 1].t1 <= m.t0))}; })()""")
+                print("turns", {k: v for k, v in tl.items() if k not in ("heads", "order")}, tl["order"][:6], tl["heads"][:3])
+                kinds = [k[3:] for k in tl["kinds"]]
+                need(tl["folds"] == 0 and tl["ks"] == list(range(1, tk["gen"] + 1)), f"turn by turn has one block per model call, turns 1..{tk['gen']} in order ({tl['ks']})")
+                need(kinds.count("startup") <= 1 and kinds.count("wrapup") <= 1 and (not kinds or kinds[0] in ("startup", "turn")) and ("wrapup" not in kinds or kinds[-1] == "wrapup"), f"start-up comes first and wrap-up last ({kinds})")
+                need(all(a <= b + 1e-9 for a, b in zip(tl["t0"], tl["t0"][1:])), "the blocks are in time order")
+                need(all(o.startswith("m") and "m" not in o[1:] and o.rstrip("o").count("o") == 0 for o, k in zip(tl["order"], kinds) if k == "turn"), f"each turn reads its model call, then its commands, then its own time ({tl['order'][:8]})")
+                need(all(not o.count("m") for o, k in zip(tl["order"], kinds) if k != "turn"), "start-up and wrap-up have no model call line")
+                need(all(h.startswith(("Turn ", "Agent start-up", "Agent wrap-up")) and "into the agent run" in h for h in tl["heads"]), f"every block says when it starts, into the agent run ({tl['heads'][:2]})")
+                need(abs(tl["span"] - tl["win"]) < 1e-6, f"the blocks cut the agent run end to end: {tl['span']:.6f} of {tl['win']:.6f}")
+                need(abs(tl["own"] - tl["totOwn"]) < 1e-6, f"the own-time lines add up to the agent's own time ({tl['own']:.6f} vs {tl['totOwn']:.6f})")
+                if tl["clean"]:
+                    need(abs(tl["model"] - tl["totModel"]) < 1e-6, f"the model lines add up to the model part ({tl['model']:.6f} vs {tl['totModel']:.6f})")
+                if tk["top"] is not None:
+                    need(tl["nCmd"] == tk["top"], f"every top-level command has its line ({tl['nCmd']} of {tk['top']})")
+                need(all(abs(a - b) < 1e-9 for a, b in ((tl["fW"], tk["win"]), (tl["fM"], tk["model"]), (tl["fO"], tk["own"]))) and (tl["fT"] is None) == (tk["tools"] is None) and (tl["fT"] is None or abs(tl["fT"] - tk["tools"]) < 1e-9),
+                     "the turn-by-turn total matches the headline split")
+                # a click on a model line opens its detail, on a command line the command's
+                for kind in ("model", "cmd"):
+                    ln = page.locator(f"#sbturns .tl-{kind}").first
+                    if not ln.count(): continue
+                    i = int(ln.get_attribute("data-i")); ln.click(); page.wait_for_timeout(350)
+                    h3 = page.locator("#sbd h3").inner_text()
+                    need(page.evaluate(f"sbTrackSel() && sbTrackSel().i === {i}") and (h3.startswith("model call · turn") if kind == "model" else h3 == page.evaluate(f"SBV.track.seq[{i}].name")), f"a click on a {kind} line opens its detail ({h3!r})")
+                    need(page.locator(f'#sbturns .tl-line.sel[data-i="{i}"]').count() == 1 and page.locator(f'#sbt g.ts.sel[data-i="{i}"]').count() == 1, f"the {kind} line and its track segment are both selected")
+                    ln = page.locator(f'#sbturns .tl-line[data-i="{i}"]'); bb = ln.bounding_box(); page.mouse.move(bb["x"] + 40, bb["y"] + bb["height"] / 2); page.wait_for_timeout(200)
+                    tip = page.locator("#tip").inner_text()
+                    need("into the rollout" in tip and ("tokens" in tip if kind == "model" else "exit code" in tip), f"a {kind} line has the track's hover card ({tip[:80]!r})")
+                # the arrow keys in turn by turn step the same sequence as the track
+                page.locator("#sbturns .tl").focus(); a0 = page.evaluate("sbTrackSel().i"); page.keyboard.press("ArrowRight"); page.wait_for_timeout(300)
+                a1 = page.evaluate("sbTrackSel() && sbTrackSel().i")
+                need(a1 == a0 + 1 or a0 == tk["seq"] - 1, f"→ in turn by turn selects the next step ({a0} → {a1})")
+                need(page.evaluate("(() => { const s = document.querySelector('#sbturns .tl-line.sel'); const it = sbTrackSel(); return !!s && (+s.dataset.i === it.i || it.kind === 'own'); })()"), "the selected step is highlighted in turn by turn")
+                # past SB_FOLD_AT turns, runs of ordinary turns fold into one line, and a click opens the fold
+                if tk["gen"] >= 4:
+                    fo = page.evaluate("""(() => { SB_FOLD_AT = 2; sbxTurns(); const f = document.querySelectorAll('#sbturns .tl-fold').length;
+                      const shown = document.querySelectorAll('#sbturns section.tl-turn:not(.tl-startup):not(.tl-wrapup)').length;
+                      const inFolds = [...document.querySelectorAll('#sbturns .tl-fold b')].reduce((s, b) => { const m = b.textContent.match(/Turns (\\d+)–(\\d+)/); return s + (m ? +m[2] - +m[1] + 1 : 0); }, 0);
+                      const el = document.querySelector('#sbturns .tl-fold'); if (el) el.click(); const after = document.querySelectorAll('#sbturns .tl-fold').length;
+                      SB_FOLD_AT = 20; SBV.tOpen = new Set(); sbxTurns(); return {f, shown, inFolds, after}; })()""")
+                    print("folds", fo)
+                    need(fo["shown"] + fo["inFolds"] == tk["gen"] and (not fo["f"] or fo["after"] == fo["f"] - 1), f"folded turns plus open turns are every turn, and a click opens a fold ({fo})")
+                page.locator("#sbturns").screenshot(path=str(out / f"turns{sfx}.png"))
                 # hover and click: a model call, then a top-level command, each opens its detail
                 for kind, want in (("model", "model call · turn"), ("cmd", None)):
                     i = page.evaluate(f"(() => {{ const it = SBV.track.items.filter((x) => x.kind === '{kind}').sort((a, b) => (b.t1 - b.t0) - (a.t1 - a.t0))[0]; return it ? [it.i, it.name || null] : null; }})()")
@@ -187,7 +240,6 @@ try:
                 page.click('.sbx-zoom button[data-tz="all"]'); page.wait_for_timeout(300)
                 need(page.locator("#sbt g[data-ph]").count() >= 1, "Whole rollout draws the other phases on the track")
                 page.click('.sbx-zoom button[data-tz="agent"]'); page.wait_for_timeout(300)
-            page.evaluate("document.querySelector('#sbwd').open = true"); page.wait_for_timeout(400)
             rows = page.evaluate("""(() => { const a = SBV.allRows; return {id: SBV.cur && SBV.cur.id, svg: !!document.querySelector('#sbw svg'), life: a.filter((x) => x.kind === 'life').length,
                 phase: a.filter((x) => x.kind === 'phase').length, cmd: a.filter((x) => x.kind === 'cmd').length, proc: a.filter((x) => x.kind === 'proc').length,
                 failed: a.filter((x) => x.kind === 'cmd' && x.fail).length, model: a.filter((x) => x.kind === 'model').length,
