@@ -75,18 +75,20 @@ _INDEX = re.compile(r"k (\d{1,10}) ([0-9,]{1,120}|-) (\d{1,12}\.\d{1,9}) (\d{1,1
 _SLOTS = threading.BoundedSemaphore(MAX_PYSPY)
 
 _RUNS = {}  # (log id, sb) -> HostSampler or Inside
-_IO = []  # the profiler's own thread pool, made on first use
-_IO_LOCK = threading.Lock()
+_IO = concurrent.futures.ThreadPoolExecutor(2, thread_name_prefix="agprof-io")  # the profiler's own threads
 
 
-def off_loop(fn, *a):
+async def off_loop(fn, *a):
     """Run `fn(*a)` in the profiler's own two threads instead of on the event loop (parsing what a box sent back,
-    writing records and stack files): an awaitable for its result. Not the loop's default executor, which the env
-    server's own work fills."""
-    with _IO_LOCK:
-        if not _IO:
-            _IO.append(concurrent.futures.ThreadPoolExecutor(2, thread_name_prefix="agprof-io"))
-    return asyncio.get_running_loop().run_in_executor(_IO[0], fn, *a)
+    writing records and stack files) and return its result. Not the loop's default executor, which the env server's
+    own work fills, and not `run_in_executor`, which the `threads` layer records as the caller's tool calls. Cancelling
+    the caller waits for `fn` to finish before the CancelledError goes on: `fn` changes state the next pull reads."""
+    fut = asyncio.wrap_future(_IO.submit(fn, *a))
+    try:
+        return await asyncio.shield(fut)
+    except asyncio.CancelledError:
+        await asyncio.wait([fut])
+        raise
 
 
 def every():

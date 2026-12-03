@@ -33,7 +33,7 @@ Python agent) to the agent-run exec only; `kit_pull` reads the new bytes every 3
 execs go through the environment class's public `exec` and are not `tool` records.
 
 The env server itself (under `agprof exec --out`): its event loop's lag (`lag` records) and the CPU time of the loop's
-thread (`lcpu`, one a second), and py-spy on its own process once (`srvstk`, `ext/flame_envsrv-<pid>.txt`): over the
+thread (`lcpu`, one a second), and py-spy on its own process once (`srvstk`, `ext/flame_envsrv-<host>-<pid>.txt`): over the
 trainer's py-spy window when the capture has a trainer that samples (`pyspy_go` to `pyspy_stop` in OUT), else for
 `AGPROF_ENVSRV_PYSPY=S:D` (default 30:60) D seconds from S seconds after its first trial; `0` turns it off.
 """
@@ -51,6 +51,7 @@ import os
 import re
 import shlex
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -90,7 +91,7 @@ def h8(v):
 
 class _State:
     def __init__(self, out):
-        self.out = out  # env server: the capture directory its log goes into (OUT/ext/envsrv-<pid>.jsonl)
+        self.out = out  # env server: the capture directory its log goes into (OUT/ext/envsrv-<host>-<pid>.jsonl)
         self.status = {}
         self.counts = {"sandboxes": 0, "calls": 0, "trials": 0, "events": 0, "preq": 0, "sessions": 0, "hook_errors": 0}
         self.undo = []  # (class, attribute, original, ours)
@@ -143,7 +144,7 @@ def program(command):
         lex.whitespace_split = True
         toks = list(lex)
     except ValueError:  # unbalanced quotes
-        toks = str(command).split()
+        toks = str(command)[:4096].split()
     found, at_start, skip_next = {}, True, False
     for tok in toks:
         if skip_next:
@@ -241,7 +242,7 @@ def _replace(cls, attr, new):
 
 def install(out=None):
     """Arm the post-import hooks (and patch what is already imported). `out`: the env server's capture directory;
-    its log `OUT/ext/envsrv-<pid>.jsonl` is opened when Harbor or OpenEnv is first imported, so a Python process of
+    its log `OUT/ext/envsrv-<host>-<pid>.jsonl` is opened when Harbor or OpenEnv is first imported, so a Python process of
     the wrapped command that never imports them writes nothing."""
     global _STATE
     if _STATE is not None:
@@ -296,7 +297,8 @@ def _open_server_log(st):
         return
     from .spanlog import SpanLog
 
-    log = SpanLog(os.path.join(st.out, "ext"), f"envsrv-{os.getpid()}")
+    # the host too: servers on several hosts share one OUT, and two of them can have the same pid
+    log = SpanLog(os.path.join(st.out, "ext"), f"envsrv-{socket.gethostname()}-{os.getpid()}")
     T._activate(log)
     auto.install(("threads", "waits", "lag", "sandbox"))
     caps = {}
@@ -376,6 +378,9 @@ def _server_stacks(st, log, stop):
             elif st.t_trial0 is not None and time.time() >= st.t_trial0 + fixed[0] and not _trainer_samples(out):
                 how = "fixed"
         if how is None:
+            why = ("the trainer's py-spy window did not come while this server ran" if _trainer_samples(out) else
+                   "the server stopped before its fixed py-spy window")  # fmt: skip
+            log.rec("srvstk", t=time.time(), on=False, why=why)
             return
         name = f"flame_{log.lane}.txt"
         path = os.path.join(out, "ext", name)
@@ -398,7 +403,10 @@ def _server_stacks(st, log, stop):
         t1 = time.time()
         why = None
         if not os.path.exists(path) or not os.path.getsize(path):
-            tail = open(path + ".log", errors="replace").read().strip().splitlines()[-1:] if os.path.exists(path + ".log") else []
+            tail = []
+            if os.path.exists(path + ".log"):
+                with open(path + ".log", errors="replace") as f:
+                    tail = f.read().strip().splitlines()[-1:]
             why = ("py-spy: " + tail[0][:160]) if tail else f"py-spy wrote nothing (rc={p.returncode})"
         log.rec("srvstk", t=t1, how=how, t0=t0, t1=t1, rate=SRV_PYSPY_RATE, rc=p.returncode, file=None if why else name, why=why)
     except Exception as e:  # noqa: BLE001
