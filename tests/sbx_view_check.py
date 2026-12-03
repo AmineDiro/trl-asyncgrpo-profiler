@@ -142,16 +142,62 @@ try:
             ro = args.ro if args.ro is not None else page.evaluate("""() => { const C = R.sbx.C; if (!C) return R.sbx.ros[0].id;
                 const n = new Map(); C.ro.forEach((r) => n.set(r, (n.get(r) || 0) + 1)); return [...n.entries()].sort((a, b) => b[1] - a[1])[0][0]; }""")
             page.locator(f'#d-pane tr[data-ro="{ro}"]').click(); page.wait_for_timeout(600)
+            need(page.locator("#sbwd").count() == 1 and not page.evaluate("document.querySelector('#sbwd').open"), "the process and host-call waterfall is folded away under 'Processes and host calls' by default")
+            # ---- the headline split and the turn track, above everything else
+            order = page.evaluate("[...document.querySelectorAll('#d-pane .sbx > *')].map((e) => e.id || e.className).join(' ')")
+            need(order.find("sbx-split") < order.find("sbt") < order.find("sbd") < order.find("sbturns") < order.find("sbwd"), f"the rollout reads split, track, detail, turns, then the folded waterfall ({order[:160]})")
+            tk = page.evaluate("""(() => { const T = SBV.track, r = SBV.cur, C = R.sbx.C; if (!T) return null;
+                const part = (k) => { const e = document.querySelector(`.sbx-split [data-part="${k}"]`); return e ? +e.dataset.s : null; };
+                // the model part, again from the bundle: the union of the rollout's model calls inside the agent run
+                const iv = []; for (let q = 0; q + 1 < r.gen.length; q += 2) iv.push([Math.max(T.w0, r.gen[q]), Math.min(T.w1, r.gen[q + 1])]);
+                const run = T.run, top = run != null ? (R.sbx.kids.get(run) || []).length : null;
+                return {win: part('win'), model: part('model'), tools: part('tools'), own: part('own'), modelRaw: sbLen(sbUnion(iv)),
+                  nModel: T.items.filter((i) => i.kind === 'model').length, nCmd: T.items.filter((i) => i.kind === 'cmd').length, gen: r.gen.length / 2, top,
+                  segs: document.querySelectorAll('#sbt g.ts').length, seq: T.seq.length,
+                  bar: [...document.querySelectorAll('.sbx-agb i')].reduce((s, i) => s + +i.dataset.s, 0)}; })()""")
+            print("track", tk)
+            if tk is None:
+                need(not args.min_cmds, "the rollout has a turn track")
+            else:
+                parts = tk["model"] + (tk["tools"] or 0) + tk["own"]
+                need(abs(parts - tk["win"]) < 1e-6 and abs(tk["bar"] - tk["win"]) < 1e-6, f"the headline split's parts sum to the agent run: {tk['model']:.4f} + {tk['tools']} + {tk['own']:.4f} = {parts:.4f} of {tk['win']:.4f} (bar {tk['bar']:.4f})")
+                need(abs(tk["model"] - tk["modelRaw"]) < 1e-6, f"the model part is the union of the rollout's model calls ({tk['model']:.4f} vs {tk['modelRaw']:.4f})")
+                need(tk["nModel"] == tk["gen"], f"the track has one segment per model call ({tk['nModel']} of {tk['gen']})")
+                if tk["top"] is not None:
+                    need(tk["nCmd"] == tk["top"], f"the track has one segment per top-level command ({tk['nCmd']} of {tk['top']})")
+                need(tk["segs"] == tk["seq"], f"every track item is drawn ({tk['segs']} of {tk['seq']})")
+                need(page.locator("#sbturns tbody tr").count() >= tk["gen"], f"the turn table has a row per model call ({page.locator('#sbturns tbody tr').count()} for {tk['gen']})")
+                # hover and click: a model call, then a top-level command, each opens its detail
+                for kind, want in (("model", "model call · turn"), ("cmd", None)):
+                    i = page.evaluate(f"(() => {{ const it = SBV.track.items.filter((x) => x.kind === '{kind}').sort((a, b) => (b.t1 - b.t0) - (a.t1 - a.t0))[0]; return it ? [it.i, it.name || null] : null; }})()")
+                    if i is None: continue
+                    rect = page.locator(f'#sbt g.ts[data-i="{i[0]}"] rect').first; rect.scroll_into_view_if_needed(); bb = rect.bounding_box()
+                    page.mouse.move(bb["x"] + bb["width"] / 2, bb["y"] + bb["height"] / 2); page.wait_for_timeout(250)
+                    tip = page.locator("#tip").inner_text()
+                    need(("model call · turn" in tip and "tokens" in tip) if kind == "model" else ("tool command: " + i[1] in tip and "exit code" in tip), f"a {kind} segment has a hover card: {tip[:90]!r}")
+                    page.mouse.click(bb["x"] + bb["width"] / 2, bb["y"] + bb["height"] / 2); page.wait_for_timeout(400)
+                    h3 = page.locator("#sbd h3").inner_text()
+                    need(h3.startswith(want or i[1]) and page.evaluate(f"sbTrackSel() && sbTrackSel().i === {i[0]}"), f"a click on a {kind} segment opens its detail ({h3!r})")
+                    if kind == "cmd":
+                        need(page.evaluate("SBV.sel.kind === 'cmd' && SBV.sel.sel.c === SBV.track.items.find((x) => x.i === sbTrackSel().i).c"), "a command's segment selects its waterfall row")
+                # the arrow keys step through the track
+                page.locator("#sbt svg").focus(); a0 = page.evaluate("sbTrackSel().i"); page.keyboard.press("ArrowRight"); page.wait_for_timeout(300)
+                need(page.evaluate("sbTrackSel() && sbTrackSel().i") == a0 + 1 or a0 == tk["seq"] - 1, "→ on the track selects the next segment")
+                page.locator("#sbt").screenshot(path=str(out / f"track{sfx}.png"))
+                page.click('.sbx-zoom button[data-tz="all"]'); page.wait_for_timeout(300)
+                need(page.locator("#sbt g[data-ph]").count() >= 1, "Whole rollout draws the other phases on the track")
+                page.click('.sbx-zoom button[data-tz="agent"]'); page.wait_for_timeout(300)
+            page.evaluate("document.querySelector('#sbwd').open = true"); page.wait_for_timeout(400)
             rows = page.evaluate("""(() => { const a = SBV.allRows; return {id: SBV.cur && SBV.cur.id, svg: !!document.querySelector('#sbw svg'), life: a.filter((x) => x.kind === 'life').length,
                 phase: a.filter((x) => x.kind === 'phase').length, cmd: a.filter((x) => x.kind === 'cmd').length, proc: a.filter((x) => x.kind === 'proc').length,
-                failed: a.filter((x) => x.kind === 'cmd' && x.fail).length, model: a.filter((x) => x.kind === 'model').length, state: a.filter((x) => x.kind === 'state').length,
+                failed: a.filter((x) => x.kind === 'cmd' && x.fail).length, model: a.filter((x) => x.kind === 'model').length,
                 drawn: document.querySelectorAll('#sbw g.wr').length}; })()""")
             print("one rollout", ro, rows)
             need(rows["id"] == ro and rows["svg"] and rows["life"] == 1 and rows["phase"] >= 1, f"One rollout {ro} draws its waterfall with a sandbox row and phase rows")
             need(rows["cmd"] >= args.min_cmds, f"One rollout {ro} has at least {args.min_cmds} command rows ({rows['cmd']})")
             if args.min_cmds:
                 need(rows["proc"] >= 1, f"One rollout {ro} has process rows ({rows['proc']})")
-                need(rows["state"] == 1, "the agent run has its 'what it waits on' row")
+                need(tk is not None and tk["nCmd"] >= 1, "the agent run has its turn track with commands on it")
             if rows["failed"]:
                 need(any(t.startswith("exit ") for t in page.evaluate("[...document.querySelectorAll('#sbw svg text')].map((t) => t.textContent)")), "a failed command shows its exit code in the status column")
             ticks = page.evaluate("[...document.querySelectorAll('#sbw svg text')].map((t) => t.textContent)")
@@ -190,8 +236,6 @@ try:
             # the detail panel of the default selection (the agent run, else the sandbox)
             need(page.locator("#sbd h3").count() == 1, "the detail panel shows the selected row")
             page.locator("#sbd").screenshot(path=str(out / f"detail{sfx}.png"))
-            if args.min_cmds:
-                need(page.locator("#sbturns tbody tr").count() >= 1, "the turn list has a row per model call")
             if args.stacks:
                 notes = page.evaluate("R.sbx.S.sb.map((g, i) => sbStkNote(i))")
                 need(any("stacks:" in n and "samples at 20 Hz" in n for n in notes), "a sampled sandbox's note gives its samples and rate")

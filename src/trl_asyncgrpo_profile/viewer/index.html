@@ -386,7 +386,7 @@ td.pb .p50 { position: absolute; top: 2px; bottom: 2px; border-left: 1px dashed 
 .sbx-dgrid { display: grid; grid-template-columns: minmax(220px, 300px) minmax(0, 1fr); gap: 16px; margin-top: 6px; }
 @media (max-width: 800px) { .sbx-dgrid { grid-template-columns: minmax(0, 1fr); } }
 dl.kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 3px 12px; margin: 0; font-size: 13px; align-content: start; }
-dl.kv dt { color: var(--muted); } dl.kv dd { margin: 0; font-family: var(--font-mono); font-size: 12.5px; overflow-wrap: anywhere; }
+dl.kv dt { color: var(--muted); } dl.kv dd { margin: 0; font-family: var(--font-mono); font-size: 12.5px; overflow-wrap: anywhere; } dl.kv dd .sans { font-family: var(--font-sans); }
 .sbfl { display: block; margin-top: 4px; } .sbfl .fr { cursor: pointer; } .sbfl .fr:hover rect { stroke: var(--ink); stroke-width: 1; }
 .sbfl text { font: 11px var(--font-mono); pointer-events: none; } .sbfl .fi { fill: var(--f-ink); } .sbfl .fp { fill: var(--f-proc-ink); } .sbfl .fw { fill: var(--ink); } .sbfl text:not([class*="f"]) { fill: var(--ink); }
 .sbx-self { table-layout: fixed; margin-top: 8px; } .sbx-self td:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .sbx-self th:nth-child(2) { width: 80px; } .sbx-self th:nth-child(3) { width: 112px; } .sbx td.n { white-space: nowrap; }
@@ -394,6 +394,25 @@ dl.kv dt { color: var(--muted); } dl.kv dd { margin: 0; font-family: var(--font-
 .sbx-cov { margin: 4px 0; padding: 4px 8px; border-left: 3px solid var(--ph-setup); background: var(--soft); border-radius: 3px; }
 .sbx-tog { display: block; margin: 4px 0; } .sbx-tog input { vertical-align: -2px; }
 .sbx-hosts { display: flex; flex-wrap: wrap; gap: 4px 18px; margin-top: 8px; }
+.sbx-split { display: grid; gap: 4px; margin: 8px 0 2px; } .sbx-sum { font-size: 13px; line-height: 1.55; color: var(--ink); margin-bottom: 4px; }
+.sbx-bar { display: flex; height: 30px; border-radius: 5px; overflow: hidden; background: var(--soft); gap: 1px; }
+.sbx-bar i { display: block; min-width: 3px; position: relative; overflow: hidden; }
+.sbx-bar em { font: normal 600 12px/30px var(--font-mono); color: #14181d; padding: 0 6px; white-space: nowrap; position: absolute; left: 0; }
+.sbx-agb { height: 36px; } .sbx-agb em { line-height: 36px; } .sbx-agb i[data-k="model"] em, .sbx-agb i[data-k="tools"] em { color: #fff; }
+.sbx-agb i.hw-own em { color: var(--ink); background: color-mix(in srgb, var(--panel) 85%, transparent); line-height: 22px; top: 7px; left: 4px; padding: 0 5px; border-radius: 3px; }
+.sbx-bar i[data-k="gap"] { min-width: 0; } .sbx-bar i[data-k="pre"], .sbx-bar i[data-k="post"], .sbx-bar i[data-k="gap"] { background: color-mix(in srgb, var(--muted) 22%, var(--soft)); }
+.sbx-bar i[data-k="pre"] em, .sbx-bar i[data-k="post"] em, .sbx-bar i[data-k="wait"] em { color: var(--ink); }
+.sbx-con { display: block; width: 100%; height: 16px; } .sbx-con polygon { fill: var(--ph-agent); opacity: .25; }
+.trkwrap { position: relative; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+.trk { outline: none; } .trk:focus-visible { outline: 2px solid var(--k-cmd); outline-offset: 2px; border-radius: 6px; }
+.trk .tlane { fill: var(--soft); } .trk .ts { cursor: pointer; } .trk .ts:hover > rect:first-child { filter: brightness(1.15); }
+.trk .tsel { fill: none; stroke: var(--ink); stroke-width: 2; } .trk .tick { stroke: var(--muted); opacity: .6; } .trk .wedge { stroke: var(--ink); stroke-width: 1.5; }
+.trk .tm { fill: var(--k-model); font-weight: 600; } .trk .tc { fill: var(--k-cmd); } .trk text[data-i] { cursor: pointer; } .trk .s115 { font-size: 11.5px; } .trk .phl { fill: #14181d; }
+.sbx-turns tbody tr { cursor: pointer; } .sbx-turns tbody tr:hover td { background: var(--soft); } .sbx-turns tr.sel td { background: var(--sel-bg); }
+.sbx-turns td { vertical-align: top; } .sbx-turns tfoot td { font-family: var(--font-mono); font-weight: 600; border-bottom: 0; }
+.tchip { display: inline-block; padding: 0 6px; margin: 1px 2px 1px 0; border: 1px solid var(--line); border-left: 3px solid var(--k-cmd); border-radius: 4px; color: var(--ink); text-decoration: none; font-size: 12px; white-space: nowrap; }
+.tchip.fl { border-left-color: var(--fail); } .tchip.sel { background: var(--sel-bg); border-color: var(--ink); } .tchip:hover { background: var(--soft); }
+.sbx-detail[data-k="model1"] { border-left-color: var(--k-model); } .sbx-detail[data-k="own"] { border-left-color: var(--k-own); }
 </style>
 </head>
 <body>
