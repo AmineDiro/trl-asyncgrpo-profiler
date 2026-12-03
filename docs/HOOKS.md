@@ -138,7 +138,7 @@ Without `agprof exec`, everything else still works and the vLLM flames show "not
 | (always) | on | the loop hooks on `generate_one`, `generate_one_turn`, `_post`, `_execute_tool_calls` | per rollout: wall time, time inside generation requests, and the gaps before the first request, between requests and after the last one; one record per stock tool call |
 | `threads` | on | `asyncio.base_events.BaseEventLoop.run_in_executor` (so also `asyncio.to_thread`) | one tool record per call: `module.qualname` of the function (looking through `functools.partial` and `Context.run`), time queued for a worker thread, time running (it ends in the worker, so a busy event loop does not stretch it), the exception's type on failure. An executor that is not a `ThreadPoolExecutor` (a process pool) gets the function unchanged and one record from submit to done, with no queued/running split. |
 | `waits` | on | `asyncio.Semaphore.__init__/acquire/release`, `asyncio.Lock.__init__/acquire`, `asyncio.Condition.wait`, `asyncio.Queue.get/put` | a `wait` record for each wait of 5 ms or more inside a rollout: what was waited on, where it was created (`file:line`), its initial permits, the number of waiters. Each task's held permits are tracked: a thread call started while holding permits gets that semaphore as its `pool`, the number held as `slots`, and the wait for those permits as its waiting time. The semaphore's initial value becomes the pool size. |
-| `lag` | on | a heartbeat task started in `setup()` | a `lag` record each time the event loop wakes a task that sleeps 0.1 s more than 50 ms late, covering the time the loop was blocked by code that did not yield |
+| `lag` | on | a heartbeat task started in `setup()`, and its watchdog thread | a `lag` record each time the event loop wakes a task that sleeps 0.1 s more than 50 ms late, covering the time the loop was blocked by code that did not yield; and a `stall` record for the same stall with the loop thread's stacks, the running task and how the thread spent the stall ([Event-loop stalls](#event-loop-stalls)) |
 | `http` | off | `aiohttp.ClientSession._request`, `httpx.AsyncClient.send` (if httpx is already imported when the loop is built) | one tool record per request to a host other than the vLLM server, named `http METHOD host:port`; the path, with ids replaced by `{id}`, and the status are attributes. With aiohttp the record ends when the response headers arrive. |
 | `subprocess` | off | `asyncio.create_subprocess_exec/shell` (the attributes of the `asyncio` package) | one tool record per subprocess, from just before it is started until it exits, with its return code |
 | `tasks` | off | a sampler task started in `setup()` (Python 3.12 or newer: it reads `Task.get_context`) | one `tasks` record a second: for every asyncio task that belongs to a running rollout, `generating` when it is inside a generation request, else the innermost frame of its coroutine chain that is not library code (standard library, installed packages), as `Board.idle (team.py:207)`. It sees what no patch can: a task parked on a future, an event, a sleep, or the result of another task. It sees nothing shorter than its period and nothing that runs without awaiting. |
@@ -184,7 +184,7 @@ Cost per call: `tests/test_auto.py::test_overhead_per_call` prints it. On a CPU 
 - A C extension or any synchronous code that blocks the event loop without a thread has no record of its own. It shows as loop lag on the timeline and as frames in the rollout worker's CPU stacks.
 - Sync HTTP clients (`requests`, `httpx.Client`), `subprocess.run`, and `asyncio.subprocess.create_subprocess_*` called through the submodule.
 - Details only the code knows: which database, the query text, rows returned. Add them with `tool_span`.
-- An event loop that is not asyncio's own (uvloop): `run_in_executor` cannot be patched there. Not tested.
+- An event loop that is not asyncio's own (uvloop): `run_in_executor` cannot be patched there. Not tested. The `lag` heartbeat and its stall records work on uvloop (tests/test_stalls.py).
 
 A thread-pool call that holds no semaphore permit gets its executor as its pool, named `thread pool <thread name prefix> (<max_workers> threads)`, so each executor is a pool of its own. Not done: TRL's own tool pool (stock tool calls are recorded by the tool wrapper, which does not name the pool). The task sampler writes counts per place and one wait per stretch a task stayed parked at one place, with its rollout and task index.
 
@@ -200,3 +200,23 @@ The hooks reach into private names, so they will break. The design makes that vi
 ### What would make this stable (later, in TRL)
 
 Not part of this library. Listed so the dependency is known. The rollout loop already reports `rollout/backpressure_s` and `rollout/score_block_s` through `_push_metrics`; if the gauges the loop keeps for its own gate (`_concurrency`, `_rollouts_unqueued`, `_produced_tokens`, the token allowance) were reported the same way, the gauge thread would need no private attribute. Request timing uses `generate_one_turn`, which is already a documented override point.
+
+## Event-loop stalls
+
+The `lag` heartbeat runs a watchdog thread per event loop (`capture/stalls.py`), in the rollout worker and in each OpenEnv server. Before each 0.1 s sleep the heartbeat tells the watchdog when it should wake. The watchdog sleeps until then and reads the loop thread's `/proc/self/task/<tid>/schedstat` (ns on CPU, ns runnable but waiting for a core) and the process's CPU time. If the heartbeat is still asleep 50 ms later, the loop is stalled: every 20 ms until the heartbeat wakes, the watchdog takes the loop thread's Python stack (`sys._current_frames()`) and the loop's running task (asyncio's own table of current tasks, which uvloop fills too). The heartbeat reads the counters again when it wakes. One `stall` record per stall:
+
+| field | what |
+|---|---|
+| `t0`, `t1` | the stall, as in its `lag` record |
+| `loop` | `asyncio` or `uvloop` |
+| `win`, `cpu`, `rq` | the window the counters cover, and the loop thread's seconds on a CPU and waiting for a core in it; the rest of `win` is off CPU (sleep, blocking I/O, the GIL or a lock) |
+| `oth` | CPU seconds the process's other threads used in the window |
+| `busy` | [thread name, seconds on CPU] of the busiest other thread, from the first sample to the end |
+| `n`, `stacks` | samples, and [stack, b, f, samples] per distinct stack: frames `name (path:line)` root to leaf, `;`-separated; `b` how many outer frames are the loop's own (the frames the heartbeat runs under), so the running callback is the rest; `f` the index of the callback's innermost frame outside the standard library and this package (-1: none) |
+| `tasks` | [label, samples]: the running task's name and its coroutine chain, outermost first (`Task-12: Trial.run > Env.exec`), or `no task` for a plain callback |
+
+Nothing in the loop is patched, so the same code works on asyncio and uvloop. asyncio's debug mode (`loop.slow_callback_duration`) names a slow handle only after it returns, captures a stack on every handle and future it creates, and uvloop's handles cannot be wrapped from Python, so it is not used.
+
+Limits. The watchdog needs the GIL. While C code holds the GIL (in the loop thread or in another thread), it samples only once the GIL is let go, and a stall it never got to run in has `n` 0 and its window starts at the heartbeat's sleep instead of the stall's start (so `win` also covers up to 0.1 s before the stall). A GIL held by another thread shows as the loop thread off CPU with `oth` near the stall's length. Without schedstat (not Linux), `win`, `cpu` and `rq` are missing.
+
+Cost, from `tests/test_stalls.py::test_overhead_with_no_stall` on a hopper-cpu node (Python 3.12.12): on an idle loop the watchdog thread uses about 1 ms of CPU a second (0.1 % of a core), and the loop thread about 1.4 ms a second with the heartbeat included. A loop running 40 µs CPU-bound callbacks ran 13,306 of them a second without the heartbeat and 13,107 with it and its watchdog (-1.5 %; -0.6 % on Python 3.10). During a stall the watchdog's samples take the GIL from the loop thread for well under a millisecond each, 50 times a second.

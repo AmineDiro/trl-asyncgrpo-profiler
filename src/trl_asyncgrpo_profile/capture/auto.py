@@ -13,7 +13,8 @@ While a capture is active these are patched in the rollout child (and only there
   call started while holding permits is attributed to that semaphore as its pool (`pool`, `slots`), and the wait for
   those permits counts as the call's waiting time.
 - `lag`: a heartbeat task writes a `lag` record each time the event loop wakes it late (in an OpenEnv server also an
-  `lcpu` record a second: the CPU time of the loop's thread).
+  `lcpu` record a second: the CPU time of the loop's thread), and its watchdog thread a `stall` record with the loop
+  thread's stacks, the running task and the thread's CPU / run delay during the stall (capture/stalls.py).
 - `http` (opt-in): `aiohttp.ClientSession._request` and `httpx.AsyncClient.send`, one record per request to a host
   other than the vLLM server.
 - `subprocess` (opt-in): `asyncio.create_subprocess_exec/shell`, one record per subprocess, until it exits.
@@ -755,26 +756,42 @@ def wrap_loop_objects(loop):
 async def heartbeat(period=0.1, cpu_every=None):
     """How late the event loop wakes a sleeping task: time the loop was blocked by code that did not yield. Each late
     wake-up is written as a `lag` record covering the time the loop was blocked. `cpu_every` (seconds): also an `lcpu`
-    record that often, the CPU time the loop's thread used (`cpu`) between `t0` and `t1`."""
+    record that often, the CPU time the loop's thread used (`cpu`) between `t0` and `t1`. A watchdog thread writes one
+    `stall` record per late wake-up with the loop thread's stacks and CPU split during it (capture/stalls.py)."""
+    from . import stalls
+
     st = _STATE
     c0, w0 = time.thread_time(), time.time()
-    while _STATE is st and st is not None:
-        t = time.perf_counter()
-        await asyncio.sleep(period)
-        try:
-            lag = time.perf_counter() - t - period
-            if lag > st.lag_max:
-                st.lag_max = lag
-            log = T._LOG
-            if lag >= LAG_THRESHOLD_S and log is not None:
-                now = time.time()
-                log.rec("lag", t0=now - lag, t1=now)
-            if cpu_every is not None and log is not None and time.time() - w0 >= cpu_every:
-                c1, w1 = time.thread_time(), time.time()
-                log.rec("lcpu", t0=w0, t1=w1, cpu=round(c1 - c0, 4))
-                c0, w0 = c1, w1
-        except Exception:
-            _err(st)
+
+    def write(rec):
+        log = T._LOG
+        if log is not None and _STATE is st:
+            log.rec("stall", **rec)
+
+    watch = stalls.Watch(asyncio.get_running_loop(), period, LAG_THRESHOLD_S, write)
+    try:
+        while _STATE is st and st is not None:
+            t = time.perf_counter()
+            watch.arm(t + period)
+            await asyncio.sleep(period)
+            try:
+                now = time.perf_counter()
+                lag = now - t - period
+                if lag > st.lag_max:
+                    st.lag_max = lag
+                log = T._LOG
+                if lag >= LAG_THRESHOLD_S and log is not None:
+                    wall = time.time()
+                    log.rec("lag", t0=wall - lag, t1=wall)
+                    watch.woke(wall - lag, wall)
+                if cpu_every is not None and log is not None and time.time() - w0 >= cpu_every:
+                    c1, w1 = time.thread_time(), time.time()
+                    log.rec("lcpu", t0=w0, t1=w1, cpu=round(c1 - c0, 4))
+                    c0, w0 = c1, w1
+            except Exception:
+                _err(st)
+    finally:
+        watch.stop()
 
 
 # ------------------------------------------------------------------------------------------- task sampler

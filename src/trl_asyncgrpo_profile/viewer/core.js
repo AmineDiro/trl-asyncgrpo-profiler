@@ -114,6 +114,7 @@ function prep(run) {
   prepTools();
   prepSandbox();
   prepSrv();
+  R.loopStalls = prepStalls(R.loop_stalls);
   // requests carry no engine index when they go through one endpoint: split them evenly over the engines
   R.noServer = R.vllms.length > 1 && R.reqs.every((r) => r[3] == null);
   // /health probes -> "a request sent at this tick waited this long", on the sample grid

@@ -68,7 +68,8 @@ kernels.json              GPU kernel view
 extra/<key>.json          other parts of the run, e.g. extra/health_probes.json, extra/tools.json, extra/rollouts.json,
                           extra/waits.json (waits grouped by what was waited on), extra/http_errors.json,
                           extra/task_waits.json, extra/task_samples.json (columns of each: docs/TOOLS.md, "In the bundle"),
-                          extra/sandboxes.json, extra/sbcmds.json, extra/sbprocs.json, extra/sbstacks.json (docs/SANDBOX.md, "In the bundle")
+                          extra/sandboxes.json, extra/sbcmds.json, extra/sbprocs.json, extra/sbstacks.json (docs/SANDBOX.md, "In the bundle"),
+                          extra/loop_stalls.json (the rollout worker's event-loop stalls with stacks: build/stalls.py)
 findings.json             optional, hand-written findings (a findings.json in the capture dir is picked up by the build)
 ```
 

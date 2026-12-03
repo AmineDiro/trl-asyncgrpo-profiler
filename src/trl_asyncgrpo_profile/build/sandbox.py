@@ -32,10 +32,12 @@ import json
 import os
 import re
 
+from .stalls import build_stalls
+
 
 PHASES = ("session", "start", "setup", "agent", "download", "grade", "teardown", "exec")
 SANDBOX_KINDS = ("sbx0", "sbx", "tev", "trial", "ext", "preq", "sbsrv", "auto", "sbkit", "icmd", "iproc", "ires", "sbpull", "istk", "sbstk",
-                 "lag", "lcpu", "srvstk")
+                 "lag", "lcpu", "srvstk", "stall")
 LEVEL_WHY = {"no kit": "in-box kit not installed"}
 # Backends whose sandbox runs on another machine, so its clock is not the host's. Any other backend (Apptainer,
 # Podman, Docker, a local box) shares the host kernel's clock unless its pull brackets say otherwise.
@@ -214,7 +216,7 @@ class Model:
         self.limits = []
         self.names = server_names(name for name, _ in files[1:])
         # OpenEnv servers, in file order: (file name, {"lag": [...], "lcpu": [...], "srvstk": [...], "t": stamps on the host clock})
-        self.servers = [(name, {**{k: [r for r in recs if r["k"] == k] for k in ("lag", "lcpu", "srvstk", "sbsrv")},
+        self.servers = [(name, {**{k: [r for r in recs if r["k"] == k] for k in ("lag", "lcpu", "srvstk", "sbsrv", "stall")},
                                 "t": [r[k] for r in recs if r["k"] not in INNER for k in ("t", "t0", "t1") if isinstance(r.get(k), (int, float))],
                                 "n": collections.Counter(r["k"] for r in recs)})
                         for name, recs in files[1:] if name.startswith("envsrv-")]  # fmt: skip
@@ -485,7 +487,8 @@ def build_envsrv(m, T0, END):
                "span_s": round(span[1] - span[0], 3) if span else 0.0, "lag_n": len(lag), "lag_s": round(sum(durs), 3),
                "lag_max_s": round(max(durs), 3) if durs else None,
                "cpu_share": round(sum(c for _, _, c in cpu) / sum(b - a for a, b, _ in cpu), 3) if cpu else None,
-               "trials": R["n"]["trial"], "sandboxes": R["n"]["sbx0"], "model_calls": R["n"]["preq"], "stacks": None}  # fmt: skip
+               "trials": R["n"]["trial"], "sandboxes": R["n"]["sbx0"], "model_calls": R["n"]["preq"], "stacks": None,
+               "stalls": build_stalls(R["stall"], T0, END)}  # fmt: skip
         done = next((r for r in reversed(R["srvstk"]) if "t1" in r or r.get("on") is False), None)
         began = next((r for r in R["srvstk"] if r.get("on") is True and isinstance(r.get("t"), (int, float))), None)
         flame = os.path.join(m.raw, "ext", f"flame_{name}.txt")

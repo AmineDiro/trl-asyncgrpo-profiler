@@ -226,10 +226,27 @@ SRV_STACKS = [  # the OpenEnv server's loop thread: idle in the selector, a bloc
 ]  # fmt: skip
 
 
+LOOP_BASE = "_run_module_as_main (runpy.py:198);run (asyncio/runners.py:194);run_forever (asyncio/base_events.py:641);_run_once (asyncio/base_events.py:1987);_run (asyncio/events.py:88)"
+
+
+def stalls_of(t0s, d, stacks, task):
+    """`stall` records (capture/stalls.py) at t0s, of d seconds, sampled as `stacks` [(callback frames, blocking frame index in
+    them or -1, samples)]: on CPU 80%, waiting for a core 15%."""
+    nb = LOOP_BASE.count(";") + 1
+    return [{"k": "stall", "t0": t, "t1": t + d, "loop": "asyncio", "n": sum(c for _, _, c in stacks), "win": d, "cpu": 0.8 * d, "rq": 0.15 * d,
+             "oth": 0.02 * d, "stacks": [[LOOP_BASE + ";" + cb, nb, nb + f if f >= 0 else -1, c] for cb, f, c in stacks],
+             "tasks": [[task, sum(c for _, _, c in stacks)]], "busy": ["ThreadPoolExecutor-0_0", 0.01]} for t in t0s]  # fmt: skip
+
+
 def server_loop(name="envsrv-100"):
     """The OpenEnv server's own records: loop stalls, loop-thread CPU, its py-spy run; and its flame file's text."""
     recs = [{"k": "lag", "t0": T + 0.5 + 1.5 * i, "t1": T + 0.58 + 1.5 * i} for i in range(40)]
     recs.append({"k": "lag", "t0": T + 13.0, "t1": T + 14.2})
+    # the stalls' stacks: the long one in a tar extraction, the short ones in json
+    recs += stalls_of([T + 13.0], 1.2, [("Trial.run (harbor/trial/trial.py:420);_untar (harbor/environments/base.py:77)", 1, 45),
+                                        ("Trial.run (harbor/trial/trial.py:420);dumps (json/__init__.py:231)", 0, 12)], "Task-12: Trial.run")
+    recs += stalls_of([T + 0.5 + 1.5 * i for i in range(40)], 0.08, [("Session.step (openenv/core/env_server/http_server.py:301);dumps (json/__init__.py:231)", 0, 3)],
+                      "Task-40: Session.step")  # fmt: skip
     recs += [{"k": "lcpu", "t0": T + i, "t1": T + i + 1, "cpu": 0.9 if 12 <= i < 15 else 0.4} for i in range(60)]
     recs += [{"k": "srvstk", "t": T + 20, "on": True, "how": "fixed", "rate": 100},
              {"k": "srvstk", "t": T + 50, "how": "fixed", "t0": T + 20, "t1": T + 50, "rate": 100, "rc": 0, "file": f"flame_{name}.txt", "why": None}]  # fmt: skip
@@ -305,6 +322,10 @@ def write(path, ext_only=False, servers=1, hosts=False):
                    "g": i // 2, "turn": -1, "sub": 0, "a": {"src": "sandbox", "phase": "session", **({"error": "transport"} if lost else {})}})  # fmt: skip
         ro.append({"k": "ext", "ro": i, "trial": None if lost else trials[i], "cap": None if lost else caps[i], "ok": not lost,
                    "err": "transport" if lost else None, "t0": t0 + 0.1, "t1": t1 - 0.05})  # fmt: skip
+    # the rollout worker's loop: three stalls in a reward function
+    ro += [{"k": "lag", "t0": T + 20 + 5 * i, "t1": T + 20.3 + 5 * i} for i in range(3)]
+    ro += stalls_of([T + 20 + 5 * i for i in range(3)], 0.3, [("generate_one (trl/experimental/async_grpo/loop.py:512);score (reward.py:12)", 1, 14)],
+                    "Task-7: AsyncRolloutLoop.generate_one")
     with open(os.path.join(path, "rollout.jsonl"), "w") as f:
         f.write("\n".join(json.dumps(r) for r in ro) + "\n")
     # trainer rank 0: seven steps of 10 s

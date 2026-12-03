@@ -106,7 +106,7 @@ Every lane shares one time axis. The strip at the top is the whole run with the 
 
 **queue depth.** Samples waiting in the queue between the rollout worker and trainer rank 0.
 
-**TRL rollout worker event loop.** The moments the rollout worker's asyncio loop was blocked by code that did not yield, darker the longer (1 s and more is full).
+**TRL rollout worker event loop.** The moments the rollout worker's asyncio loop was blocked by code that did not yield, darker the longer (1 s and more is full). The rollout worker's **Event loop** tab in the drilldown lists the stalls with the loop thread's stacks during each one, its split into on CPU, waiting for a core and off CPU, and the blocked time by function.
 
 **OpenEnv server event loop.** With the OpenEnv server (`openenv harbor serve`, the process that runs the Harbor sandboxes and the capture proxy) under `agprof exec --out`: the moments its one event loop was blocked, darker the longer, and a line for the CPU of the loop's thread. With several servers it is one summary row that a click opens into one row per server. A click on a server's row opens its view in the drilldown, with its stalls and CPU stacks. See docs/SANDBOX.md, "The OpenEnv server".
 

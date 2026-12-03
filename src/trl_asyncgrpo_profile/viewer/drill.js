@@ -159,6 +159,7 @@ function renderDrill(force) {
     title = "Rollout worker"; desc = R.trainers.length || R.vllms.length || R.lanes.rollout ? "Spawned child process running an asyncio loop: sends prompts to vLLM, gathers groups, computes rewards and advantages, drops stale samples, pushes to the queue." : `No trainer, rollout worker or vLLM in this capture (an OpenEnv server profiled on its own): its rollouts and model calls are under Tools${R.sbx ? ", its sandboxes under Sandboxes" : ""}.`;
     T("req", "Requests", (p) => paneRequests(p, null));
     if (R.tl) T("tools", "Tools", paneTools);
+    if (R.loopStalls) T("loop", "Event loop", (p) => paneStalls(p, R.loopStalls, "rollout"));
     T("wall", "Wall-time flame", (p) => paneWall(p, id));
     for (const k of flameKeys(id)) T("cpu:" + k, /native/.test(k) ? "CPU stacks (native frames)" : "CPU stacks", (p) => paneCpu(p, k));
     T("res", "Resources", (p) => paneResources(p, id));

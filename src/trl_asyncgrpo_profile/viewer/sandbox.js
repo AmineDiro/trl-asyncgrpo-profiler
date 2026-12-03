@@ -1193,6 +1193,7 @@ function prepSrv() {
     lag_max_s: n(s.lag_max_s), cpu_share: n(s.cpu_share), trials: n(s.trials) || 0, sandboxes: n(s.sandboxes) || 0, model_calls: n(s.model_calls) || 0,
     name: typeof s.name === "string" ? s.name : "", host: n(s.host), pid: n(s.pid), dmax: nums(s.lag, 2).reduce((m, x) => Math.max(m, x[1]), 0),
     caps: { envs: n(s.caps?.MAX_CONCURRENT_ENVS), starts: n(s.caps?.OPENENV_HARBOR_MAX_SANDBOX_STARTS) },
+    stalls: prepStalls(s.stalls),
     stacks: s.stacks && typeof s.stacks === "object" ? { how: s.stacks.how, why: s.stacks.why, samples: n(s.stacks.samples), busy: n(s.stacks.busy), window: nums([s.stacks.window], 2)[0] || [0, 0] } : null,
   }));
   // the summary row of several servers: every server's stalls, each tagged with its server, and no CPU line
@@ -1300,7 +1301,8 @@ function paneSrvLoop(p, s) {
   p.innerHTML = `<div class="small">${srvLine(s)}</div>
   <p class="small">In the window (${fmtS(S.w0)} → ${fmtS(S.w1)}): blocked <b class="mono">${fmtS(w.tot)}</b> over ${fmtI(w.n)} stalls (${pct(w.tot / Math.max(1e-9, S.w1 - S.w0))}), longest <b class="mono">${fmtS(w.mx)}</b>${w.cpu != null ? `; thread on CPU <b class="mono">${pct(w.cpu)}</b>` : ""}.</p>
   <p class="small">${st?.samples ? `CPU stacks: py-spy on the server's own process at ${esc(F?.rate_hz ?? "?")} Hz, ${st.how === "trainer" ? "over the trainer's py-spy steps" : "over a fixed window (AGPROF_ENVSRV_PYSPY)"}, the event loop's thread only; samples where the loop waited for I/O are the block “event loop idle”.` : st?.why ? `No CPU stacks: ${esc(st.why)}.` : "No CPU stacks: the server did not sample itself (an older capture, or it stopped before its window)."}</p>
-  <h4 style="margin:8px 0 0;font-size:14px">Longest stalls</h4>${top.length ? `<table class="srv-stalls"><tr><th class="n">at</th><th class="n">blocked</th><th></th></tr>${top.map(([t, d]) => `<tr><td class="n mono">${fmtS(t)}</td><td class="n mono">${fmtS(d)}</td><td><button class="lnk srv-at" data-t="${t}" data-d="${d}">show on the timeline</button></td></tr>`).join("")}</table>` : `<p class="small">No stall recorded.</p>`}`;
+  ${s.stalls ? "" : `<h4 style="margin:8px 0 0;font-size:14px">Longest stalls</h4>${top.length ? `<table class="srv-stalls"><tr><th class="n">at</th><th class="n">blocked</th><th></th></tr>${top.map(([t, d]) => `<tr><td class="n mono">${fmtS(t)}</td><td class="n mono">${fmtS(d)}</td><td><button class="lnk srv-at" data-t="${t}" data-d="${d}">show on the timeline</button></td></tr>`).join("")}</table>` : `<p class="small">No stall recorded.</p>`}`}`;
+  if (s.stalls) { const q = document.createElement("div"); p.appendChild(q); paneStalls(q, s.stalls, s.key); }
   srvWire(p);
   $$(".srv-at", p).forEach((b) => (b.onclick = () => { const t = +b.dataset.t, d = +b.dataset.d; zoomTo(t - Math.max(2, 4 * d), t + d + Math.max(2, 4 * d)); }));
 }

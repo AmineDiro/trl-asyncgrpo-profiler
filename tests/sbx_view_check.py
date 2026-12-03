@@ -148,7 +148,31 @@ def envsrv_check(page, sfx):
     need(st["tabs"] == (["Event loop", "CPU stacks"] if args.envsrv_stacks else ["Event loop"]), f"the server view's tabs ({st['tabs']})")
     need("blocked" in st["pane"] and "In the window" in st["pane"] and st["stalls"] >= 1, f"Event loop gives the stalls in the whole capture and in the window, and the longest ones ({st['stalls']} listed)")
     page.locator("#drill").screenshot(path=str(out / f"envsrv-loop{sfx}.png"))
-    page.locator("#d-pane .srv-at").first.click(); page.wait_for_timeout(500)
+    if page.evaluate("!!R.srv[0].stalls"):  # stalls with stacks: by function, the list, one open with its stack
+        page.evaluate("zoomTo(0, 1e6)"); page.wait_for_timeout(400)
+        pane = page.locator("#d-pane").inner_text()
+        need("Blocked time by function" in pane and "_untar (harbor/environments/base.py)" in pane and "Stalls, longest first" in pane,
+             "Event loop gives the blocked time by function and the stalls with their task and frame")
+        page.locator("#d-pane .loop-stalls tr[data-i]").first.click(); page.wait_for_timeout(400)
+        det = page.locator("#d-pane .loop-open").inner_text()
+        need("_untar (harbor/environments/base.py:77)" in det and "Task-12: Trial.run" in det and "on CPU 80%" in det and "45 of 57 samples" in det,
+             f"a click on a stall opens its split, task and stacks ({det[:160]!r})")
+        page.locator("#drill").screenshot(path=str(out / f"envsrv-stall-open{sfx}.png"))
+        page.locator("#d-pane .loop-fns tr[data-fn]").nth(0).click(); page.wait_for_timeout(300)
+        need(page.locator("#d-pane .loop-stalls tr[data-i]").count() == 40, "a click on a function lists only its stalls")
+        page.locator("#d-pane .loop-fns tr[data-fn]").nth(0).click(); page.wait_for_timeout(300)
+        page.locator("#d-pane .loop-stalls tr[data-i]").first.click(); page.wait_for_timeout(300)
+        page.locator("#d-pane .loop-at").first.click(); page.wait_for_timeout(500)
+        if not args.quick:
+            page.evaluate("select('rollout')"); page.wait_for_timeout(300)
+            tabs = page.evaluate("[...document.querySelectorAll('#d-tabs button')].map((b) => b.innerText)")
+            need("Event loop" in tabs, f"the rollout worker has an Event loop tab ({tabs})")
+            page.locator('#d-tabs button[data-k="loop"]').click(); page.wait_for_timeout(300)
+            need("score (reward.py)" in page.locator("#d-pane").inner_text(), "the rollout worker's stalls name their function")
+            page.locator("#drill").screenshot(path=str(out / f"rollout-loop{sfx}.png"))
+            page.evaluate("select('envsrv')"); page.wait_for_timeout(300)
+    else:
+        page.locator("#d-pane .srv-at").first.click(); page.wait_for_timeout(500)
     v = page.evaluate(f"[VIEW[0] <= {t} && {t + d} <= VIEW[1], VIEW[1] - VIEW[0]]")
     need(v[0] and v[1] < 120, f"'show on the timeline' zooms onto the longest stall ({v})")
     if args.envsrv_stacks:
