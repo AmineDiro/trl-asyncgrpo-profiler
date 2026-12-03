@@ -36,7 +36,7 @@ Other ways to give the page runs, which work on any static host:
 1. **Add a file.** Drag `.agprof` files onto the page or use "Add .agprof". They are read in the browser with `File.slice`; nothing is uploaded. They are kept in the browser's private file storage (OPFS) when it allows, so they are still listed after a reload, with a "forget" button; when storage is refused the run still opens and is tagged "this session only".
 2. **A URL.** `?run=<https url of a .agprof>` for a single bundle anywhere that allows CORS (Range is used when the server supports it).
 
-Not built: `?repo=<dataset repo>` with Hub sign-in in the browser. `agprof view --repo` covers dataset repos from the command line.
+Not built: `?repo=<dataset repo>` with Hub sign-in in the browser. `agprof view --repo` covers dataset repos from the command line, downloading them to `~/.cache/agprof` (or `$AGPROF_CACHE`).
 
 ## Loading
 
@@ -54,7 +54,7 @@ How:
 - **Never read the whole file.** The zip directory is read from the last 64 KB. Each entry is then one slice (local) or one Range request (remote). If a server ignores Range, the reader falls back to the whole file. Today the page still asks for every entry of the run it opens, and turns the columns back into the objects the drawing code was written for.
 - **No parsing for tables.** Column entries become typed arrays over the inflated buffer.
 
-Not built yet: drawing from the overview, fetching chunks on zoom, a worker for inflating, a chunk cache ([ROADMAP.md](ROADMAP.md), item 24).
+Not built yet: drawing from the overview and fetching chunks on zoom ([ROADMAP.md](ROADMAP.md), item 24).
 
 ## Robustness
 

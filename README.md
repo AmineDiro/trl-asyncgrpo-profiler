@@ -26,7 +26,7 @@ uvx --from git+https://github.com/AmineDiro/trl-asyncgrpo-profiler agprof view r
 |---|---|---|
 | (none) | nothing, standard library only | `agprof view`, `ls`, `check`, `annotate`, `exec` |
 | `capture` | numpy, psutil, nvidia-ml-py | `profile()` in the training script, `agprof build` |
-| `flames` | py-spy | CPU stacks (`pyspy=Steps(...)`) |
+| `flames` | py-spy | CPU stacks (`--pyspy-steps`, or `pyspy=Steps(...)` in the script) |
 | `hub` | huggingface_hub | `agprof push`, `pull`, `view --repo` |
 | `all` | all of the above | |
 
@@ -42,11 +42,11 @@ agprof exec --out profiles/my-run --pyspy-steps 26:32 --kernel-steps 45:47 -- py
 
 Every transformers `Trainer` the command trains (`AsyncGRPOTrainer` and TRL's other trainers included) has its `train()` run inside `profile(trainer, "profiles/my-run")`. To do it in the script instead, wrap the call yourself: `with profile(trainer, "profiles/my-run", pyspy=Steps(26, 32)): trainer.train()` (`from trl_asyncgrpo_profile import Steps, profile`). On a trainer other than `AsyncGRPOTrainer` the profile has the trainer side only: steps, forward, backward, optimizer, GPU and process lanes, CPU stacks and GPU kernels. There is no rollout worker, queue, vLLM or weight-sync section.
 
-Start vLLM through `agprof exec` to get its CPU stacks. When vLLM runs in a job of its own (another Slurm job, another node), also give it `--out` with the trainer's capture directory (`$OUT` below), as an absolute path on a filesystem both jobs see; without it vLLM's GPU has no lane.
+Start vLLM through `agprof exec` to get its CPU stacks. When vLLM runs in a job of its own (another Slurm job, another node), also give it `--out` with the trainer's capture directory (`profiles/my-run` above, as an absolute path) on a filesystem both jobs see; without it vLLM's GPU has no lane.
 
 ```bash
 agprof exec -- vllm serve deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B --port 8000 ...              # same job as the trainer
-agprof exec --out "$OUT" -- vllm serve deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B --port 8000 ...  # a job of its own
+agprof exec --out /shared/profiles/my-run -- vllm serve deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B --port 8000 ...  # a job of its own
 ```
 
 When training ends you have one file, `profiles/my-run.agprof` (under 1 MB for a 60-step run), next to the capture directory it was built from. [examples/](examples/) has a complete training script and its Slurm job.
@@ -96,7 +96,7 @@ The figures are generated in the viewer's dark theme from a real bundle by `sbat
 |---|---|
 | [docs/GUIDE.md](docs/GUIDE.md) | How to read a profile, section by section, with a glossary |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | What has to be fixed before wider use, what comes next, a map of the code |
-| [docs/DESIGN.md](docs/DESIGN.md) | Goals, the three parts (capture, bundle, viewer), what is measured, milestones |
+| [docs/DESIGN.md](docs/DESIGN.md) | Goals, the three parts (capture, bundle, viewer), what is measured |
 | [docs/SANDBOX_QUICKSTART.md](docs/SANDBOX_QUICKSTART.md) | Sandboxed rollouts, start here: what is profiled, the commands, what the viewer shows |
 | [docs/SANDBOX.md](docs/SANDBOX.md) | Sandboxed rollouts, the reference: setups and backends, records, settings, viewer, costs, limits, privacy |
 | [docs/SANDBOX_CASE_STUDY.md](docs/SANDBOX_CASE_STUDY.md) | One sandbox setup worked through (Harbor on Apptainer, mini-swe-agent): faster sandbox starts, and how the cost of stacks was brought down |

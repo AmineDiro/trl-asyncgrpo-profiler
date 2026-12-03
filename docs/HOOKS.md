@@ -83,7 +83,7 @@ Names as of TRL main at `39a92dee8`. "Private" means the name starts with an und
 | `forward` | wrap `trainer.compute_loss` | no |
 | `backward` | wrap `trainer.accelerator.backward` | no |
 | `clip` | wrap `trainer._clip_grad_norm` | yes |
-| `sync_pause`, `sync_transfer`, `sync_resume` | wrap `pause`, `send_weights`, `resume` on `trainer.weight_transfer`. With adapter-only LoRA sync rank 0 has no `weight_transfer`: these three are off (`off: no weight transfer`) and the `sync` span is the whole sync. | no |
+| `sync_pause`, `sync_transfer`, `sync_resume` | wrap `pause`, `send_weights`, `resume` on `trainer.weight_transfer`. With adapter-only LoRA sync rank 0 has no `weight_transfer`: these three are off (`off: no weight transfer on this rank`) and the `sync` span is the whole sync. | no |
 | `sync`, `sync_gather` | wrap `trainer._sync_weight` and `trainer._streaming_iter` | yes |
 | logged metrics | wrap `trainer.log` | no |
 | GPU kernels | start `torch.profiler` in the `get_batch_samples` wrap of the first step, stop it in `on_step_end` of the last | no |

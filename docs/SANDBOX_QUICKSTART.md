@@ -133,7 +133,7 @@ On a remote machine `agprof view` prints the tunnel to open from your own machin
 - **All rollouts**: where sandbox time goes (one bar: start, agent install, agent run, verifier, stop and the time outside them, per rollout on average), the slowest commands and failed exit codes, and one row per rollout, sortable, with cells at or above p90 shaded. Findings appear when start or install is slow, or when stacks cost shows.
 - **One rollout**: a one-sentence headline that adds up the rollout (start + agent install + agent run + ...), the agent run on one lane (model calls, tool commands, the agent's own time), the run turn by turn, and the waterfall of every host call, command and process. With stacks, a click on any of them shows its flame.
 
-**Drilldown → OpenEnv servers.** One table row per server (sandbox cap, trials, model calls, loop busy share, stalls). A server's view has its stalls, the 12 longest, and its event-loop thread's CPU stacks, with time spent waiting for I/O folded into one "event loop idle" block.
+**Drilldown → OpenEnv servers.** One table row per server (sandbox cap, trials, model calls, loop busy share, stalls). A server's view has every stall (the 12 longest in older captures without stall records) and its event-loop thread's CPU stacks, with time spent waiting for I/O folded into one "event loop idle" block.
 
 Every part of these views is described in [What the viewer shows](SANDBOX.md#what-the-viewer-shows). What each sandbox could be recorded at (full, no-cgroup, host calls only, ...) is in [Levels](SANDBOX.md#levels).
 

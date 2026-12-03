@@ -121,7 +121,7 @@ Every lane shares one time axis. The strip at the top is the whole run with the 
 ### What problems look like here
 
 - **Generation is the limit.** Long red `waiting for data` blocks on r0, queue depth at zero while they last, and the strip under r0 saying *on hold* or *full load*. If it says *on hold* while "rollouts running" is far below its cap, the staleness budget, not vLLM, is limiting throughput: more engines will not help, a larger `max_staleness` or more tokens per step might.
-- **A slow `/pause`.** A long `sync: /pause request` block on r0 with the API reply delay lane dark over the same seconds, while the vLLM lanes keep generating. The request is waiting in the API servers, not in the engine. The usual fix is `VLLM_V1_OUTPUT_PROC_CHUNK_SIZE=1`.
+- **A slow `/pause`.** A long `sync: /pause request` block on r0 with the API reply delay lane dark over the same seconds, while the vLLM lanes keep generating. The request is waiting in the API servers, not in the engine. One fix that worked: `VLLM_V1_OUTPUT_PROC_CHUNK_SIZE=1`.
 - **Stale-drop oscillation.** "rollouts running" swings between its cap and near zero every few steps, the queue fills in bursts, and the steps lane shows large "dropped as stale" counts right after each burst.
 - **A stalled rank.** One trainer lane in `forward` or `backward` much longer than the other for the same step.
 
