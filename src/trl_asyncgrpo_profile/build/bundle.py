@@ -232,21 +232,31 @@ def index_row(run):
         if s["lane"] != "trainer_r0" or s["t1"] < w0 or s["t0"] > w1:
             continue
         by[s["name"]] = by.get(s["name"], 0) + min(s["t1"], w1) - max(s["t0"], w0)
+    # time the trainer is held by the weight sync: its wait on vLLM's /pause with full weights (or a LoRA merged into
+    # them, the same path); with adapter-only LoRA sync, where the pause is one call among the adapter write and the
+    # /v1/load_lora_adapter call, the whole sync
+    sync = "sync" if m.get("weight_sync") == "lora_adapter" else "sync_pause"
     pauses = [s["t1"] - s["t0"] for s in run["spans"]
-              if s["lane"] == "trainer_r0" and s["name"] == "sync_pause" and s["t1"] >= w0 and s["t0"] <= w1]  # fmt: skip
+              if s["lane"] == "trainer_r0" and s["name"] == sync and s["t1"] >= w0 and s["t0"] <= w1]  # fmt: skip
     tok = stale = 0
     for q in run["requests"]:
         if q[2] is not None and w0 <= q[2] <= w1:
             tok += q[5] or 0
             stale += (q[5] or 0) if q[7] == 1 else 0
+    # agents in sandboxes call vLLM through the OpenEnv server's capture proxy, which the rollout worker never sees: the
+    # completion tokens of those calls, from the rollouts they joined
+    proxy = not run["requests"] and bool(run.get("rollouts"))
+    if proxy:
+        for gen, gtok in zip(run["rollouts"]["gen"], run["rollouts"]["gen_tok"]):
+            tok += sum(gtok[2 * i + 1] or 0 for i in range(len(gen) // 2) if w0 <= gen[2 * i + 1] <= w1)
     win = [s for s in steps if s["t1"] >= w0 and s["t0"] <= w1]
     d = [s["t1"] - s["t0"] for s in win]
     row.update({
         "step_mean": round(statistics.mean(d), 2), "step_median": round(statistics.median(d), 2),
         "busy": round((by.get("forward", 0) + by.get("backward", 0) + by.get("optimizer", 0)) / dur, 4),
-        "wait": round(by.get("wait_data", 0) / dur, 4), "pause_wait": round(by.get("sync_pause", 0) / dur, 4),
-        "pause_max": round(max(pauses), 2) if pauses else None,
-        "stale_tok": round(stale / tok, 4) if tok else None, "tok_s": round(tok / dur) if run["requests"] else None,  # agents in sandboxes call vLLM through a proxy the worker never sees
+        "wait": round(by.get("wait_data", 0) / dur, 4), "pause_wait": round(by.get(sync, 0) / dur, 4),
+        "pause_max": round(max(pauses), 2) if pauses else None, "sync": m.get("weight_sync"),
+        "stale_tok": round(stale / tok, 4) if tok and not proxy else None, "tok_s": round(tok / dur) if run["requests"] or proxy else None,
         "samples_min": round(sum(s.get("samples") or 0 for s in win) / dur * 60, 1),
     })  # fmt: skip
     return row

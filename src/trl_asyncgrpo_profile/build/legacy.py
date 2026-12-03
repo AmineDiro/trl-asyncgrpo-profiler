@@ -1013,6 +1013,10 @@ def build_run(RAW, NAME, warmup_steps=5):
                      "transformers": ver.get("transformers"), "nvidia_driver": sampler_status.get("driver")},  # fmt: skip
         "config": config,
         "gpus": gpus_meta,
+        # how the weights reach vLLM. TRL's adapter-only LoRA sync (`_sync_weight_lora`: /pause, adapter files, then
+        # /v1/load_lora_adapter and /resume) has no weight transfer object on rank 0; full weights and a LoRA merged
+        # into them go through it (/pause, NCCL transfer, /resume)
+        "weight_sync": "lora_adapter" if str((cap.get("hooks") or {}).get("sync_pause", "")).startswith("off: no weight transfer") else "full",
         "processes": proc_meta,
         "warmup_steps": WARMUP_STEPS,
         "profiled_steps": sorted(prof_steps),

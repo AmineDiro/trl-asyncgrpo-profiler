@@ -127,7 +127,7 @@ function renderRuns(runs, cur) {
   const cols = [
     ...(runs.some((r) => r.step_mean != null) ? [
     ["step_mean", "Mean step", (v) => fmtS(v), true], ["busy", "Trainer computing", (v) => pct(v), false], ["wait", "Starved for rollouts", (v) => pct(v), true],
-    ["pause_wait", "Stuck in /pause", (v) => pct(v, v < 0.1 ? 1 : 0), true], ["pause_max", "Worst /pause", (v) => fmtS(v), true], ["stale_tok", "Tokens dropped stale", (v) => pct(v), true],
+    ["pause_wait", "Stuck in weight sync", (v) => pct(v, v < 0.1 ? 1 : 0), true], ["pause_max", "Worst weight sync", (v) => fmtS(v), true], ["stale_tok", "Tokens dropped stale", (v) => pct(v), true],
     ["tok_s", "Generated tok/s", (v) => fmtN(v), false], ["samples_min", "Trained samples/min", (v) => fmtN(v), false]] : []),
     ...(runs.some((r) => r.sandboxes != null) ? [["sandboxes", "Sandboxes", fmtI, false], ["rollouts", "Rollouts", fmtI, false], ["commands", "Commands inside", fmtI, false]] : []),
   ];
@@ -143,7 +143,7 @@ function renderRuns(runs, cur) {
   $("#runs-next").onclick = () => { RUNS.page++; renderRuns(runs, cur); };
   $("#runs").innerHTML = `<thead><tr><th>Run</th>${cols.map((c) => `<th>${c[1]}</th>`).join("")}</tr></thead><tbody>` + rows.map((r) =>
     `<tr data-f="${esc(r.file)}" class="${r.file === cur ? "cur" : ""}"><td class="rn"><b>${esc(r.label)}${r.local ? `<span class="tag">${r.kept ? "local" : "local, this session only"}</span><button class="forget" data-n="${esc(r.file.slice(6))}" title="Take this file off the list (and out of the browser's storage)">forget</button>` : ""}${r.tag ? `<span class="tag ${r.tag === "fix" ? "fix" : ""}">${esc(r.tag)}</span>` : ""}</b><span>${esc(r.date)} UTC${r.trl ? ` · trl ${esc(r.trl)}` : ""} · ${r.steps ? `${r.steps} steps in ` : ""}${fmtS(r.wall_s)}</span></td>` +
-    cols.map(([k, , f, bad]) => `<td><div class="mv${bad ? " bad" : ""}"><span>${r[k] == null ? "–" : f(r[k])}</span><i style="width:${r[k] == null ? 0 : Math.max(2, (100 * r[k]) / max[k])}%"></i></div></td>`).join("") + `</tr>`).join("") + `</tbody>`;
+    cols.map(([k, , f, bad]) => `<td><div class="mv${bad ? " bad" : ""}"><span>${r[k] == null ? "–" : f(r[k])}</span><i style="width:${r[k] == null ? 0 : Math.max(2, (100 * r[k]) / max[k])}%"></i></div>${k === "pause_wait" && r.sync === "lora_adapter" ? `<div class="sync" title="adapter-only LoRA sync: the whole sync (adapter files, /v1/load_lora_adapter, pause and resume) counts">LoRA adapter</div>` : ""}</td>`).join("") + `</tr>`).join("") + `</tbody>`;
   $$("#runs .forget").forEach((b) => (b.onclick = (e) => { e.stopPropagation(); forget(b.dataset.n).catch(fail); }));
   $$("#runs tbody tr").forEach((tr) => (tr.onclick = () => { if (tr.dataset.f !== cur) showRun(tr.dataset.f).catch(fail); }));
 }

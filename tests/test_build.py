@@ -245,3 +245,21 @@ def test_a_gpu_both_jobs_see_is_one_gpu_and_one_job_looks_as_before(tmp_path):
     run, _ = build_run(raw, "run")
     assert gpu_lanes(run) == [(None, "trainer", 40), (None, "vllm", 90)]
     assert run["meta"]["hardware"].startswith("1 node, 2 x NVIDIA H100")
+
+
+def test_the_run_table_counts_the_weight_sync_path_the_run_took(tmp_path):
+    # full weights: the trainer's wait on /pause, 0.5 s a step
+    row = bundle.index_row(build_run(write_capture(tmp_path / "full", steps=6), "full")[0])
+    assert (row["sync"], row["pause_max"], row["pause_wait"]) == ("full", 0.5, round(4 * 0.5 / 39, 4))
+    # adapter-only LoRA: no weight transfer on rank 0, so only the whole sync is recorded (2 s a step), and it counts
+    raw = tmp_path / "lora"
+    os.makedirs(raw)
+    recs = [{"k": "pid", "pid": 1, "ppid": 0}]
+    for s in range(1, 7):
+        a = T + s * 10
+        for name, t0, t1 in (("fetch", a, a + 1), ("forward", a + 1, a + 3), ("backward", a + 3, a + 6), ("sync", a + 6.5, a + 8.5), ("step", a, a + 9)):
+            recs.append({"k": "span", "lane": "trainer_r0", "name": name, "t0": t0, "t1": t1, "step": s, "attrs": None})
+    (raw / "trainer_r0.jsonl").write_text("\n".join(json.dumps(r) for r in recs) + "\n")
+    (raw / "capture.json").write_text(json.dumps({"hooks": {"sync": "ok", "sync_pause": "off: no weight transfer on this rank"}}))
+    row = bundle.index_row(build_run(str(raw), "lora")[0])
+    assert (row["sync"], row["pause_max"], row["pause_wait"]) == ("lora_adapter", 2.0, round(4 * 2 / 39, 4))

@@ -62,6 +62,13 @@ def _capture_meta(trainer, cfg, name, vllm_url, status, notes, meta):
         sha_file = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(trl.__file__))), "TRL_SHA")
         if "AGPROF_TRL_VERSION" not in os.environ and os.path.exists(sha_file):
             versions["trl"] = open(sha_file).read().strip()
+        if versions["trl"] == "unknown":  # TRL imported from a checkout on PYTHONPATH, not installed: name its commit
+            try:
+                git = subprocess.run(["git", "-C", os.path.dirname(os.path.abspath(trl.__file__)), "rev-parse", "--short=9", "HEAD"],
+                                     capture_output=True, text=True, timeout=10)  # fmt: skip
+                versions["trl"] = git.stdout.strip() or "unknown"
+            except (OSError, subprocess.SubprocessError):
+                pass
     try:
         from importlib.metadata import version
 
