@@ -11,7 +11,7 @@ const SB_PH_LABEL = { start: "start", setup: "agent install", agent: "agent run"
 const LEVEL_TXT = { full: "everything", "no-cgroup": "commands and processes, no per-sandbox CPU and memory counters (no cgroup of its own)", durations: "commands and processes with true lengths; where they sit in time is a guess",
   host: "host-side calls only: the in-box kit was not installed", open: "still running when the capture ended", partial: "inside records cut", lost: "inside records lost" };
 const LEVEL_ICON = { full: "●", "no-cgroup": "◐", durations: "◌", partial: "◔", lost: "○", host: "▫", open: "◑" };
-const SBV_DEFAULT = () => ({ sub: "all", sort: "wall", desc: true, lvl: null, at: null, all: false, cur: null, rows: null, sel: null, range: null, showSrv: false, fpath: null, pend: null, tz: "agent", wfOpen: false });
+const SBV_DEFAULT = () => ({ sub: "all", sort: "wall", desc: true, lvl: null, at: null, all: false, cur: null, rows: null, sel: null, range: null, showSrv: false, fpath: null, pend: null, tz: "agent", turn: null, trange: null, blocks: null });
 let SBV = SBV_DEFAULT();
 
 function prepSandbox() {
@@ -111,12 +111,12 @@ function sbxShow(sub, scroll = true) {
 // open one rollout's view (from the list, the commands list, the timeline, the Tools tab)
 function sbxOpen(id, cmd) {
   const r = R.sbx?.byRo.get(id); if (!r) return false;
-  SBV.cur = r; SBV.rows = null; SBV.sel = null; SBV.range = null; SBV.fpath = null; SBV.pend = cmd ?? null;
+  SBV.cur = r; SBV.rows = null; SBV.sel = null; SBV.range = null; SBV.fpath = null; SBV.pend = cmd ?? null; SBV.turn = null; SBV.trange = null;
   sbxShow("ro");
   return true;
 }
 // from the timeline's sandboxes lane: the rollouts alive at t
-function sbxAlive(t) { SBV.at = t; SBV.all = false; sbxShow("all"); }
+function sbxAlive(t) { SBV.at = t; SBV.page = 0; sbxShow("all"); }
 function sbxRender() {
   if (!R.sbx || selNode !== "sandboxes") return;
   SBV.w = innerWidth;   // a resize that keeps the width (a taller window) does not redraw
@@ -156,7 +156,9 @@ function sbxAll(el) {
   if (stkWarn) h += `<p class="small sbx-cov"><span class="chip warn">stacks cost</span> ${esc(stkWarn[0].toUpperCase() + stkWarn.slice(1))}. Sample fewer sandboxes (AGPROF_SANDBOX_STACKS=N) or at a lower rate (AGPROF_SANDBOX_STACKS_RATE) when these timings matter.</p>`;
   h += sbxWhere(ros);
   // ---- all rollouts
-  const list = sbxList(), shown = SBV.all ? list : list.slice(0, 200), mx = arrMax(ros.map((r) => r.end - r.base), 1e-9);
+  const list = sbxList(), PAGE = 50, pages = Math.max(1, Math.ceil(list.length / PAGE));
+  SBV.page = Math.min(Math.max(0, SBV.page || 0), pages - 1);
+  const shown = list.slice(SBV.page * PAGE, (SBV.page + 1) * PAGE), mx = arrMax(ros.map((r) => r.end - r.base), 1e-9);
   const step = niceStep(mx, 380), ticks = []; for (let t = 0; t <= mx + 1e-9; t += step) ticks.push(t);
   const p50x = (100 * quant(ros.map((r) => r.t1 - r.base), 0.5)) / mx;
   const cols = [["start", (r) => r.ph.start + r.ph.wait], ["setup", (r) => r.ph.setup], ["agent", (r) => r.ph.agent], ["grade", (r) => r.ph.grade], ["wall", (r) => r.wall], ["cmd", (r) => r.nCmd], ["model", (r) => r.nModel]];
@@ -172,7 +174,7 @@ function sbxAll(el) {
       + `<td${shade("cmd", r.nCmd)}>${r.nCmd ?? "–"}</td><td class="n">${r.nFail == null ? "–" : r.nFail ? `<b class="fl">${r.nFail}</b>` : `<span class="faint">0</span>`}${r.nOpen ? ` <span class="small" data-tip="${r.nOpen} command(s) with no end recorded">+${r.nOpen}?</span>` : ""}</td><td${shade("model", r.nModel)}>${r.nModel}</td></tr>`;
   }
   h += `</tbody><tfoot><tr><td></td><td></td><td class="pb"><div class="pax"><span class="p50l" style="left:${p50x}%">p50 ${fmtS((p50x / 100) * mx)}</span></div></td><td colspan="8"></td></tr></tfoot></table></div>`;
-  if (shown.length < list.length) h += `<button class="sbx-more" style="margin-top:6px">Show all ${list.length} rollouts</button>`;
+  if (pages > 1) h += `<div class="sbx-pager" style="display:flex;gap:8px;align-items:center;margin-top:6px"><button class="sbx-pg" data-p="${SBV.page - 1}" ${SBV.page > 0 ? "" : "disabled"}>‹ previous</button><span class="small">rollouts <b>${SBV.page * PAGE + 1}–${SBV.page * PAGE + shown.length}</b> of ${list.length} · page ${SBV.page + 1} of ${pages}</span><button class="sbx-pg" data-p="${SBV.page + 1}" ${SBV.page < pages - 1 ? "" : "disabled"}>next ›</button></div>`;
   h += `<div class="legend sbx-leg"><b>Phase</b>${SB_PH.map((p) => `<span><i style="background:var(--ph-${p})"></i>${SB_PH_LABEL[p]}</span>`).join("")}${S.start_wait.some((v) => v > 0.01) ? `<span><i class="hw"></i>waiting for a start slot</span>` : ""}<span><i style="background:var(--slow-bg);border:1px solid var(--line)"></i>at or above the run's p90</span><span>${LEVEL_ICON["no-cgroup"]} ◌ ● capture level, hover a chip above</span></div>`;
   h += sbxCommands();
   h += `<details class="sbx-det"><summary>Details: start breakdown, programs, host calls${alive ? ", left running" : ""}</summary>${sbxDetails()}</details>`;
@@ -181,10 +183,10 @@ function sbxAll(el) {
   tipify(el);
   $$("tr[data-ro]", el).forEach((tr) => (tr.onclick = () => sbxOpen(+tr.dataset.ro)));
   $$("tr[data-c]", el).forEach((tr) => (tr.onclick = () => sbxOpen(+tr.dataset.r, +tr.dataset.c)));
-  $$("th.sortable", el).forEach((t) => (t.onclick = () => { if (SBV.sort === t.dataset.s) SBV.desc = !SBV.desc; else { SBV.sort = t.dataset.s; SBV.desc = t.dataset.s !== "id"; } sbxAll(el); }));
-  $$(".sbx-lvlb", el).forEach((b) => (b.onclick = () => { SBV.lvl = SBV.lvl === b.dataset.l ? null : b.dataset.l; sbxAll(el); }));
-  const cl = $(".sbx-clear", el); if (cl) cl.onclick = () => { SBV.lvl = null; SBV.at = null; sbxAll(el); };
-  const mo = $(".sbx-more", el); if (mo) mo.onclick = () => { SBV.all = true; sbxAll(el); };
+  $$("th.sortable", el).forEach((t) => (t.onclick = () => { if (SBV.sort === t.dataset.s) SBV.desc = !SBV.desc; else { SBV.sort = t.dataset.s; SBV.desc = t.dataset.s !== "id"; } SBV.page = 0; sbxAll(el); }));
+  $$(".sbx-lvlb", el).forEach((b) => (b.onclick = () => { SBV.lvl = SBV.lvl === b.dataset.l ? null : b.dataset.l; SBV.page = 0; sbxAll(el); }));
+  const cl = $(".sbx-clear", el); if (cl) cl.onclick = () => { SBV.lvl = null; SBV.at = null; SBV.page = 0; sbxAll(el); };
+  $$(".sbx-pg", el).forEach((b) => (b.onclick = () => { SBV.page = +b.dataset.p; sbxAll(el); }));
   $$("a[data-ro]", el).forEach((a) => (a.onclick = (e) => { e.preventDefault(); sbxOpen(+a.dataset.ro); }));
 }
 function sbxCapNote() {
@@ -349,7 +351,7 @@ function sbRows(r) {
       pr.children.push(mk({ kind: "ticks", label: `${small.length} short host calls`, note: `each under 0.3 s, ${fmtS(sum)} in all`, t0: arrMin(small.map((j) => T.tq[j])), t1: arrMax(small.map((j) => T.t1[j])), dur: sum, ticks: small, failIn: bad, sel: { type: "ticks", js: small } }));
     }
     if (ph === "agent") {
-      if (run != null) { const rr = cmdRow(run, 0); rr.note = "the agent process"; pr.children.push(rr); }
+      if (run != null) { const rr = cmdRow(run, 0); rr.note = "the agent process"; if (rr.children.length > 40) rr.open = false; pr.children.push(rr); }
       if (modelRow) { pr.children.push(modelRow); modelPlaced = true; }
     }
     for (const c of roots) if (phaseOf(C.t0[c], C.t1[c] ?? C.t0[c]) === ph) pr.children.push(cmdRow(c, 0));
@@ -434,31 +436,30 @@ function sbxRollout(el) {
     <div class="sbx-nav"><button class="sbx-back">← All rollouts</button><span class="seg"><button class="sbx-prev" ${pos > 0 ? "" : "disabled"} title="the rollout before this one in the list's order">‹ previous</button><button class="sbx-next" ${pos >= 0 && pos < list.length - 1 ? "" : "disabled"} title="the rollout after this one in the list's order">next ›</button></span>${pos >= 0 ? `<span class="small">${pos + 1} of ${list.length} in the list, sorted by ${SBV.sort}</span>` : ""}<span class="grow"></span><button class="sbx-tl">Show on the timeline</button></div>
     <div class="sbx-head"><h3>Rollout ${r.id} <span class="mono">· ${fmtS(r.wall)}</span></h3>${lvlChip(r.level)}<span class="small">trial ${esc(r.trial || "?")} · sandbox ${r.g} (${esc(S.backend[i] || "?")}) · ${r.nModel} model call${r.nModel === 1 ? "" : "s"} · ${nCmd ?? 0} command${nCmd === 1 ? "" : "s"}${r.nFail ? `, <b class="fl">${r.nFail} exit ≠ 0</b>` : ""}${r.nOpen ? `, ${r.nOpen} with no end` : ""} · starts ${fmtS(r.t0)} into the run${ro.join?.[r.k] === "time" ? " · joined to its trial by time" : ""}${S.clk[i] === "dur" ? ` · <b>positions inside are approximate</b> (durations only)` : ""}</span></div>
     ${sbxSplit(r, T)}
-    <h3 class="sbx-h">What the agent did, turn by turn <span class="small">${T ? `the agent run on one lane: <i class="kd" style="background:var(--k-model)"></i>waiting on the model · <i class="kd" style="background:var(--k-cmd)"></i>a tool command running in the box · <i class="kd hw-own"></i>the agent's own time. Hover a segment for its details, click it for its CPU stacks below; ←/→ step through them.` : ""}</span></h3>
+    <h3 class="sbx-h">The agent run on one lane <span class="small">${T ? `the axis is seconds into the rollout: <i class="kd" style="background:var(--k-model)"></i>waiting on the model · <i class="kd" style="background:var(--k-cmd)"></i>a tool command running in the box · <i class="kd hw-own"></i>the agent's own time. Hover a segment for its details, click it for its CPU stacks below; ←/→ step through them.` : ""}</span></h3>
     ${T ? `<div class="sbx-zoom"><span class="seg"><button data-tz="agent" aria-pressed="${SBV.tz === "agent"}">Agent run</button><button data-tz="all" aria-pressed="${SBV.tz === "all"}">Whole rollout</button></span></div>` : ""}
     <div class="trkwrap" id="sbt"></div>
     ${T ? `<div class="legend sbx-leg"><span><i style="background:var(--k-model)"></i>model call (T3 = turn 3)</span><span><i style="background:var(--k-cmd)"></i>tool command</span><span><i style="background:var(--fail)"></i>exit code ≠ 0</span>${T.items.some((i) => i.kind === "cmd" && i.t1r != null && (i.t1 > i.t1r + 1e-6 || i.tail != null)) ? `<span><i style="background:var(--k-cmd);opacity:.3"></i>end known to one poller tick (bash alone)</span>` : ""}<span><i class="hw-own"></i>agent's own time</span><span>a run of the same command under one label: <b class="mono">echo ×5</b></span></div>` : ""}
     <section id="sbd" class="sbx-detail"></section>
     <div id="sbturns"></div>
-    <details class="sbx-det" id="sbwd" ${SBV.wfOpen ? "open" : ""}><summary>Processes and host calls <span class="small">every phase of the sandbox, the host's calls into it, the commands and processes inside, with CPU and exit codes</span></summary>
+    <div id="sbwd" class="sbx-sec"><h3 class="sbx-h">Processes and host calls <span class="small">the whole rollout, phase by phase: the host's calls into the sandbox, every command and process inside, with CPU and exit codes. The axis is seconds into the rollout.</span></h3>
     ${sbxHostSummary()}
     <div class="sbx-zoom"><span class="seg"><button data-z="all" aria-pressed="${!SBV.range}">Whole rollout</button>${X.ext.get(r.g)?.agent ? `<button data-z="agent">Agent run</button>` : ""}</span><span class="small">${SBV.range ? `showing +${fmtS(SBV.range[0] - r.base)} → +${fmtS(SBV.range[1] - r.base)} · ` : ""}drag across the time track to zoom in, double-click it to reset · click a row for its details and CPU stacks, its ▸ to fold</span></div>
     <div class="wfwrap" id="sbw"></div>
-    <div class="legend sbx-leg" id="sbw-leg"></div></details></div>`;
-  $(".sbx-back", el).onclick = () => sbxShow("all", false);
+    <div class="legend sbx-leg" id="sbw-leg"></div></div></div>`;
+  $(".sbx-back", el).onclick = () => { if (pos >= 0) SBV.page = Math.floor(pos / 50); sbxShow("all", false); };   // back to the page that holds this rollout
   const go = (q) => { if (list[q]) sbxOpen(list[q].id); };
   $(".sbx-prev", el).onclick = () => go(pos - 1);
   $(".sbx-next", el).onclick = () => go(pos + 1);
   $(".sbx-tl", el).onclick = () => { TOOLS.pin = { tq: r.base, t0: r.t0, t1: r.end, ro: r.id }; const pad = Math.max(2, (r.end - r.base) * 0.3); setView(r.base - pad, r.end + pad, true); $("#tlcard").scrollIntoView({ block: "start" }); };
   $$(".sbx-zoom button[data-z]", el).forEach((b) => (b.onclick = () => { const e = X.ext.get(r.g)?.agent; SBV.range = b.dataset.z === "agent" && e ? [e[0] - (e[1] - e[0]) * 0.02, e[1] + (e[1] - e[0]) * 0.02] : null; sbxRollout(el); }));
   $$(".sbx-zoom button[data-tz]", el).forEach((b) => (b.onclick = () => { SBV.tz = b.dataset.tz; $$(".sbx-zoom button[data-tz]", el).forEach((x) => x.setAttribute("aria-pressed", String(x === b))); sbxTrack(); }));
-  $("#sbwd", el).ontoggle = (e) => { SBV.wfOpen = e.target.open; if (SBV.wfOpen) sbxWaterfall(); };
   tipify(el);
   sbFitLabels(el);
   sbxTrack();
   sbxWaterfall();
   sbxDetail();
-  sbxTurnTable();
+  sbxTurns();
 }
 // stacked-bar labels: the long one if it fits, else the short one, else none (the legend under the bar has every value)
 function sbFitLabels(el) {
@@ -502,7 +503,7 @@ function sbxSplit(r, T) {
     if (t.tools != null) parts.push({ k: "tools", l: "tool commands", c: "var(--k-cmd)", v: t.tools });
     if (t.tools != null) parts.push({ k: "startup", l: "agent start-up", hat: "own", v: t.startup }, { k: "own", l: "agent's own time", hat: "own", v: t.between + t.wrapup });
     else parts.push({ k: "rest", l: "no model call (not split)", hat: "own", v: t.own });
-    h += `<div class="sbx-bar sbx-agb">${parts.filter((p) => p.v > 0).map((p) => seg({ ...p, of: "the agent run" }, t.win, [`${p.l} ${fmtS(p.v)}`, `${p.k === "startup" ? "start-up" : p.k === "own" ? "own" : p.k} ${fmtS(p.v)}`, fmtS(p.v)])).join("")}</div>`;
+    h += `<div class="sbx-bar sbx-agb">${parts.filter((p) => p.v > 0).map((p) => seg({ ...p, of: "the agent run" }, t.win, [`${p.l} ${fmtS(p.v)}`, `${p.k === "startup" ? "start-up" : p.k === "own" ? "own time" : p.k} ${fmtS(p.v)}`, fmtS(p.v)])).join("")}</div>`;
     const P = (v) => `<span class="faint">${pct(v / t.win, v / t.win < 0.1 ? 1 : 0)}</span>`;
     h += `<div class="legend sbx-leg"><span><i class="kd" style="background:var(--k-model)"></i>model calls <b class="mono" data-part="model" data-s="${t.model}">${fmtS(t.model)}</b> ${P(t.model)} · ${T.nM} call${T.nM === 1 ? "" : "s"}</span>`
       + (t.tools != null ? `<span><i class="kd" style="background:var(--k-cmd)"></i>tool commands <b class="mono" data-part="tools" data-s="${t.tools}">${fmtS(t.tools)}</b> ${P(t.tools)} · ${T.nT} command${T.nT === 1 ? "" : "s"}${T.nFail ? `, <b class="fl">${T.nFail} exit ≠ 0</b>` : ""}</span>` : "")
@@ -599,15 +600,15 @@ function sbxTrack() {
 function sbTrackSel() { const s = SBV.sel, T = SBV.track; if (!s || !T) return null; if (s.it) return s.it; return s.sel?.type === "cmd" ? T.items.find((i) => i.kind === "cmd" && i.c === s.sel.c) || null : null; }
 function sbTrackTip(it) {
   const r = SBV.cur, T = SBV.track, rel = (t) => `+${fmtS(t - r.base)}`, d = it.t1 - it.t0, inRun = ` <span class="muted">(${fmtS(it.t0 - T.w0)} into the agent run)</span>`;
-  if (it.kind === "model") return `${SW(cssv("--k-model"))}<b>model call · turn ${it.n}</b><br>${fmtS(d)} waiting on the model<br><span class="mono">${rel(it.t0)} → ${rel(it.t1)}</span>${inRun}<br>tokens: ${it.p == null ? "–" : fmtI(it.p)} prompt → ${it.c == null ? "–" : fmtI(it.c)} completion${it.st != null ? `<br>status ${String(it.st) === "200" ? "200" : `<b class="fl">${esc(String(it.st))}</b>`}` : ""}`;
+  if (it.kind === "model") return `${SW(cssv("--k-model"))}<b>model call · turn ${it.n}</b><br>${fmtS(d)} waiting on the model<br><span class="mono">${rel(it.t0)} → ${rel(it.t1)}</span> into the rollout${inRun}<br>tokens: ${it.p == null ? "–" : fmtI(it.p)} in (prompt) → ${it.c == null ? "–" : fmtI(it.c)} out (completion)${it.st != null ? `<br>status ${String(it.st) === "200" ? "200" : `<b class="fl">${esc(String(it.st))}</b>`}` : ""}`;
   if (it.kind === "cmd") {
     const C = R.sbx.C, c = it.c, rc = C.rc[c];
-    return `${SW(cssv(it.fail ? "--fail" : "--k-cmd"))}<b>tool command: ${esc(it.name)}</b> <span class="muted">after turn ${it.turn || "– (start-up)"}</span><br>${it.noEnd ? "no end recorded" : fmtS(d)}${C.u[c] != null || C.s[c] != null ? `, ${fmtS((C.u[c] || 0) + (C.s[c] || 0))} on CPU` : ""}<br><span class="mono">${rel(it.t0)} → ${rel(it.t1)}</span>${inRun}`
+    return `${SW(cssv(it.fail ? "--fail" : "--k-cmd"))}<b>tool command: ${esc(it.name)}</b> <span class="muted">after turn ${it.turn || "– (start-up)"}</span><br>${it.noEnd ? "no end recorded" : fmtS(d)}${C.u[c] != null || C.s[c] != null ? `, ${fmtS((C.u[c] || 0) + (C.s[c] || 0))} on CPU` : ""}<br><span class="mono">${rel(it.t0)} → ${rel(it.t1)}</span> into the rollout${inRun}`
       + (it.tail != null ? `<br><span class="muted">ended between ${rel(it.t1r)} and ${rel(it.tail)} (one poller tick); counted to ${rel(it.t1)}</span>` : "")
       + `<br>exit code: ${rc == null ? (sbRcUnk(c) ? `– <span class="muted">(${RC_UNK})</span>` : "–") : rc ? `<b class="fl">${rc}</b>` : "0"}`;
   }
   const C = R.sbx.C, st = it.sub === "startup" && T.run != null ? `<br><span class="muted">exec asked ${rel(T.w0)} · agent process started ${rel(C.t0[T.run])}${T.items.length ? ` · first ${T.items[0].kind === "model" ? "model call" : "command"} ${rel(T.items[0].t0)}` : ""}</span>` : "";
-  return `${SW(cssv("--k-own"))}<b>${OWN_LBL[it.sub]}</b> ${fmtS(d)}<br><span class="mono">${rel(it.t0)} → ${rel(it.t1)}</span>${inRun}<br><span class="muted">${OWN_TXT[it.sub]}</span>${st}`;
+  return `${SW(cssv("--k-own"))}<b>${OWN_LBL[it.sub]}</b> ${fmtS(d)}<br><span class="mono">${rel(it.t0)} → ${rel(it.t1)}</span> into the rollout${inRun}<br><span class="muted">${OWN_TXT[it.sub]}</span>${st}`;
 }
 function sbxWireTrack(box) {
   const svg = $("svg", box), G = SBV.tgeo, T = SBV.track;
@@ -639,7 +640,7 @@ function sbxPick(it) {
   } else if (it.kind === "model") SBV.sel = { kind: "model1", label: `model call · turn ${it.n}`, t0: it.t0, t1: it.t1, it, children: [], sel: { type: "model1" } };
   else SBV.sel = { kind: "own", label: OWN_LBL[it.sub], t0: it.t0, t1: it.t1, it, children: [], sel: { type: "own" } };
   SBV.fpath = null; hideTip();
-  sbxTrack(); sbxWaterfall(); sbxDetail(); sbxTurnTable();
+  sbxTrack(); sbxWaterfall(); sbxDetail(); sbxTurns();
 }
 
 // ---------------------------------------------------------------- the waterfall (inline SVG, built as one string)
@@ -674,7 +675,7 @@ function sbxWaterfall() {
     if (xx > X0 + 14 && xx < RW - 14) text(xx, axisH - 12, (t >= 0 ? "+" : "−") + fmtAxis(Math.abs(t) < 1e-9 ? 0 : Math.abs(t), step), "mu m s11", 'text-anchor="middle"');
   }
   out.push(`</g>`);
-  text(LBL + DUR - 6, axisH - 12, "wall", "mu s11", 'text-anchor="end"'); text(LBL + DUR + CPU - 6, axisH - 12, "CPU", "mu s11", 'text-anchor="end"'); text(LBL + DUR + CPU + 6, axisH - 12, "status", "mu s11");
+  text(8, axisH - 12, "axis: seconds into the rollout", "mu s11"); text(LBL + DUR - 6, axisH - 12, "wall", "mu s11", 'text-anchor="end"'); text(LBL + DUR + CPU - 6, axisH - 12, "CPU", "mu s11", 'text-anchor="end"'); text(LBL + DUR + CPU + 6, axisH - 12, "status", "mu s11");
   out.push(`<line x1="0" x2="${W}" y1="${axisH - 4}" y2="${axisH - 4}" class="grid"/>`);
   vis.forEach((row, n) => {
     const y = axisH + n * rh, mid = y + rh / 2 + 4, sel = SBV.sel === row;
@@ -740,7 +741,7 @@ function sbBar(out, row, y, rh, x, xc, RW, r) {
 }
 function sbRowTip(row) {
   const r = SBV.cur, rel = (t) => (t == null ? "?" : `+${fmtS(t - r.base)}`), dur = row.dur ?? (row.t0 != null && row.t1 != null ? row.t1 - row.t0 : null);
-  return `<b>${esc(row.label)}</b>${row.note ? ` <span class="muted">${esc(row.note)}</span>` : ""}<br>${dur != null ? `${fmtS(dur)}` : row.noEnd ? "no end recorded" : ""}${row.cpu != null ? `, ${pct(row.cpu)} on CPU` : ""}${row.rc != null ? `, exit code ${row.rc}` : row.rcUnk ? `<br><span class="muted">${RC_UNK}</span>` : ""}<br><span class="mono">${rel(row.tq ?? row.t0)} → ${rel(row.t1)}${row.t1hi != null && row.t1hi > row.t1 ? ` (gone by ${rel(row.t1hi)})` : ""}</span>`;
+  return `<b>${esc(row.label)}</b>${row.note ? ` <span class="muted">${esc(row.note)}</span>` : ""}<br>${dur != null ? `${fmtS(dur)}` : row.noEnd ? "no end recorded" : ""}${row.cpu != null ? `, ${pct(row.cpu)} on CPU` : ""}${row.rc != null ? `, exit code ${row.rc}` : row.rcUnk ? `<br><span class="muted">${RC_UNK}</span>` : ""}<br><span class="mono">${rel(row.tq ?? row.t0)} → ${rel(row.t1)}${row.t1hi != null && row.t1hi > row.t1 ? ` (gone by ${rel(row.t1hi)})` : ""}</span> into the rollout`;
 }
 function sbxWireWaterfall(box) {
   const svg = $("svg", box), G = SBV.geo, selD = $(".wf-sel", box);
@@ -772,7 +773,7 @@ function sbxWireWaterfall(box) {
     const row = byId.get(+g.dataset.r);
     if (!row.sel) return;
     if (pxOf(e) < 8 + row.vd * 14 + 8 && row.children.length) { row.open = !row.open; sbxWaterfall(); return; }
-    SBV.sel = row; SBV.fpath = null; sbxWaterfall(); sbxDetail(); sbxTrack(); sbxTurnTable();
+    SBV.sel = row; SBV.fpath = null; sbxWaterfall(); sbxDetail(); sbxTrack(); sbxTurns();
   };
 }
 
@@ -857,8 +858,8 @@ function sbxDetail() {
   else if (!stk || !S.stk_n[i]) fl = `<p class="small">CPU stacks off in this sandbox: ${esc(S.stk_why[i] || "no samples came back")}.</p>`;
   else fl = `<div id="sbflame"></div>`;
   el.dataset.k = row.kind;
-  el.innerHTML = `<div class="sbx-dh"><h3>${esc(title)}</h3>${row.fail ? `<span class="chip fl">exit ${row.rc ?? "failed"}</span>` : ""}${row.t0 != null && row.t1 != null ? `<span class="small mono">${rel(row.tq ?? row.t0)} → ${rel(row.t1)}</span>` : ""}</div>
-    <div class="sbx-dgrid"><dl class="kv">${kv.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl><div>${fl}</div></div>`;
+  el.innerHTML = `<div class="sbx-dh"><h3>${esc(title)}</h3>${row.fail ? `<span class="chip fl">exit ${row.rc ?? "failed"}</span>` : ""}${row.t0 != null && row.t1 != null ? `<span class="small"><span class="mono">${rel(row.tq ?? row.t0)} → ${rel(row.t1)}</span> into the rollout</span>` : ""}</div>
+    <div class="sbx-dgrid"><dl class="kv"><dt class="kvn" style="grid-column:1/-1">times: seconds into the rollout</dt>${kv.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl><div>${fl}</div></div>`;
   if (stk && S.stk_n[i]) sbxFlame(q, scope, wallOf);
 }
 function sbxFlame(q, scope, wallOf) {
@@ -917,35 +918,143 @@ function sbxFlame(q, scope, wallOf) {
 }
 function sbxWireTog(box, q, scope, wallOf) { const t = $(".sbx-tog input", box); if (t) t.onchange = () => { SBV.showSrv = t.checked; SBV.fpath = null; sbxFlame(q, scope, wallOf); }; }
 
-// ---------------------------------------------------------------- turn table: each model call, the tool commands it led to, the agent's own time after
-function sbxTurnTable() {
-  const el = $("#sbturns"); if (!el) return;
-  const T = SBV.track, r = SBV.cur, C = R.sbx.C, rel = (t) => `+${(t - r.base).toFixed(2)} s`;
-  let h = `<h3 class="sbx-h">Turns <span class="small">each model call, the tool commands the agent ran after it, and the agent's own time until its next call. Click a row for the call, a command for the command.</span></h3>`;
-  if (!T || (!T.items.length && !T.own.length)) { el.innerHTML = h + `<p class="small">No model call or command recorded in this rollout.</p>`; return; }
-  const n = T.nM, rows = [];
-  for (let k = 0; k <= n; k++) rows.push({ k, m: T.items.find((x) => x.kind === "model" && x.n === k) || null, cmds: T.items.filter((x) => x.kind === "cmd" && x.turn === k), own: T.own.filter((o) => o.turn === k) });
-  const sel = sbTrackSel(), cell = (it) => {
-    const rc = C.rc[it.c], ex = rc == null ? (sbRcUnk(it.c) ? `<span data-tip="${RC_UNK}">–</span>` : "–") : rc ? `<b class="fl">exit ${rc}</b>` : "0";
-    return `<a href="#" class="tchip${it.fail ? " fl" : ""}${sel === it ? " sel" : ""}" data-i="${it.i}"><span class="mono">${esc(it.name)}</span> <span class="mono faint">${it.noEnd ? "no end" : fmtS(it.t1 - it.t0)}</span> <span class="mono">${ex}</span></a>`;
-  };
-  const sum = (a) => a.reduce((s, o) => s + o.t1 - o.t0, 0), tok = (v) => (v == null ? "–" : fmtI(v));
-  h += `<div class="sbx-scroll"><table class="ttab sbx-turns"><thead><tr><th class="n">turn</th><th class="n">at</th><th class="n">model call</th><th class="n">tokens in → out</th><th>tool commands it led to <span class="small">(name, wall, exit)</span></th><th class="n">agent's own time after</th></tr></thead><tbody>`;
-  for (const t of rows) {
-    if (!t.k && !t.cmds.length && !t.own.length) continue;
-    const first = t.m || t.own[0] || t.cmds[0], mine = sel && (sel === t.m || t.own.includes(sel) || t.cmds.includes(sel));
-    const own = sum(t.own), sub = t.own.map((o) => o.sub).filter((s, q, a) => a.indexOf(s) === q && s !== "between");
-    h += `<tr data-i="${first.i}" class="${mine ? "sel" : ""}"><td class="n">${t.k || `<span class="small">start</span>`}</td><td class="n">${rel(first.t0)}</td>`
-      + `<td class="n">${t.m ? `<i class="kd" style="background:var(--k-model)"></i>${fmtS(t.m.t1 - t.m.t0)}${t.m.st != null && String(t.m.st) !== "200" ? ` <b class="fl">${esc(String(t.m.st))}</b>` : ""}` : `<span class="small">agent start-up</span>`}</td>`
-      + `<td class="n">${t.m ? `${tok(t.m.p)} → ${tok(t.m.c)}` : ""}</td>`
-      + `<td>${t.cmds.length ? t.cmds.map(cell).join(" ") : T.nT == null ? `<span class="small">not recorded</span>` : `<span class="small">none</span>`}</td>`
-      + `<td class="n">${t.own.length ? `<i class="kd hw-own"></i>${fmtS(own)}${sub.length ? ` <span class="small">${sub.map((s) => (s === "startup" ? "start-up" : s === "wrapup" ? "incl. wrap-up" : "")).filter(Boolean).join(", ")}</span>` : ""}` : "–"}</td></tr>`;
+// ---------------------------------------------------------------- turn by turn: the agent's turns on one time axis
+// A row per turn, each at its real start on the agent run's clock, so the turns step down the axis: the model call, the
+// tool commands the agent ran after it, then the agent's own time until its next call, every segment at its real place.
+// Start-up (before the first model call) is the first row and wrap-up (after the last model call or command) the last, so
+// the rows cut the agent run end to end. A click on a row opens that turn in the side panel; ←/→ step through the turns.
+function sbTurnBlocks(T) {
+  const ms = T.items.filter((x) => x.kind === "model"), cl = (t) => clamp(t, T.w0, T.w1);
+  const wrap = T.own.filter((o) => o.sub === "wrapup"), wEnd = wrap.length ? wrap[0].t0 : T.w1;
+  const mk = (kind, k, t0, t1, m) => ({ kind, k, t0, t1, m, cmds: T.items.filter((x) => x.kind === "cmd" && x.turn === k), own: T.own.filter((o) => o.turn === k && o.sub !== "wrapup") });
+  const out = [mk("startup", 0, T.w0, ms.length ? cl(ms[0].t0) : wEnd, null)];
+  if (out[0].t1 - out[0].t0 < 1e-9 && !out[0].cmds.length && !out[0].own.length) out.pop();
+  ms.forEach((m, q) => out.push(mk("turn", m.n, cl(m.t0), q + 1 < ms.length ? cl(ms[q + 1].t0) : wEnd, m)));
+  if (wrap.length) out.push({ kind: "wrapup", k: null, t0: wEnd, t1: T.w1, m: null, cmds: [], own: wrap });
+  for (const b of out) {
+    const lines = [];
+    if (b.m) lines.push({ kind: "model", it: b.m, d: b.m.t1 - b.m.t0 });
+    const own = b.own.length ? { kind: "own", its: b.own, sub: b.own.some((o) => o.sub === "rest") ? "rest" : b.kind === "turn" ? "between" : b.kind, d: b.own.reduce((s, o) => s + o.t1 - o.t0, 0) } : null;
+    if (own && b.kind === "startup") lines.push(own);
+    for (const c of b.cmds) lines.push({ kind: "cmd", it: c, d: c.t1 - c.t0 });
+    if (own && b.kind !== "startup") lines.push(own);
+    b.lines = lines;
+    b.fail = b.cmds.some((c) => c.fail || c.noEnd) || (b.m != null && b.m.st != null && String(b.m.st) !== "200");
   }
-  const ms = T.items.filter((x) => x.kind === "model"), pt = ms.some((m) => m.p != null) ? ms.reduce((s, m) => s + (m.p || 0), 0) : null, ct = ms.some((m) => m.c != null) ? ms.reduce((s, m) => s + (m.c || 0), 0) : null;
-  h += `</tbody><tfoot><tr><td></td><td class="n small">in all</td><td class="n">${fmtS(T.tot.model)}</td><td class="n">${tok(pt)} → ${tok(ct)}</td><td class="small">${T.tot.tools == null ? "" : `${T.nT} command${T.nT === 1 ? "" : "s"}, ${fmtS(T.tot.tools)}`}</td><td class="n">${fmtS(T.tot.own)}</td></tr></tfoot></table></div>`;
+  return out;
+}
+function sbOwnTip(ln) {
+  const r = SBV.cur, T = SBV.track, rel = (t) => `+${fmtS(t - r.base)}`, its = ln.its, a = its[0], z = its[its.length - 1];
+  return `${SW(cssv("--k-own"))}<b>${OWN_LBL[ln.sub]}</b> ${fmtS(ln.d)}${its.length > 1 ? ` in ${its.length} stretches` : ""}<br><span class="mono">${rel(a.t0)} → ${rel(z.t1)}</span> into the rollout <span class="muted">(${fmtS(a.t0 - T.w0)} into the agent run)</span><br><span class="muted">${OWN_TXT[ln.sub]}</span>`;
+}
+function sbxTurns() {
+  const el = $("#sbturns"); if (!el) return;
+  const T = SBV.track, r = SBV.cur;
+  let h = `<h3 class="sbx-h">Turn by turn <span class="small">one row per turn on the agent run's clock (the axis is seconds into the agent run): each turn starts at its model call <i class="kd" style="background:var(--k-model)"></i>, then the tool commands the agent ran <i class="kd" style="background:var(--k-cmd)"></i>, then the agent's own time <i class="kd hw-own"></i> until its next call. Click a turn for its details on the right; ←/→ step through the turns. Drag across the rows to zoom in, double-click to zoom out.</span></h3>`;
+  if (!T || (!T.items.length && !T.own.length)) { el.innerHTML = h + `<p class="small">No model call or command recorded in this rollout.</p>`; return; }
+  const blocks = sbTurnBlocks(T);
+  SBV.blocks = blocks;
+  // the turn shown in the panel: the one holding the selected step, else the first real turn
+  const sel = sbTrackSel(), hold = sel ? blocks.findIndex((b) => b.lines.some((l) => l.it === sel || (l.its && l.its.includes(sel)))) : -1;
+  if (hold >= 0) SBV.turn = hold;
+  if (SBV.turn == null || !blocks[SBV.turn]) SBV.turn = Math.max(0, blocks.findIndex((b) => b.kind === "turn"));
+  const t = T.tot, ms = T.items.filter((x) => x.kind === "model"), pt = ms.some((m) => m.p != null) ? ms.reduce((v, m) => v + (m.p || 0), 0) : null, ct = ms.some((m) => m.c != null) ? ms.reduce((v, m) => v + (m.c || 0), 0) : null;
+  h += `<div class="tlw"><div class="trkwrap tlg" id="sbtl"></div><aside class="tlp" id="sbtp"></aside></div>`;
+  h += `<div class="tl-tot small">In all: the agent run <b class="mono" data-part="win" data-s="${t.win}">${fmtS(t.win)}</b> = <i class="kd" style="background:var(--k-model)"></i>model calls <b class="mono" data-part="model" data-s="${t.model}">${fmtS(t.model)}</b> (${T.nM}, tokens ${pt == null ? "–" : fmtI(pt)} in → ${ct == null ? "–" : fmtI(ct)} out)`
+    + (t.tools != null ? ` + <i class="kd" style="background:var(--k-cmd)"></i>tool commands <b class="mono" data-part="tools" data-s="${t.tools}">${fmtS(t.tools)}</b> (${T.nT}${T.nFail ? `, <b class="fl">${T.nFail} exit ≠ 0</b>` : ""}) + <i class="kd hw-own"></i>agent's own time` : ` + <i class="kd hw-own"></i>no model call in flight (not split)`) + ` <b class="mono" data-part="own" data-s="${t.own}">${fmtS(t.own)}</b>. Where a command overlaps a model call or another command, the time counts once.</div>`;
   el.innerHTML = h;
   tipify(el);
-  $$("tr[data-i]", el).forEach((tr) => (tr.onclick = (e) => { const a = e.target.closest("a[data-i]"); e.preventDefault(); sbxPick(T.seq[+(a || tr).dataset.i]); $("#sbd").scrollIntoView({ block: "nearest" }); }));
+  sbxTurnChart(); sbxTurnPanel();
+}
+// the turns on one time axis, a row each, every segment at its real place
+function sbxTurnChart() {
+  const box = $("#sbtl"), T = SBV.track, blocks = SBV.blocks; if (!box) return;
+  const W = Math.max(320, box.clientWidth || 860), LBL = W < 560 ? 112 : 172, RW = W - 12, axisH = 30, rh = 24, H = axisH + blocks.length * rh + 8;
+  const pad = (T.w1 - T.w0) * 0.01, [va, vb] = SBV.trange || [T.w0 - pad, T.w1 + pad];
+  const x = (t) => LBL + ((t - va) / (vb - va)) * (RW - LBL);
+  SBV.tgx = { x, LBL, RW, va, vb, axisH, rh };
+  const out = [`<svg class="wf trk tlc" width="${W}" height="${H}" xmlns="${SVGNS}" tabindex="0" role="img" aria-label="the agent's turns on one time axis"><defs><clipPath id="tlclip"><rect x="${LBL}" y="0" width="${f1(RW - LBL)}" height="${H}"/></clipPath></defs>`];
+  const text = (x0, y, s, cls = "", extra = "") => out.push(`<text x="${f1(x0)}" y="${f1(y)}" class="${cls}" ${extra}>${esc(s)}</text>`);
+  text(8, axisH - 12, "s into the agent run", "mu s11");
+  const step = niceStep(vb - va, RW - LBL);
+  for (let s = Math.ceil((va - T.w0) / step) * step; s <= vb - T.w0 + 1e-9; s += step) {
+    const xx = x(T.w0 + s); out.push(`<line x1="${f1(xx)}" x2="${f1(xx)}" y1="${axisH - 6}" y2="${H - 4}" class="grid"/>`);
+    if (xx > LBL + 14 && xx < RW - 14) text(xx, axisH - 12, (s < -1e-9 ? "−" : "+") + fmtAxis(Math.abs(s) < 1e-9 ? 0 : Math.abs(s), step), "mu m s11", 'text-anchor="middle"');
+  }
+  blocks.forEach((b, q) => {
+    const y = axisH + q * rh, mid = y + rh / 2 + 4, on = q === SBV.turn;
+    out.push(`<g class="tlr${on ? " sel" : ""}${b.fail ? " bad" : ""}" data-q="${q}" data-t0="${b.t0}" data-t1="${b.t1}"><rect class="rbg" x="0" y="${y}" width="${W}" height="${rh}"/>`);
+    text(8, mid, b.kind === "startup" ? (LBL < 120 ? "start-up" : "Agent start-up") : b.kind === "wrapup" ? (LBL < 120 ? "wrap-up" : "Agent wrap-up") : `Turn ${b.k}`, `${b.fail ? "fl " : ""}b`, 'style="font-size:12.5px"');
+    text(LBL - 6, mid, fmtS(b.t1 - b.t0), "mu m s11", 'text-anchor="end"');
+    out.push(`<g clip-path="url(#tlclip)"><rect class="tspan" x="${f1(x(b.t0))}" y="${y + 3}" width="${f1(Math.max(1, x(b.t1) - x(b.t0)))}" height="${rh - 6}" rx="2"/>`);
+    // own time under everything, then commands, then the model call on top
+    for (const o of b.own) out.push(`<rect class="seg" data-i="${o.i}" data-d="${o.t1 - o.t0}" x="${f1(x(o.t0))}" y="${y + 5}" width="${f1(Math.max(1, x(o.t1) - x(o.t0)))}" height="${rh - 10}" style="fill:url(#sbh-own)"/>`);
+    for (const c of b.cmds) {
+      const a = x(c.t0), col = c.fail ? "var(--fail)" : "var(--k-cmd)", unc = c.t1r != null && (c.t1 > c.t1r + 1e-6 || c.tail != null), ws = unc ? Math.max(2, x(c.t1r) - a) : Math.max(2, x(c.t1) - a);
+      out.push(`<rect class="seg" data-i="${c.i}" x="${f1(a)}" y="${y + 5}" width="${f1(ws)}" height="${rh - 10}" rx="1.5" style="fill:${c.noEnd ? "url(#sbg-open)" : col}"/>`);
+      if (unc) { const e = x(Math.max(c.t1, c.tail ?? c.t1)); if (e > a + ws + 0.5) out.push(`<rect x="${f1(a + ws)}" y="${y + 5}" width="${f1(e - a - ws)}" height="${rh - 10}" style="fill:${col}" opacity=".3"/><line x1="${f1(a + ws)}" x2="${f1(e)}" y1="${y + rh / 2}" y2="${y + rh / 2}" style="stroke:${col}" stroke-dasharray="3 2"/>`); }
+    }
+    if (b.m) out.push(`<rect class="seg" data-i="${b.m.i}" x="${f1(x(b.m.t0))}" y="${y + 4}" width="${f1(Math.max(2, x(b.m.t1) - x(b.m.t0)))}" height="${rh - 8}" rx="1.5" style="fill:var(--k-model)"/>`);
+    // what ran, after the turn's last segment when it fits
+    const names = b.cmds.reduce((g, c) => { const l = g[g.length - 1]; if (l && l.n === c.name) l.k++; else g.push({ n: c.name, k: 1 }); return g; }, []).map((g) => (g.k > 1 ? `${g.n} ×${g.k}` : g.n)).join(" ");
+    const end = x(b.t1) + 6;
+    if (names && end + twM(names, 10.5) < RW) text(end, mid, names, `m s105 ${b.cmds.some((c) => c.fail) ? "fl" : "tc"}`);
+    out.push(`</g></g>`);
+  });
+  out.push(`</svg><div class="wf-sel" hidden></div>`);
+  box.innerHTML = out.join("");
+  const svg = $("svg", box), selD = $(".wf-sel", box), pxOf = (e) => e.clientX - svg.getBoundingClientRect().left;
+  const rowOf = (e) => { const g = e.target.closest?.("g.tlr"); return g ? +g.dataset.q : null; };
+  let drag = null, swallow = false;
+  svg.onpointerdown = (e) => { const px = pxOf(e); if (e.button !== 0 || px < LBL || px > RW) return; drag = { a: px, b: px }; svg.setPointerCapture(e.pointerId); };
+  svg.onpointermove = (e) => {
+    if (drag) { drag.b = clamp(pxOf(e), LBL, RW); if (Math.abs(drag.b - drag.a) > 4) { selD.hidden = false; selD.style.left = Math.min(drag.a, drag.b) + "px"; selD.style.width = Math.abs(drag.b - drag.a) + "px"; } return; }
+    const s = e.target.closest?.("rect.seg");
+    if (s) { const it = T.seq[+s.dataset.i]; showTip(e, it.kind === "own" ? sbOwnTip({ its: [it], sub: it.sub, d: it.t1 - it.t0 }) : sbTrackTip(it)); return; }
+    const q = rowOf(e); if (q == null) { hideTip(); return; }
+    const b = blocks[q]; showTip(e, `<b>${b.kind === "turn" ? `Turn ${b.k}` : b.kind === "startup" ? "Agent start-up" : "Agent wrap-up"}</b><br>+${fmtS(b.t0 - T.w0)} → +${fmtS(b.t1 - T.w0)} into the agent run, ${fmtS(b.t1 - b.t0)}<br><span class="muted">click for its details on the right</span>`);
+  };
+  svg.onpointerleave = () => { if (!drag) hideTip(); };
+  svg.onpointerup = () => {
+    if (!drag) return;
+    const d = drag; drag = null; selD.hidden = true;
+    if (Math.abs(d.b - d.a) > 4) { const tt = (px) => va + ((px - LBL) / (RW - LBL)) * (vb - va), a = tt(Math.min(d.a, d.b)), z = tt(Math.max(d.a, d.b)); SBV.trange = [a, Math.max(z, a + 0.001)]; swallow = true; sbxTurnChart(); }
+  };
+  svg.ondblclick = () => { if (SBV.trange) { SBV.trange = null; sbxTurnChart(); } };
+  svg.onclick = (e) => { if (swallow) { swallow = false; return; } const q = rowOf(e); if (q != null) sbxTurnSet(q); };
+  svg.onkeydown = (e) => {
+    if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) return;
+    e.preventDefault();
+    const q = SBV.turn + (e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : -1);
+    if (blocks[q]) { sbxTurnSet(q); $("#sbtl svg")?.focus({ preventScroll: true }); }
+  };
+}
+function sbxTurnSet(q) { SBV.turn = q; hideTip(); sbxTurnChart(); sbxTurnPanel(); }
+// the side panel: one turn, its model call, its commands, its own time; each opens in the detail panel above
+function sbxTurnPanel() {
+  const el = $("#sbtp"), T = SBV.track, b = SBV.blocks?.[SBV.turn], C = R.sbx.C; if (!el || !b) return;
+  const go = (it, s) => `<a href="#" class="tlp-go" data-i="${it.i}">${s}</a>`;
+  const name = b.kind === "turn" ? `Turn ${b.k}` : b.kind === "startup" ? "Agent start-up" : "Agent wrap-up";
+  let h = `<div class="tlp-h"><b>${name}</b> · +${fmtS(b.t0 - T.w0)} into the agent run, ${fmtS(b.t1 - b.t0)}</div>`;
+  if (b.m) {
+    const m = b.m;
+    h += `<div class="tlp-s"><div class="tlp-k"><i class="kd" style="background:var(--k-model)"></i>model call <span class="mono">${fmtS(m.t1 - m.t0)}</span></div><div class="small">tokens <b>${m.p == null ? "–" : fmtI(m.p)}</b> in → <b>${m.c == null ? "–" : fmtI(m.c)}</b> out${m.st == null ? "" : String(m.st) === "200" ? " · HTTP 200" : ` · <b class="fl">HTTP ${esc(String(m.st))}</b>`} · ${go(m, "details and stacks")}</div></div>`;
+  }
+  if (b.cmds.length) {
+    h += `<div class="tlp-s"><div class="tlp-k"><i class="kd" style="background:var(--k-cmd)"></i>${b.cmds.length} tool command${b.cmds.length === 1 ? "" : "s"}</div><table class="tlp-t"><tbody>${b.cmds.map((c) => {
+      const rc = C.rc[c.c], w = sbWall(c.c), cpu = C.u[c.c] != null || C.s[c.c] != null ? (C.u[c.c] || 0) + (C.s[c.c] || 0) : null;
+      const ex = c.noEnd ? `<span class="fl">no end</span>` : rc == null ? (sbRcUnk(c.c) ? `<span data-tip="${RC_UNK}">–</span>` : "–") : rc ? `<b class="fl">exit ${rc}</b>` : "exit 0";
+      return `<tr><td class="mono">${go(c, esc(c.name))}</td><td class="n mono">${c.noEnd ? "–" : fmtS(c.t1 - c.t0)}${c.tail != null ? ` <span class="faint" data-tip="bash alone ran it: its end is known to one poller tick, counted to the middle">±${fmtS((c.tail - c.t1r) / 2)}</span>` : ""}</td><td class="n">${ex}</td><td class="n small">${cpu != null && w ? `CPU ${pct(clamp(cpu / w, 0, 9.99))}` : ""}</td></tr>`;
+    }).join("")}</tbody></table></div>`;
+  } else if (b.kind === "turn") h += `<div class="tlp-s small">${T.nT == null ? "Tool commands not recorded (no inside records)." : "No tool command in this turn."}</div>`;
+  if (b.own.length) {
+    const d = b.own.reduce((s, o) => s + o.t1 - o.t0, 0), sub = b.own.some((o) => o.sub === "rest") ? "rest" : b.kind === "turn" ? "between" : b.kind;
+    h += `<div class="tlp-s"><div class="tlp-k"><i class="kd hw-own"></i>${OWN_LBL[sub]} <span class="mono">${fmtS(d)}</span>${b.own.length > 1 ? ` <span class="small">in ${b.own.length} stretches</span>` : ""}</div><div class="small">${OWN_TXT[sub]} · ${go(b.own.reduce((a, o) => (o.t1 - o.t0 > a.t1 - a.t0 ? o : a)), "stacks of the longest stretch")}</div></div>`;
+  }
+  h += `<div class="small faint tlp-n">${SBV.turn + 1} of ${SBV.blocks.length} · ←/→ on the chart for the ${SBV.turn ? "previous or " : ""}next</div>`;
+  el.innerHTML = h;
+  tipify(el);
+  $$(".tlp-go", el).forEach((a) => (a.onclick = (e) => { e.preventDefault(); sbxPick(T.seq[+a.dataset.i]); $("#sbd").scrollIntoView({ block: "nearest" }); }));
 }
 // host calls folded per phase: how many, how long in all, the longest
 function sbxHostSummary() {

@@ -367,7 +367,7 @@ h1 { font-size: clamp(24px, 3vw, 34px); }
 td.pb .p50 { position: absolute; top: 2px; bottom: 2px; border-left: 1px dashed var(--ink); opacity: .55; display: block; pointer-events: none; margin-left: 6px; }
 .sbx-ro td.pb .pbar { margin: 0; }
 .sbx-cmds tr[data-c] { cursor: pointer; } .sbx-cmds tr[data-c]:hover td { background: var(--soft); } .sbx-cmds tr.grp td { font-size: 12px; font-weight: 600; color: var(--muted); background: var(--bg); }
-.sbx-cmds, .sbx-turns { min-width: 640px; }
+.sbx-cmds { min-width: 640px; }
 .sbx-det { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 8px; } .sbx-det summary { cursor: pointer; font-weight: 600; font-size: 14px; }
 .sbx-nav { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; } .sbx-nav .grow { flex: 1; }
 .sbx-rohead { display: grid; gap: 6px; margin: 4px 0; } .sbx-rohead .pbar { height: 18px; } .sbx-rohead .pbar em { line-height: 18px; font-size: 11px; }
@@ -408,10 +408,18 @@ dl.kv dt { color: var(--muted); } dl.kv dd { margin: 0; font-family: var(--font-
 .trk .tlane { fill: var(--soft); } .trk .ts { cursor: pointer; } .trk .ts:hover > rect:first-child { filter: brightness(1.15); }
 .trk .tsel { fill: none; stroke: var(--ink); stroke-width: 2; } .trk .tick { stroke: var(--muted); opacity: .6; } .trk .wedge { stroke: var(--ink); stroke-width: 1.5; }
 .trk .tm { fill: var(--k-model); font-weight: 600; } .trk .tc { fill: var(--k-cmd); } .trk text[data-i] { cursor: pointer; } .trk .s115 { font-size: 11.5px; } .trk .phl { fill: #14181d; }
-.sbx-turns tbody tr { cursor: pointer; } .sbx-turns tbody tr:hover td { background: var(--soft); } .sbx-turns tr.sel td { background: var(--sel-bg); }
-.sbx-turns td { vertical-align: top; } .sbx-turns tfoot td { font-family: var(--font-mono); font-weight: 600; border-bottom: 0; }
-.tchip { display: inline-block; padding: 0 6px; margin: 1px 2px 1px 0; border: 1px solid var(--line); border-left: 3px solid var(--k-cmd); border-radius: 4px; color: var(--ink); text-decoration: none; font-size: 12px; white-space: nowrap; }
-.tchip.fl { border-left-color: var(--fail); } .tchip.sel { background: var(--sel-bg); border-color: var(--ink); } .tchip:hover { background: var(--soft); }
+/* turn by turn: a row per turn on one time axis, and a side panel with the turn picked */
+.tlw { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 10px; align-items: start; }
+@media (max-width: 720px) { .tlw { grid-template-columns: minmax(0, 1fr); } }
+.tlc .tlr { cursor: pointer; } .tlc .tlr:hover .rbg { fill: var(--soft); } .tlc .tlr.sel .rbg { fill: var(--sel-bg); fill-opacity: .9; }
+.tlc .tspan { fill: color-mix(in srgb, var(--muted) 14%, transparent); stroke: color-mix(in srgb, var(--muted) 35%, transparent); stroke-width: 1; }
+.tlc .tlr.bad .tspan { stroke: var(--fail); } .tlc .seg:hover { filter: brightness(1.15); }
+.tlp { border: 1px solid var(--line); border-left: 3px solid var(--k-model); border-radius: 8px; padding: 8px 10px; background: var(--panel); font-size: 13px; display: grid; gap: 8px; }
+.tlp-h { font-size: 14px; } .tlp-k { font-weight: 600; } .tlp-k .mono { font-weight: 500; margin-left: 4px; }
+.tlp-t { width: 100%; border-collapse: collapse; font-size: 12.5px; } .tlp-t td { padding: 1px 4px 1px 0; border: 0; } .tlp-t td.n { text-align: right; white-space: nowrap; }
+.tlp a { color: var(--k-cmd); } .tlp-n { border-top: 1px solid var(--line); padding-top: 4px; }
+.tl-tot { margin-top: 6px; line-height: 1.7; }
+.sbx dl.kv .kvn { color: var(--muted); font-size: 12px; }
 .sbx-detail[data-k="model1"] { border-left-color: var(--k-model); } .sbx-detail[data-k="own"] { border-left-color: var(--k-own); }
 </style>
 </head>
