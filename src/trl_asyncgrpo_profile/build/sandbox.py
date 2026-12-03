@@ -289,17 +289,20 @@ class Model:
         return out
 
 
-# py-spy's own CPU on the env server's node, measured on hopper-cpu (docs/SANDBOX.md, "Cost of stacks"): per py-spy run
-# (start, attach, symbol load, through nsenter) and per sample at 20 Hz with --idle
-PYSPY_RUN_S = 0.0
-PYSPY_SAMPLE_S = 0.0
+# CPU of sampling on the env server's node, measured on hopper-cpu (docs/SANDBOX.md, "Cost of stacks"): py-spy per run
+# (start, attach, symbol load, through nsenter) and per sample (--idle, 20 Hz or 10 Hz alike); and, in captures from
+# before long-lived runs (no `runs` in `sbstk`), the env server's own walks of /proc, 4 a second per sampled box
+PYSPY_RUN_S = 0.014
+PYSPY_SAMPLE_S = 0.00045
+OLD_SCAN_CORES = 0.075  # per sampled box alive
 STACKS_WARN_AT = 8  # sampled sandboxes alive at once from which the cost is worth a warning
 
 
 def stacks_cost(cols, ins, every):
     """What sampling stacks cost this run, from the bundle's own data: sampled sandboxes alive at once (their
     up -> stop overlap), py-spy runs and samples, and py-spy's CPU from the measured per-run and per-sample costs; with
-    1 sandbox in N > 1, the sampled sandboxes' agent phase p50 against the others'. `warn` when the cost shows in
+    1 sandbox in N > 1, the sampled sandboxes' agent phase p50 against the others'. CPU = runs, samples and (older captures)
+    sampled box-seconds times the measured constants above. `warn` when the cost shows in
     rollout timings (STACKS_WARN_AT sampled at once), else None."""
     on = [i for i, x in enumerate(cols.get("stk") or ()) if x]
     if not on:
@@ -314,7 +317,9 @@ def stacks_cost(cols, ins, every):
     st = [ins[cols["sb"][i]].stk for i in on]
     runs = sum(s.get("runs", s.get("chunks")) or 0 for s in st)  # captures before long-lived runs: one py-spy per chunk
     samples = sum(cols["stk_n"][i] or 0 for i in on)
-    cores = (runs * PYSPY_RUN_S + samples * PYSPY_SAMPLE_S) / span if span > 0 else None
+    old = [i for i, x in zip(on, st) if "runs" not in x and cols["t_up"][i] is not None]
+    box_s = sum((cols["t_down0"][i] if cols["t_down0"][i] is not None else cols["t_down1"][i] or cols["t_up"][i]) - cols["t_up"][i] for i in old)
+    cores = (runs * PYSPY_RUN_S + samples * PYSPY_SAMPLE_S + box_s * OLD_SCAN_CORES) / span if span > 0 else None
     rates = sorted({cols["stk_rate"][i] for i in on if cols["stk_rate"][i]})
     agent = lambda idx: [cols["phase_s"][i].get("agent") for i in idx if cols["phase_s"][i].get("agent")]  # noqa: E731
     off = [i for i, x in enumerate(cols["stk"]) if x is not None and not x and cols["role"][i] == "env"] + [
@@ -325,7 +330,7 @@ def stacks_cost(cols, ins, every):
     if peak >= STACKS_WARN_AT:
         which = "every sandbox" if every == 1 else f"1 sandbox in {every}" if every else f"{len(on)} sandboxes"
         hz = "/".join(f"{r:g}" for r in rates) + " Hz" if rates else "an unknown rate"
-        warn = (f"stacks sampled in {which} at {hz} with up to {peak} sampled at once: py-spy used about "
+        warn = (f"stacks sampled in {which} at {hz} with up to {peak} sampled at once: sampling used about "
                 f"{cores:.1f} cores of the env server's node while they ran ({runs:,} py-spy runs, {samples:,} samples)" if cores is not None else
                 f"stacks sampled in {which} at {hz} with up to {peak} sampled at once ({runs:,} py-spy runs, {samples:,} samples)")  # fmt: skip
         warn += (f"; the sampled sandboxes' agent phase p50 is {a_on:.2f} s against {a_off:.2f} s unsampled ({delta:+.0%})" if delta is not None
