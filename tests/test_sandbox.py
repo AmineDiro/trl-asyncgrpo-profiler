@@ -104,7 +104,7 @@ def test_context_carry_into_executor_threads(cap):
     assert [r["ro"] for r in recs if r["k"] == "tool" and r["name"] == "inside"] == [7]
 
 
-def _trial(tmp_path, name="oe-count-files-0000abcd", session="sess-0001"):
+def _trial(tmp_path, name="oe-count-files-0000abcd", session="sess-0001", kwargs=None):
     import socket
 
     from sbx_box import make_task, proxy_app, run_trial, serve, start_engine
@@ -118,12 +118,24 @@ def _trial(tmp_path, name="oe-count-files-0000abcd", session="sess-0001"):
         os.environ["PROXY_URL"] = f"http://127.0.0.1:{port}"
         server, task = await serve(proxy_app(engine), port)
         try:
-            return await run_trial(make_task(tmp_path), tmp_path / "trials", name, session)
+            return await run_trial(make_task(tmp_path), tmp_path / "trials", name, session, kwargs)
         finally:
             server.should_exit = True
             await task
 
     return asyncio.run(main())
+
+
+def test_trial_keys_hold_a_session_nested_in_the_agent_kwargs(cap, tmp_path):
+    """OpenEnv's pi seam gives the agent its session key inside a kwarg dict (`intercept_config`), not as a value of its
+    own: the trial record still holds its hash, so pi's model calls find their trial."""
+    from openenv.harbor.seams import SEAMS
+
+    res = _trial(tmp_path, kwargs=SEAMS["pi"].kwargs("http://127.0.0.1:9", "sess-nested-0002", "m"))
+    assert res.exception_info is None
+    cap._f.flush()
+    (trial,) = [r for r in records(cap.out) if r["k"] == "trial"]
+    assert sandbox.h8("sess-nested-0002") in trial["keys"]
 
 
 def test_trial_in_a_local_box(cap, tmp_path):

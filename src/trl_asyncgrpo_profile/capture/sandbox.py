@@ -685,7 +685,16 @@ def _trial_begin(st, trial):
     st.status["trial_reads"] = "missing: " + ", ".join(missing) if missing else "ok"
     agent = trial.config.agent
     values = [*(agent.env or {}).values(), *(agent.kwargs or {}).values()]
-    keys = sorted({h8(v) for v in values if isinstance(v, str) and v})
+    strings = []
+    while values:  # at any depth: OpenEnv's pi seam passes the session key inside a kwarg dict (`intercept_config`)
+        v = values.pop()
+        if isinstance(v, str):
+            strings.append(v)
+        elif isinstance(v, dict):
+            values += v.values()
+        elif isinstance(v, (list, tuple)):
+            values += v
+    keys = sorted({h8(v) for v in strings if v})
     installed = False
     try:
         from harbor.agents.installed.base import BaseInstalledAgent

@@ -114,13 +114,13 @@ def make_task(root):
     return task
 
 
-def trial_config(task, trials_dir, trial_name, session_id):
+def trial_config(task, trials_dir, trial_name, session_id, kwargs=None):
     from harbor.models.trial.config import AgentConfig, EnvironmentConfig, TaskConfig, TrialConfig, VerifierConfig
 
     # what OpenEnv's build_trial_config gives Harbor, with the oracle agent and the local box
     return TrialConfig(
         task=TaskConfig(path=Path(task)),
-        agent=AgentConfig(name="oracle", env={"OPENAI_API_KEY": session_id, "PROXY_URL": os.environ["PROXY_URL"]}),
+        agent=AgentConfig(name="oracle", env={"OPENAI_API_KEY": session_id, "PROXY_URL": os.environ["PROXY_URL"]}, kwargs=kwargs or {}),
         environment=EnvironmentConfig(import_path="sbx_box:LocalBox", delete=True),
         verifier=VerifierConfig(),
         trial_name=trial_name,
@@ -128,10 +128,10 @@ def trial_config(task, trials_dir, trial_name, session_id):
     )
 
 
-async def run_trial(task, trials_dir, trial_name, session_id):
+async def run_trial(task, trials_dir, trial_name, session_id, kwargs=None):
     from harbor.trial.trial import Trial
 
-    trial = await Trial.create(trial_config(task, trials_dir, trial_name, session_id))
+    trial = await Trial.create(trial_config(task, trials_dir, trial_name, session_id, kwargs))
     return await trial.run()
 
 
