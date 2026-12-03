@@ -488,7 +488,7 @@ def build_envsrv(m, T0, END):
                "lag_max_s": round(max(durs), 3) if durs else None,
                "cpu_share": round(sum(c for _, _, c in cpu) / sum(b - a for a, b, _ in cpu), 3) if cpu else None,
                "trials": R["n"]["trial"], "sandboxes": R["n"]["sbx0"], "model_calls": R["n"]["preq"], "stacks": None,
-               "stalls": build_stalls(R["stall"], T0, END)}  # fmt: skip
+               "stalls": build_stalls(R["stall"], T0, END, os.path.join(m.raw, "ext"))}  # fmt: skip
         done = next((r for r in reversed(R["srvstk"]) if "t1" in r or r.get("on") is False), None)
         began = next((r for r in R["srvstk"] if r.get("on") is True and isinstance(r.get("t"), (int, float))), None)
         flame = os.path.join(m.raw, "ext", f"flame_{name}.txt")

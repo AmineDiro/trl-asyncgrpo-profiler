@@ -20,12 +20,27 @@ the watchdog could not read the counters at `due` (more than SAMPLE_S late), the
 sleep instead, so `win` then also covers the heartbeat's period. `oth` is the CPU time the process's other threads used
 during the split's window (a GIL held elsewhere shows there), `busy` the busiest of them from the first sample to the
 end.
+
+So every stall also gets one snapshot of every thread from outside the process: the first watchdog of the process starts
+a companion process (this file run with `python -I -S`: the standard library only, so it starts in tens of ms) that polls a shared 24-byte mmap where the
+heartbeat writes its beat and `due` before each sleep (a memory store: no syscall, nothing that lets go of the GIL). When
+the heartbeat is LAG_THRESHOLD_S late, the companion runs `py-spy dump --nonblocking` on the process, at most one per
+beat and one every SPY_GAP_S, and appends it to `<lane>.<pid>.<n>.pyspy` next to the log. py-spy reads the process's memory
+without stopping it: a stack may come out garbled, the process cannot crash. It marks the thread that holds the GIL
+(`active+gil`). The record names the beat (`spy`) and the loop thread (`lt`: [native id, ident], py-spy prints one or
+the other); the builder matches them. `gc` is the
+garbage collector's collections per generation from the last `due` the watchdog reached on time to the record.
 """
 
 import asyncio
 import collections
+import gc
+import itertools
+import mmap
 import os
 import re
+import struct
+import subprocess
 import sys
 import threading
 import time
@@ -38,6 +53,14 @@ _HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # this pack
 _CURRENT = asyncio.tasks._current_tasks  # {loop: running task}; the C module's dict on 3.10 and 3.12
 _CORO = 0x80 | 0x100 | 0x200  # CO_COROUTINE, CO_ITERABLE_COROUTINE, CO_ASYNC_GENERATOR
 _LABELS = {}  # code object -> (name, short path, outside the stdlib and this package)
+SPY_POLL_S = 0.01  # how often the companion reads the heartbeat
+SPY_GAP_S = 0.5  # at most one py-spy dump per SPY_GAP_S in a process
+_SPY = None  # the Watch whose companion dumps this process
+_WATCHES = itertools.count()  # beats restart with each heartbeat: each companion gets its own file
+
+
+def _gc_counts():
+    return [g["collections"] for g in gc.get_stats()]
 
 
 def _code_info(code):
@@ -118,7 +141,9 @@ def _thread_name(tid):
 class Watch:
     """The watchdog of one event loop. Made, armed and told of late wake-ups by `auto.heartbeat`, in the loop thread."""
 
-    def __init__(self, loop, period, threshold, write):
+    def __init__(self, loop, period, threshold, write, out=None):
+        """`out`: (directory, lane) of the log, for the py-spy companion's file (None: no companion)."""
+        global _SPY
         self.loop, self.period, self.thr, self.write = loop, period, threshold, write
         self.ident, self.tid = threading.get_ident(), threading.get_native_id()
         self.kind = type(loop).__module__.split(".")[0]  # asyncio, uvloop
@@ -134,7 +159,35 @@ class Watch:
         except OSError:
             self.fd = None
         self.lock = threading.Lock()
-        self.beat, self.due, self.armed, self.end, self.on = 0, None, None, None, True
+        self.beat, self.due, self.armed, self.on = 0, None, None, True
+        self.ends = {}  # beat -> its late wake-up, until the watchdog writes its record
+        self.gc_due, self.mm, self.spy = None, None, None
+        from .sandbox_stacks import pyspy_binary
+
+        spy = pyspy_binary()
+        if out is None:
+            self.status = "off: no log"
+        elif spy is None:
+            self.status = "off: no py-spy (AGPROF_PYSPY, PATH or next to this Python)"
+        elif _SPY is not None:
+            self.status = "off: another loop's watchdog has the process's py-spy companion"
+        else:
+            from .ptrace import allow_ptrace
+
+            allow_ptrace()  # the companion is our child: Yama's ptrace_scope=1 lets only ancestors attach
+            n = next(_WATCHES)
+            shm = os.path.join(out[0], f".{out[1]}.{os.getpid()}.{n}.beat")
+            self.shm = shm
+            with open(shm, "wb") as fh:
+                fh.write(bytes(24))
+            with open(shm, "r+b") as fh:
+                self.mm = mmap.mmap(fh.fileno(), 24)
+            self.spy_name = f"{out[1]}.{os.getpid()}.{n}.pyspy"
+            self.spy = subprocess.Popen([sys.executable, "-I", "-S", os.path.abspath(__file__), spy, str(os.getpid()), shm,
+                                         os.path.join(out[0], self.spy_name), str(threshold)],
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # fmt: skip
+            _SPY = self
+            self.status = "ok"
         self.thread = threading.Thread(target=self._run, daemon=True, name="agprof-loopwatch")
         self.thread.start()
 
@@ -156,13 +209,21 @@ class Watch:
         self.armed = self.snap()
         self.due = due
         self.beat += 1
+        if self.mm is not None:  # `due` first, then the beat the companion keys on (it reads the beat twice)
+            struct.pack_into("q", self.mm, 16, int(due * 1e9))
+            struct.pack_into("q", self.mm, 8, self.beat)
 
     def woke(self, t0, t1):
         """The heartbeat woke late, after a stall from t0 to t1 (wall clock)."""
-        self.end = (self.beat, self.snap(), t0, t1, self.armed)
+        self.ends[self.beat] = (self.beat, self.snap(), t0, t1, self.armed)
 
     def stop(self):
+        global _SPY
         self.on = False
+        if self.mm is not None:
+            struct.pack_into("q", self.mm, 0, 1)  # the companion exits
+            self.mm.close()
+            self.mm, _SPY = None, None
         if self.fd is not None:
             fd, self.fd = self.fd, None
             try:
@@ -171,8 +232,27 @@ class Watch:
                 pass
 
     def _run(self):
+        try:
+            self._loop()
+            for b in list(self.ends):  # late wake-ups the heartbeat had before it stopped
+                self._missed(b)
+        finally:
+            if self.spy is not None:
+                try:
+                    self.spy.wait(timeout=15)  # a dump in progress finishes (py-spy's own timeout is 10 s)
+                except subprocess.TimeoutExpired:
+                    self.spy.kill()
+                try:
+                    os.unlink(self.shm)
+                except OSError:
+                    pass
+
+    def _loop(self):
         while self.on:
             beat, due = self.beat, self.due
+            # stalls of beats the watchdog never got to (short of the GIL while several went by): no sample
+            for b in [b for b in list(self.ends) if b < beat]:
+                self._missed(b)
             if due is None:
                 time.sleep(self.period)
                 continue
@@ -185,6 +265,8 @@ class Watch:
             start = self.snap()
             if start[0] - due > SAMPLE_S:  # the watchdog could not run at `due`: from where the heartbeat slept
                 start = None
+            else:
+                self.gc_due = _gc_counts()
             wait = due + self.thr - time.perf_counter()
             if wait > 0:
                 time.sleep(wait)
@@ -199,8 +281,8 @@ class Watch:
     def _missed(self, beat, start=None):
         """A stall the watchdog never saw while it lasted (it could not get the GIL): its record, with no sample, split
         from `start`, else from where the heartbeat went to sleep."""
-        end = self.end
-        if end is not None and end[0] == beat:
+        end = self.ends.pop(beat, None)
+        if end is not None:
             try:
                 self._write(end, start, collections.Counter(), collections.Counter(), 0, None)
             except Exception:
@@ -222,8 +304,8 @@ class Watch:
             n += 1
             time.sleep(SAMPLE_S)
         others1 = _threads_cpu(skip)
-        end = self.end
-        if end is None or end[0] != beat:  # the heartbeat stopped during the stall
+        end = self.ends.pop(beat, None)
+        if end is None:  # the heartbeat stopped during the stall
             return
         busy = max(((others1[k] - v, k) for k, v in others0.items() if k in others1), default=None)
         self._write(end, start, stacks, tasks, n, busy)
@@ -241,4 +323,37 @@ class Watch:
             rec.update(win=round(p1 - p0, 4), cpu=round(cpu, 4), rq=round((s1[1] - s0[1]) / 1e9, 4), oth=round(max(0.0, c1 - c0 - cpu), 4))
         if busy is not None and busy[0] > 0:
             rec["busy"] = [_thread_name(busy[1]), round(busy[0] / 1e9, 4)]
+        if self.gc_due is not None:
+            rec["gc"] = [b - a for a, b in zip(self.gc_due, _gc_counts())]
+        if self.spy is not None:
+            rec.update(spy=[self.spy_name, end[0]], lt=[self.tid, self.ident])
         self.write(rec)
+
+
+def _companion(spy, pid, shm, out, thr):
+    """Dump process `pid` with py-spy once its heartbeat is `thr` seconds late, at most once per beat and per SPY_GAP_S,
+    until the heartbeat stops or the process is gone. Each dump: a `== beat B t0 T0 t1 T1 rc RC` line (wall clock around
+    py-spy), then py-spy's output."""
+    thr_ns, done, last = int(thr * 1e9), 0, 0.0
+    with open(shm, "r+b") as fh:
+        mm = mmap.mmap(fh.fileno(), 24)
+    with open(out, "ab") as fh:
+        while os.getppid() == pid:
+            stop, beat, due = struct.unpack_from("qqq", mm)
+            if stop:
+                break
+            if beat and beat != done and time.monotonic_ns() > due + thr_ns and struct.unpack_from("q", mm, 8)[0] == beat \
+                    and time.monotonic() - last >= SPY_GAP_S:  # fmt: skip
+                done, last, t0 = beat, time.monotonic(), time.time()
+                try:
+                    r = subprocess.run([spy, "dump", "--pid", str(pid), "--nonblocking"], capture_output=True, timeout=10)
+                    body, rc = r.stdout + r.stderr[-2000:], r.returncode
+                except subprocess.TimeoutExpired:
+                    body, rc = b"", "timeout"
+                fh.write(f"== beat {beat} t0 {t0:.4f} t1 {time.time():.4f} rc {rc}\n".encode() + body)
+                fh.flush()
+            time.sleep(SPY_POLL_S)
+
+
+if __name__ == "__main__":
+    _companion(sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], float(sys.argv[5]))

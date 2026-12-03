@@ -768,7 +768,10 @@ async def heartbeat(period=0.1, cpu_every=None):
         if log is not None and _STATE is st:
             log.rec("stall", **rec)
 
-    watch = stalls.Watch(asyncio.get_running_loop(), period, LAG_THRESHOLD_S, write)
+    log = T._LOG
+    watch = stalls.Watch(asyncio.get_running_loop(), period, LAG_THRESHOLD_S, write, (log.out, log.lane) if log is not None else None)
+    if st is not None:
+        st.status.setdefault("stall_dumps", watch.status)
     try:
         while _STATE is st and st is not None:
             t = time.perf_counter()
