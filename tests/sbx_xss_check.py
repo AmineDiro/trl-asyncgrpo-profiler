@@ -94,9 +94,9 @@ try:
             ("every rollout's headline split, turn track, turn by turn, and every track item's detail and hover card", """(() => { for (const r of R.sbx.ros) { if (r.id == null) continue; sbxOpen(r.id);
                 for (const tz of ['agent', 'all']) { SBV.tz = tz; sbxTrack(); }
                 for (const it of SBV.track ? SBV.track.seq : []) { sbxPick(it); document.querySelector('#tip').innerHTML = sbTrackTip(it); } } })()"""),
-            ("every rollout turn by turn, folded and open, with every line's hover card", """(() => { for (const r of R.sbx.ros) { if (r.id == null) continue; sbxOpen(r.id);
-                for (const f of [0, 20]) { SB_FOLD_AT = f; sbxTurns(); }
-                for (const b of SBV.track ? sbTurnBlocks(SBV.track) : []) for (const ln of b.lines) document.querySelector('#tip').innerHTML = ln.kind === 'own' ? sbOwnTip(ln) : sbTrackTip(ln.it); } })()"""),
+            ("every rollout turn by turn, every turn in the side panel, with every step's hover card", """(() => { for (const r of R.sbx.ros) { if (r.id == null) continue; sbxOpen(r.id);
+                sbxTurns(); for (let q = 0; q < (SBV.blocks || []).length; q++) sbxTurnSet(q);
+                for (const b of SBV.blocks || []) for (const ln of b.lines) document.querySelector('#tip').innerHTML = ln.kind === 'own' ? sbOwnTip(ln) : sbTrackTip(ln.it); } })()"""),
             ("the pinned rollout's strip on the sandboxes lane and its tip", """(() => { for (const r of R.sbx.ros) { if (r.id == null) continue; TOOLS.pin = { tq: r.base, t0: r.t0, t1: r.end, ro: r.id };
                 drawLanes(); for (const it of (sbTrack(r) || { seq: [] }).seq) document.querySelector('#tip').innerHTML = sandboxLaneTip((c, t, b) => t + b, (it.t0 + it.t1) / 2); } })()"""),
         ]
