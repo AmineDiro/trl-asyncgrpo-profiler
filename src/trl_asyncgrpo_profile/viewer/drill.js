@@ -159,7 +159,8 @@ function renderDrill(force) {
     title = "Rollout worker"; desc = R.trainers.length || R.vllms.length || R.lanes.rollout ? "Spawned child process running an asyncio loop: sends prompts to vLLM, gathers groups, computes rewards and advantages, drops stale samples, pushes to the queue." : `No trainer, rollout worker or vLLM in this capture (an OpenEnv server profiled on its own): its rollouts and model calls are under Tools${R.sbx ? ", its sandboxes under Sandboxes" : ""}.`;
     T("req", "Requests", (p) => paneRequests(p, null));
     if (R.tl) T("tools", "Tools", paneTools);
-    if (R.loopStalls) T("loop", "Event loop", (p) => paneStalls(p, R.loopStalls, "rollout"));
+    if (R.loopStalls) T("loop", "Event loop stalls", (p) => paneStalls(p, R.loopStalls, "rollout"));
+    if (R.loopStalls && R.flames?.rollout) T("loopflame", "Event loop flame", (p) => paneCpu(p, "rollout", loopThread(R.loopStalls)));
     T("wall", "Wall-time flame", (p) => paneWall(p, id));
     for (const k of flameKeys(id)) T("cpu:" + k, /native/.test(k) ? "CPU stacks (native frames)" : "CPU stacks", (p) => paneCpu(p, k));
     T("res", "Resources", (p) => paneResources(p, id));
@@ -173,8 +174,8 @@ function renderDrill(force) {
     desc = "The Harbor/OpenEnv server that runs every sandbox: their start, commands, file copies and stop, and the proxy for the agents' model calls, on one asyncio event loop in one thread. While that loop is blocked, every sandbox call waits.";
     if (!s) T("all", "All OpenEnv servers", paneSrvTable);
     else {
-      T("loop", "Event loop", (p) => { p.innerHTML = srvNav(s); const q = document.createElement("div"); p.appendChild(q); paneSrvLoop(q, s); srvNavWire(p); });
-      if (R.flames?.[s.key]) T("cpu:" + s.key, "CPU stacks", (p) => { p.innerHTML = srvNav(s); const q = document.createElement("div"); p.appendChild(q); paneCpu(q, s.key); srvNavWire(p); });
+      T("loop", "Event loop stalls", (p) => { p.innerHTML = srvNav(s); const q = document.createElement("div"); p.appendChild(q); paneSrvLoop(q, s); srvNavWire(p); });
+      if (R.flames?.[s.key]) T("cpu:" + s.key, "Event loop flame", (p) => { p.innerHTML = srvNav(s); const q = document.createElement("div"); p.appendChild(q); paneCpu(q, s.key); srvNavWire(p); });
     }
   } else if (id === "queue") {
     title = "Rollout queue"; desc = "Multiprocessing queue between the rollout child and trainer rank 0. Depth near zero while the trainer waits means generation is the limit.";
@@ -202,7 +203,8 @@ function paneWall(p, id) {
   p.innerHTML = `<div class="crumbs"></div><canvas class="flame"></canvas><p class="small">Width = wall time in the window. Red blocks are time spent blocked on another component. Click to zoom, click the top bar to zoom out.</p>`;
   new Flame($("canvas", p), wallTree(id, STATS), { color: wallColor, fmt: fmtS, onZoom: (a, f) => crumbs($(".crumbs", p), a, f), label: (n) => (STAGES[n.name] ? stageLabel(n.name) : n.name), hatch: (n) => STAGES[n.name]?.blocked, kind: (n) => (STAGES[n.name]?.blocked ? "blocked on another component" : (typeof WHAT !== "undefined" && WHAT[n.name]) || "") });
 }
-function paneCpu(p, key) {
+// thread: open zoomed on that thread's root (a flame with one root per thread)
+function paneCpu(p, key, thread) {
   const F = R.flames[key];
   const tot = Object.values(F.stacks).reduce((a, b) => a + b, 0);
   p.innerHTML = `<div class="small">py-spy, ${fmtN(tot)} samples at ${esc(F.rate_hz)} Hz over ${fmtS(F.window[1] - F.window[0])} (t = ${fmtS(F.window[0])} → ${fmtS(F.window[1])}) of <b>${esc(key)}</b>${F.thread ? `, its ${esc(F.thread)} thread only (“${esc(SRV_IDLE)}” is the loop waiting for I/O: ${pct((F.idle_samples || 0) / Math.max(1, F.total_samples || tot))} of the samples)` : ""}. Hatched red frames are blocking calls (waits, locks, sleeps, socket reads, CUDA syncs).</div>
@@ -210,12 +212,13 @@ function paneCpu(p, key) {
   <div class="legend" style="border:0;padding:0">${Object.entries(KIND_COL).map(([k, c]) => `<span><i style="background:var(${c})"></i>${{ block: "blocking", torch: "torch / CUDA", vllm: "vLLM", trl: "TRL", io: "asyncio / HTTP / IPC", py: "other Python", native: "native" }[k]}</span>`).join("")}</div>
   <h4 style="margin:8px 0 0;font-size:14px">Top self time</h4><div class="selftop"></div>`;
   const root = stacksToTree(F.stacks, key);
-  new Flame($("canvas", p), root, { color: (n) => cssv(KIND_COL[frameKind(n.name)]), hatch: (n) => frameKind(n.name) === "block", kind: (n) => KIND_LABEL[frameKind(n.name)], fmt: (v) => `${fmtN(v)} samples (${fmtS(v / F.rate_hz)})`, onZoom: (a, f) => crumbs($(".crumbs", p), a, f) });
-  // self time table
+  const fl = new Flame($("canvas", p), root, { color: (n) => cssv(KIND_COL[frameKind(n.name)]), hatch: (n) => frameKind(n.name) === "block", kind: (n) => KIND_LABEL[frameKind(n.name)], fmt: (v) => `${fmtN(v)} samples (${fmtS(v / F.rate_hz)})`, onZoom: (a, f) => crumbs($(".crumbs", p), a, f) });
+  const z = thread && root.ch.find((c) => c.name.endsWith(": " + thread)); if (z) { fl.zoom = z; fl.draw(); }
+  // self time table (of that thread only when zoomed on one)
   const self = new Map();
-  for (const [st, n] of Object.entries(F.stacks)) { const f = st.split(";").pop(); self.set(f, (self.get(f) || 0) + n); }
+  for (const [st, n] of Object.entries(F.stacks)) if (!z || st.startsWith(z.name + ";")) { const f = st.split(";").pop(); self.set(f, (self.get(f) || 0) + n); }
   const top = [...self.entries()].sort((a, b) => b[1] - a[1]).slice(0, 12);
-  $(".selftop", p).innerHTML = `<table><tr><th>frame</th><th>kind</th><th class="n">share</th></tr>${top.map(([f, n]) => `<tr><td class="mono" style="font-size:12px;word-break:break-all">${esc(f)}</td><td>${frameKind(f)}</td><td class="n">${pct(n / tot, 1)}</td></tr>`).join("")}</table>`;
+  $(".selftop", p).innerHTML = `<table><tr><th>frame</th><th>kind</th><th class="n">share</th></tr>${top.map(([f, n]) => `<tr><td class="mono" style="font-size:12px;word-break:break-all">${esc(f)}</td><td>${frameKind(f)}</td><td class="n">${pct(n / (z ? z.v : tot), 1)}</td></tr>`).join("")}</table>`;
 }
 function paneKernels(p) {
   const K = R.kernels;

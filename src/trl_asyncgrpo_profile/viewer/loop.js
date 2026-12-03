@@ -4,7 +4,8 @@
 // sampled the loop thread's stack every 20 ms while it lasted and split it into on CPU / waiting for a core / off CPU,
 // and a companion process ran py-spy on it once it began, GIL or not (`dump`; `gil`: the thread py-spy saw holding it).
 const LOOP_PARTS = [["cpu", "on CPU", "--c-fwd"], ["rq", "waiting for a core", "--c-pause"], ["off", "off CPU (sleep, I/O, GIL or a lock)", "--c-opt"]];
-const LOOPV = {};   // per pane id: {sel: index of the stall open, fn: function filter}
+const LOOP_COLS = ["--c-wait", "--c-gen", "--c-score", "--c-bp", "--c-bwd", "--c-xfer"];   // the six causes with the most blocked time; the rest --c-other
+const LOOPV = {};   // per pane id: {sel: index of the stall open, fn: the cause shown}
 
 // the stalls of a bundle from anyone: numbers where numbers are drawn, strings where strings are shown
 function prepStalls(x) {
@@ -24,12 +25,10 @@ function prepStalls(x) {
   })).sort((a, b) => a.t - b.t);
   return stalls.length ? { loop: str(x.loop), frames, stacks, stalls } : null;
 }
-// a task label in a table cell: its name and the last three coroutines of its chain
-const loopTask = (t) => { const i = t.indexOf(": "), c = i < 0 ? [] : t.slice(i + 2).split(" > "); return c.length > 3 ? `${t.slice(0, i)}: … > ${c.slice(-3).join(" > ")}` : t; };
 // "name (file:line)" -> "name (file)"
 const loopFn = (label) => label.replace(/:\d+\)$/, ")");
-// what a stack was blocked in: its innermost callback frame outside the standard library, else its innermost callback
-// frame, else (no callback running) its innermost frame
+// what a sampled stack was blocked in: its innermost callback frame outside the standard library, else its innermost
+// callback frame, else (no callback running) its innermost frame
 function loopBlocker(L, k) {
   const [ids, b, f] = L.stacks[k];
   if (f >= 0 && f < ids.length) return loopFn(L.frames[ids[f]]);
@@ -38,72 +37,72 @@ function loopBlocker(L, k) {
 }
 // a stack's innermost frame outside the standard library, else its innermost frame
 const loopLeaf = (L, k) => { const [ids, , f] = L.stacks[k]; return ids.length ? loopFn(L.frames[ids[f >= 0 && f < ids.length ? f : ids.length - 1]]) : "no frame"; };
-// a stall's length split by its blockers: {blocker: seconds}. A stall with the GIL held by another thread is that
-// thread's innermost frame in the py-spy dump; else the samples' blockers; with no sample, the loop thread's stack in the
-// dump; with neither, one "no sample" part
+// the stacks a stall is counted on, [[stack index, weight]]: the GIL holder's when another thread held the GIL, else the
+// loop thread's samples, else the loop thread in the py-spy dump
+const loopStacks = (s) => (s.gil != null && s.gst != null ? [[s.gst, 1]] : s.st.length ? s.st : s.dump[0]?.[0].startsWith("loop: ") ? [[s.dump[0][2], 1]] : []);
+// the loop thread's name in the py-spy dumps (the rollout worker's flame has one root per thread)
+const loopThread = (L) => L.stalls.find((s) => s.dump[0]?.[0].startsWith("loop: "))?.dump[0][0].slice(6) || "MainThread";
+// a stall's length split by cause, {cause: seconds}: "[GIL: thread] frame" when another thread held the GIL, else each
+// sampled stack's blocker (by its share of the samples), else the loop thread's frame in the dump
 function loopSplit(L, s) {
-  const tot = s.st.reduce((a, v) => a + v[1], 0), out = {};
-  if (s.gil != null) { out[`[${s.gil}] ${s.gst != null ? loopLeaf(L, s.gst) : "no Python frame"}`] = s.d; return out; }
-  if (!tot && s.dump.length && s.dump[0][0].startsWith("loop: ")) { out[loopLeaf(L, s.dump[0][2])] = s.d; return out; }
-  if (!tot) { out["no sample (the watchdog did not get the GIL during the stall)"] = s.d; return out; }
-  for (const [k, c] of s.st) { const f = loopBlocker(L, k); out[f] = (out[f] || 0) + (s.d * c) / tot; }
+  const ks = loopStacks(s), tot = ks.reduce((a, v) => a + v[1], 0), out = {};
+  if (s.gil != null) out[`[GIL: ${s.gil}] ${s.gst != null ? loopLeaf(L, s.gst) : "no Python frame"}`] = s.d;
+  else if (!tot) out["no stack sample"] = s.d;
+  else for (const [k, c] of ks) { const f = s.st.length ? loopBlocker(L, k) : loopLeaf(L, k); out[f] = (out[f] || 0) + (s.d * c) / tot; }
   return out;
 }
 function loopBar(s, w = 120) {
-  if (s.cpu == null) return `<span class="small">not measured</span>`;
-  const t = LOOP_PARTS.map(([k, l]) => `${l} ${pct(s[k])}`).join(", ");
-  return `<span title="${esc(t)}" style="display:inline-flex;width:${w}px;height:10px;border-radius:3px;overflow:hidden;background:var(--soft);vertical-align:-1px">${LOOP_PARTS.map(([k, , c]) => `<i style="width:${100 * s[k]}%;background:var(${c})"></i>`).join("")}</span>`;
+  if (s.cpu == null) return `<span class="small">CPU split not measured</span>`;
+  return `<span style="display:inline-flex;width:${w}px;height:10px;border-radius:3px;overflow:hidden;background:var(--soft);vertical-align:-1px">${LOOP_PARTS.map(([k, , c]) => `<i style="width:${100 * s[k]}%;background:var(${c})"></i>`).join("")}</span> ${LOOP_PARTS.map(([k, l]) => `${l.split(" (")[0]} <b class="mono">${pct(s[k])}</b>`).join(", ")}`;
 }
-// the pane: totals and the split over the window, blocked time by function, the stalls (longest first), one open
+// the pane: one line of totals, blocked time by cause (click: only its stalls), the stalls on the window's time axis
+// (height = length, colour = cause), and the stall open (the longest shown unless one was clicked)
 function paneStalls(p, L, id) {
-  const V = (LOOPV[id] ||= { sel: null, fn: null }), S = STATS;
-  const inW = L.stalls.map((s, i) => [s, i]).filter(([s]) => s.t + s.d >= S.w0 && s.t <= S.w1);
-  const tot = inW.reduce((a, [s]) => a + s.d, 0), parts = {};
-  for (const [k] of LOOP_PARTS) parts[k] = inW.reduce((a, [s]) => a + (s.cpu == null ? 0 : s.d * s[k]), 0);
-  const fns = {};
-  for (const [s, i] of inW) for (const [f, v] of Object.entries(loopSplit(L, s))) { const e = (fns[f] ||= { s: 0, n: 0, ids: new Set() }); e.s += v; if (!e.ids.has(i)) { e.ids.add(i); e.n++; } }
-  const fnRows = Object.entries(fns).sort((a, b) => b[1].s - a[1].s).slice(0, 15);
-  const list = inW.filter(([, i]) => !V.fn || fns[V.fn]?.ids.has(i)).sort((a, b) => b[0].d - a[0].d).slice(0, 60);
-  const legend = LOOP_PARTS.map(([, l, c]) => `<span style="margin-right:12px"><i style="display:inline-block;width:10px;height:10px;border-radius:2px;background:var(${c});vertical-align:-1px"></i> ${l}</span>`).join("");
-  const top = (s) => { const e = Object.entries(loopSplit(L, s)).sort((a, b) => b[1] - a[1])[0]; return e[0].startsWith("no sample") ? `<span class="small">no sample</span>` : esc(e[0]); };
-  p.innerHTML = `<h4 style="margin:10px 0 2px;font-size:14px">Stalls with stacks</h4>
-  <p class="small">${L.loop ? `${esc(L.loop)} loop. ` : ""}In the window: <b class="mono">${fmtI(inW.length)}</b> stalls, blocked <b class="mono">${fmtS(tot)}</b>${tot ? `: on CPU <b class="mono">${fmtS(parts.cpu)}</b>, waiting for a core <b class="mono">${fmtS(parts.rq)}</b>, off CPU <b class="mono">${fmtS(parts.off)}</b>` : ""}. A watchdog thread sampled the loop thread's stack every 20 ms during each stall and read its scheduler counters at the start and end.</p>
-  <p class="small">${legend}</p>
-  <h4 style="margin:10px 0 2px;font-size:14px">Blocked time by function</h4>
-  <p class="small">Innermost frame of the running callback outside the standard library; each stall's length is split by its samples. A stall while another thread held the GIL counts under that thread's innermost frame, as <span class="mono">[thread] function</span>.${V.fn ? ` Showing the stalls in <b>${esc(V.fn)}</b> <button class="lnk loop-fn-clear">show all</button>` : " Click a row to list only its stalls."}</p>
-  ${fnRows.length ? `<table class="ttab calls loop-fns"><thead><tr><th>function</th><th class="n">blocked</th><th class="n">stalls</th><th></th></tr></thead><tbody>${fnRows.map(([f, e]) => `<tr data-fn="${esc(f)}"${V.fn === f ? ' class="cur"' : ""}><td class="mono" style="font-size:12px;overflow-wrap:anywhere">${esc(f)}</td><td class="n mono">${fmtS(e.s)}</td><td class="n mono">${fmtI(e.n)}</td><td style="width:130px"><span style="display:inline-block;height:8px;border-radius:2px;background:var(--c-wait);width:${(120 * e.s) / fnRows[0][1].s}px"></span></td></tr>`).join("")}</tbody></table>` : `<p class="small">No stall in the window.</p>`}
-  <h4 style="margin:10px 0 2px;font-size:14px">Stalls, longest first</h4>
-  ${list.length ? `<table class="ttab calls loop-stalls"><thead><tr><th class="n">at</th><th class="n">length</th><th>CPU split</th><th>task</th><th>blocked in</th></tr></thead><tbody>${list.map(([s, i]) => `<tr data-i="${i}"${V.sel === i ? ' class="cur"' : ""}><td class="n mono">${fmtS(s.t)}</td><td class="n mono">${fmtS(s.d)}</td><td>${loopBar(s)}</td><td class="mono" style="font-size:12px;overflow-wrap:anywhere" title="${esc(s.task ?? "")}">${s.task == null ? "–" : esc(loopTask(s.task))}</td><td class="mono" style="font-size:12px;overflow-wrap:anywhere">${top(s)}</td></tr>${V.sel === i ? `<tr class="loop-open"><td colspan="5">${loopStall(L, s)}</td></tr>` : ""}`).join("")}</tbody></table>${inW.length > list.length ? `<p class="small">The ${fmtI(list.length)} longest of ${fmtI(inW.length)}.</p>` : ""}` : `<p class="small">No stall in the window.</p>`}`;
-  $$(".loop-fns tr[data-fn]", p).forEach((tr) => (tr.onclick = () => { V.fn = V.fn === tr.dataset.fn ? null : tr.dataset.fn; V.sel = null; paneStalls(p, L, id); }));
-  const clr = $(".loop-fn-clear", p); if (clr) clr.onclick = () => { V.fn = null; paneStalls(p, L, id); };
-  $$(".loop-stalls tr[data-i]", p).forEach((tr) => (tr.onclick = () => { V.sel = V.sel === +tr.dataset.i ? null : +tr.dataset.i; paneStalls(p, L, id); }));
-  $$(".loop-at", p).forEach((b) => (b.onclick = (e) => { e.stopPropagation(); const t = +b.dataset.t, d = +b.dataset.d; zoomTo(t - Math.max(2, 4 * d), t + d + Math.max(2, 4 * d)); }));
+  if (!L) { p.innerHTML = `<p class="small">No stall recorded.</p>`; return; }
+  const S = STATS, V = (LOOPV[id] ||= { sel: null, fn: null }), span = Math.max(1e-9, S.w1 - S.w0);
+  const inW = L.stalls.map((s, i) => [s, i]).filter(([s]) => s.t + s.d >= S.w0 && s.t <= S.w1), fns = {}, top = {}, agg = { d: 0, m: 0, cpu: 0, rq: 0, off: 0 };
+  for (const [s, i] of inW) {
+    const sp = Object.entries(loopSplit(L, s)).sort((a, b) => b[1] - a[1]); top[i] = sp[0][0];
+    for (const [f, v] of sp) { const e = (fns[f] ||= { s: 0, ids: new Set() }); e.s += v; e.ids.add(i); }
+    agg.d += s.d; if (s.cpu != null) { agg.m += s.d; for (const [k] of LOOP_PARTS) agg[k] += s.d * s[k]; }
+  }
+  const rows = Object.entries(fns).sort((a, b) => b[1].s - a[1].s), ci = new Map(rows.map(([f], k) => [f, LOOP_COLS[k] || "--c-other"]));
+  if (V.fn && !fns[V.fn]) V.fn = null;
+  const on = (i) => !V.fn || fns[V.fn].ids.has(i), shown = inW.filter(([, i]) => on(i));
+  if (!shown.some(([, i]) => i === V.sel)) V.sel = shown.length ? shown.reduce((a, b) => (b[0].d > a[0].d ? b : a))[1] : null;
+  const dmax = arrMax(inW.map(([s]) => s.d), 0) || 1, H = 44, sw = (c) => `<i style="display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;vertical-align:-1px;background:var(${c})"></i>`;
+  const strip = inW.map(([s, i]) => { const h = Math.max(4, ((H - 4) * s.d) / dmax); return `<rect data-i="${i}" x="${(1000 * (s.t - S.w0)) / span}" y="${H - h}" width="${Math.max(3, (1000 * s.d) / span)}" height="${h}" vector-effect="non-scaling-stroke" style="fill:var(${ci.get(top[i])});${on(i) ? "" : "opacity:.15;"}${i === V.sel ? "stroke:var(--ink);stroke-width:2" : ""}"${on(i) ? "" : ' class="off"'}><title>${fmtS(s.t)}: blocked ${fmtS(s.d)} in ${esc(top[i])}</title></rect>`; }).join("");
+  p.innerHTML = `<p style="margin:10px 0 4px"><b class="mono">${fmtI(inW.length)}</b> stalls in the window, <b class="mono">${fmtS(agg.d)}</b> blocked (${pct(agg.d / span, 1)} of it), longest <b class="mono">${fmtS(inW.length ? dmax : 0)}</b>. <span class="small">A stall: the loop woke a 100 ms timer 50 ms or more late.</span></p>
+  ${agg.m ? `<p class="small" style="margin:0">While blocked: ${loopBar({ cpu: agg.cpu / agg.m, rq: agg.rq / agg.m, off: agg.off / agg.m })}</p>` : ""}
+  ${rows.length ? `<h4 style="margin:12px 0 2px;font-size:14px">Blocked time by cause</h4>
+  <p class="small" style="margin:0">Cause: the innermost frame of the running callback outside the standard library, or <span class="mono">[GIL: thread] frame</span> when another thread held the GIL. ${V.fn ? `<button class="lnk loop-fn-clear">show all</button>` : "Click one to show only its stalls."}</p>
+  <table class="ttab calls loop-fns"><tbody>${rows.slice(0, 12).map(([f, e]) => `<tr data-fn="${esc(f)}"${V.fn === f ? ' class="cur"' : ""}><td class="mono" style="font-size:12px;overflow-wrap:anywhere">${sw(ci.get(f))}${esc(f)}</td><td style="width:160px"><span style="display:inline-block;height:8px;border-radius:2px;background:var(${ci.get(f)});width:${(150 * e.s) / rows[0][1].s}px"></span></td><td class="n mono">${fmtS(e.s)}</td><td class="n small">${fmtI(e.ids.size)} stall${e.ids.size > 1 ? "s" : ""}</td></tr>`).join("")}</tbody></table>
+  <h4 style="margin:12px 0 2px;font-size:14px">Stalls over the window</h4>
+  <svg class="loop-strip" viewBox="0 0 1000 ${H}" preserveAspectRatio="none" style="display:block;width:100%;height:${H}px;background:var(--soft);border-radius:4px;cursor:pointer">${strip}</svg>
+  <div class="small" style="display:flex;justify-content:space-between"><span>${fmtS(S.w0)}</span><span>height = length · click a stall to open it</span><span>${fmtS(S.w1)}</span></div>
+  ${V.sel != null ? loopStall(L, L.stalls[V.sel], top[V.sel], ci.get(top[V.sel])) : ""}` : `<p class="small">No stall in the window.</p>`}`;
+  const again = () => paneStalls(p, L, id);
+  $$(".loop-fns tr[data-fn]", p).forEach((tr) => (tr.onclick = () => { V.fn = V.fn === tr.dataset.fn ? null : tr.dataset.fn; again(); }));
+  const clr = $(".loop-fn-clear", p); if (clr) clr.onclick = () => { V.fn = null; again(); };
+  $$(".loop-strip rect", p).forEach((r) => (r.onclick = () => { V.sel = +r.dataset.i; again(); }));
+  $$(".loop-at", p).forEach((b) => (b.onclick = () => { const t = +b.dataset.t, d = +b.dataset.d; zoomTo(t - Math.max(2, 4 * d), t + d + Math.max(2, 4 * d)); }));
+  const cv = $(".loop-flame", p); if (cv) loopFlame(cv, L, L.stalls[V.sel], top[V.sel], ci.get(top[V.sel]));
 }
-// one stall: its numbers, its tasks, then each sampled stack root to leaf (the loop's own frames faint, the frame it
-// is counted under in bold)
-function loopStall(L, s) {
-  const sec = (k) => (s.cpu == null ? "–" : fmtS(s.d * s[k]));
-  const nums = s.cpu == null ? "No scheduler counters (no /proc schedstat)." : `${LOOP_PARTS.map(([k, l]) => `${l} <b class="mono">${pct(s[k])}</b> (${sec(k)})`).join(" · ")}${s.win != null && s.win > s.d + 0.03 ? ` · measured over ${fmtS(s.win)}: the watchdog could not read the counters at the stall's start, so the window starts at the heartbeat's sleep` : ""}`;
-  const oth = s.oth != null ? `Other threads of the process on CPU: <b class="mono">${s.oth.toFixed(2)}</b> cores${s.busy ? `, busiest <b>${esc(s.busy[0])}</b> ${fmtS(s.busy[1])}` : ""}.` : "";
-  const tot = s.st.reduce((a, v) => a + v[1], 0);
-  const stacks = s.st.slice().sort((a, b) => b[1] - a[1]).map(([k, c]) => {
-    const [ids, b, f] = L.stacks[k], cf = f >= 0 ? f : ids.length - 1;
-    return `<div style="margin:6px 0 0"><div class="small"><b class="mono">${fmtI(c)}</b> of ${fmtI(tot)} samples</div><ol class="mono" style="margin:2px 0 0;padding-left:28px;font-size:12px;line-height:1.45">${ids.map((fi, j) => `<li${j < b ? ' style="color:var(--muted);opacity:.75"' : ""}>${j === cf ? `<b>${esc(L.frames[fi])}</b>` : esc(L.frames[fi])}</li>`).join("")}</ol></div>`;
-  }).join("");
-  return `<div style="padding:4px 0 8px">
-    <p class="small" style="margin:0">${fmtS(s.t)} → ${fmtS(s.t + s.d)}, ${fmtS(s.d)}. ${nums}</p>
-    ${oth ? `<p class="small" style="margin:2px 0 0">${oth}</p>` : ""}
-    <p class="small" style="margin:2px 0 0">Task: ${s.tasks.length ? s.tasks.map(([t, c]) => `<span class="mono">${esc(t)}</span> (${fmtI(c)})`).join(", ") : "–"} <button class="lnk loop-at" data-t="${s.t}" data-d="${s.d}">show on the timeline</button></p>
-    ${s.gil != null ? `<p class="small" style="margin:2px 0 0">GIL held by <b>${esc(s.gil)}</b> when py-spy looked.</p>` : ""}
-    ${s.gc && s.gc.some((v) => v) ? `<p class="small" style="margin:2px 0 0">Garbage collections from the heartbeat before the stall to just after it: ${s.gc.map((v, g) => `generation ${g} <b class="mono">${fmtI(v)}</b>`).join(", ")}.</p>` : ""}
-    ${stacks || `<p class="small">No stack sample: the watchdog thread did not get the GIL while the stall lasted.</p>`}
-    ${s.dump.length ? `<h5 style="margin:10px 0 2px;font-size:13px">Every thread, py-spy dump from outside the process${s.pd ? ` ${fmtS(s.pd[0])} after the stall began (took ${fmtS(s.pd[1])})` : ""}</h5>${loopDump(L, s.dump)}` : ""}
-    <p class="small" style="margin:6px 0 0">Faint: the loop's own frames. Bold: the frame the stall is counted under.</p></div>`;
+// the stall open: its numbers, its tasks, the stack it is counted on as a flame (the cause frame in the cause's colour),
+// and every thread of the py-spy dump with its innermost frame
+function loopStall(L, s, cause, col) {
+  const tot = loopStacks(s).reduce((a, v) => a + v[1], 0);
+  const facts = [`${fmtS(s.t)} → ${fmtS(s.t + s.d)}, blocked <b class="mono">${fmtS(s.d)}</b>`, loopBar(s, 90), s.gil != null ? `GIL held by <b>${esc(s.gil)}</b>` : "",
+    s.oth != null ? `other threads on CPU <b class="mono">${s.oth.toFixed(2)}</b> cores${s.busy ? ` (most: ${esc(s.busy[0])})` : ""}` : "", s.gc?.some((v) => v) ? `garbage collections ${s.gc.join(" / ")} (generation 0 / 1 / 2)` : ""];
+  return `<div class="loop-open" style="margin:10px 0 0;padding:8px 10px;border:1px solid var(--line);border-left:4px solid var(${col});border-radius:4px">
+    <p class="small" style="margin:0">${facts.filter(Boolean).join(" · ")} <button class="lnk loop-at" data-t="${s.t}" data-d="${s.d}">show on the timeline</button></p>
+    <p class="small" style="margin:4px 0 0">Cause <b class="mono">${esc(cause)}</b> · task ${s.tasks.length ? s.tasks.map(([t, c]) => `<span class="mono">${esc(t)}</span> (${fmtI(c)})`).join(", ") : "–"}</p>
+    <p class="small" style="margin:6px 0 2px">${!tot ? "No stack: the watchdog did not get the GIL while the stall lasted, and no py-spy dump." : s.gil != null ? `${esc(s.gil)}'s stack in the py-spy dump` : s.st.length ? `The loop thread's stack, ${fmtI(tot)} samples (the loop's own outer frames left out)` : "The loop thread's stack in the py-spy dump"}</p>
+    ${tot ? `<canvas class="flame loop-flame"></canvas>` : ""}
+    ${s.dump.length ? `<details style="margin:6px 0 0"><summary class="small">Every thread in the py-spy dump (${s.dump.length})${s.pd ? `, ${fmtS(s.pd[0])} after the stall began` : ""}</summary>${s.dump.map(([n, st, k]) => `<div class="small mono"${st.includes("gil") ? ' style="font-weight:600"' : ""}>${esc(n)} · ${esc(st)} · ${esc(loopLeaf(L, k))}</div>`).join("")}</details>` : ""}</div>`;
 }
-// one py-spy dump: each thread's stack root to leaf with py-spy's status, the loop thread first, the GIL holder marked
-function loopDump(L, d) {
-  return d.map(([name, status, k]) => {
-    const [ids, , f] = L.stacks[k], cf = f >= 0 ? f : ids.length - 1, hold = status.includes("gil");
-    return `<div style="margin:6px 0 0"><div class="small"><b>${esc(name)}</b> <span class="mono"${hold ? ' style="color:var(--c-wait)"' : ""}>${esc(status)}${hold ? ", holds the GIL" : ""}</span></div>${ids.length ? `<ol class="mono" style="margin:2px 0 0;padding-left:28px;font-size:12px;line-height:1.45">${ids.map((fi, j) => `<li>${j === cf ? `<b>${esc(L.frames[fi])}</b>` : esc(L.frames[fi])}</li>`).join("")}</ol>` : `<p class="small mono" style="margin:2px 0 0">no Python frame</p>`}</div>`;
-  }).join("");
+function loopFlame(cv, L, s, cause, col) {
+  const ks = loopStacks(s), tot = ks.reduce((a, v) => a + v[1], 0), fr = cause.replace(/^\[GIL: .*?\] /, ""), st = {};
+  for (const [k, c] of ks) { const [ids, b] = L.stacks[k], key = ids.slice(Math.min(b, ids.length - 1)).map((i) => L.frames[i]).join(";"); if (ids.length) st[key] = (st[key] || 0) + c; }
+  new Flame(cv, stacksToTree(st, s.gil != null ? `thread ${s.gil}` : "event loop thread"), { color: (n) => cssv(loopFn(n.name) === fr ? col : "--c-collate"), fmt: (v) => (s.st.length && s.gil == null ? `${fmtI(v)} of ${fmtI(tot)} samples` : "py-spy dump") });
 }

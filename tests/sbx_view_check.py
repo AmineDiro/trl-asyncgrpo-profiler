@@ -15,9 +15,9 @@ have (0 for a bundle with no inside records); --calls: names the Tools -> Calls 
 has stacks: check its flame, the flame of its `python3` tool call (a click on that command's row) and the stacks note;
 --quick: only the checks on every rollout, the pager, the keyboard and phone width (a real capture's bundle);
 --envsrv N: the bundle has N OpenEnv servers with loop stalls: their lane ("OpenEnv server event loop"; several: one
-summary row that opens into one row per server), the hover on a stall, a click into a server's view (its numbers, the
-longest stalls, back to the timeline), with several the table of servers (sort, previous / next round, back to the
-table), the line in Sandboxes -> All rollouts; --envsrv-stacks: the first server sampled itself (flame, self time, idle).
+summary row that opens into one row per server), the hover on a stall, a click into a server's view (its totals, the
+blocked time by cause, the stalls' strip, a cause filtering it, a stall open with its stack, back to the timeline), with several the table of servers (sort, previous / next round, back to the
+table), the line in Sandboxes -> All rollouts; --envsrv-stacks: the first server sampled itself (its Event loop flame tab: flame, self time, idle).
 """
 import argparse, os, socket, subprocess, sys, time, zlib
 from pathlib import Path
@@ -141,44 +141,65 @@ def envsrv_check(page, sfx):
     else:
         x, y = at("*")
     page.mouse.click(x, y); page.wait_for_timeout(600)
-    st = page.evaluate("({sel: selNode, cur: SRVV.cur, title: document.querySelector('#d-title').innerText, tabs: [...document.querySelectorAll('#d-tabs button')].map((b) => b.innerText), pick: [...document.querySelectorAll('#d-pick button')].filter((b) => /OpenEnv/.test(b.innerText)).map((b) => [b.innerText, b.getAttribute('aria-pressed')]), pane: document.querySelector('#d-pane').innerText, stalls: document.querySelectorAll('#d-pane .srv-at, #d-pane .loop-stalls tr[data-i]').length})")
+    st = page.evaluate("({sel: selNode, cur: SRVV.cur, title: document.querySelector('#d-title').innerText, tabs: [...document.querySelectorAll('#d-tabs button')].map((b) => b.innerText), pick: [...document.querySelectorAll('#d-pick button')].filter((b) => /OpenEnv/.test(b.innerText)).map((b) => [b.innerText, b.getAttribute('aria-pressed')]), pane: document.querySelector('#d-pane').innerText, stalls: document.querySelectorAll('#d-pane .loop-strip rect').length})")
     pick = "OpenEnv server" if n == 1 else f"OpenEnv servers ({n})"
     need(st["sel"] == "envsrv" and st["pick"] == [[pick, "true"]], f"the drilldown picker has one entry for the OpenEnv servers, open ({st['pick']})")
     need(st["title"] == ("OpenEnv server" if n == 1 else "OpenEnv server 0"), f"a click on a server's row opens that server's view ({st['title']!r})")
-    need(st["tabs"] == (["Event loop", "CPU stacks"] if args.envsrv_stacks else ["Event loop"]), f"the server view's tabs ({st['tabs']})")
-    need("blocked" in st["pane"] and "In the window" in st["pane"] and st["stalls"] >= 1, f"Event loop gives the stalls in the whole capture and in the window, and the longest ones ({st['stalls']} listed)")
+    need(st["tabs"] == (["Event loop stalls", "Event loop flame"] if args.envsrv_stacks else ["Event loop stalls"]), f"the server view's tabs ({st['tabs']})")
+    need("stalls in the window" in st["pane"] and "blocked" in st["pane"] and "longest" in st["pane"] and st["stalls"] >= 1, f"Event loop stalls: one line of totals and the stalls on the time strip ({st['stalls']} drawn)")
     page.locator("#drill").screenshot(path=str(out / f"envsrv-loop{sfx}.png"))
-    if page.evaluate("!!R.srv[0].stalls"):  # stalls with stacks: by function, the list, one open with its stack
-        page.evaluate("zoomTo(0, 1e6)"); page.wait_for_timeout(400)
+    page.evaluate("zoomTo(0, 1e6)"); page.wait_for_timeout(400)
+    # the stall open by default is the longest; a click on another mark of the strip opens that one
+    L = "R.srv[0].stalls || {stalls: R.srv[0].lag.map(([t, d]) => ({t, d}))}"
+    i_long = page.evaluate(f"(() => {{ const a = ({L}).stalls; return a.indexOf(a.reduce((x, y) => (y.d > x.d ? y : x))); }})()")
+    need(page.evaluate("LOOPV.envsrv_0.sel") == i_long and page.locator("#d-pane .loop-open").count() == 1, f"the longest stall is open ({page.evaluate('LOOPV.envsrv_0.sel')} vs {i_long})")
+    if page.evaluate("!!R.srv[0].stalls"):  # stalls with stacks: blocked time by cause, the strip, one open with its stack as a flame
         pane = page.locator("#d-pane").inner_text()
-        need("Blocked time by function" in pane and "_untar (harbor/environments/base.py)" in pane and "Stalls, longest first" in pane,
-             "Event loop gives the blocked time by function and the stalls with their task and frame")
-        page.locator("#d-pane .loop-stalls tr[data-i]").first.click(); page.wait_for_timeout(400)
+        need("Blocked time by cause" in pane and "Stalls over the window" in pane and page.locator("#d-pane .loop-fns tr[data-fn]").count() >= 1, "Event loop stalls gives the blocked time by cause and the strip")
         det = page.locator("#d-pane .loop-open").inner_text()
-        need("_untar (harbor/environments/base.py:77)" in det and "Task-12: Trial.run" in det and "on CPU 80%" in det and "45 of 57 samples" in det,
-             f"a click on a stall opens its split, task and stacks ({det[:160]!r})")
+        need(page.locator("#d-pane .loop-open canvas.loop-flame").count() == 1 or "No stack" in det, f"the open stall draws its stack as a flame ({det[:160]!r})")
+        if not args.quick:
+            need("_untar (harbor/environments/base.py)" in pane and "Task-12: Trial.run" in det and "on CPU 80%" in det and "57 samples" in det,
+                 f"the open stall gives its cause, task, CPU split and samples ({det[:200]!r})")
         page.locator("#drill").screenshot(path=str(out / f"envsrv-stall-open{sfx}.png"))
+        other = page.evaluate(f"[...document.querySelectorAll('#d-pane .loop-strip rect')].map((r) => +r.dataset.i).find((i) => i !== {i_long})")
+        if other is not None:
+            page.locator(f'#d-pane .loop-strip rect[data-i="{other}"]').click(); page.wait_for_timeout(300)
+            need(page.evaluate("LOOPV.envsrv_0.sel") == other, f"a click on a mark of the strip opens that stall ({other})")
+        # a click on a cause dims the strip's other stalls and opens one of its own; a second click shows all again
+        fn, ids = page.evaluate("(() => { const tr = document.querySelector('#d-pane .loop-fns tr[data-fn]'); return [tr.dataset.fn, tr.querySelector('td:last-child').innerText]; })()")
         page.locator("#d-pane .loop-fns tr[data-fn]").nth(0).click(); page.wait_for_timeout(300)
-        need(page.locator("#d-pane .loop-stalls tr[data-i]").count() == 40, "a click on a function lists only its stalls")
+        lit = page.locator("#d-pane .loop-strip rect:not(.off)").count(); allr = page.locator("#d-pane .loop-strip rect").count()
+        need(lit == int(ids.split()[0]) and (lit < allr or page.locator("#d-pane .loop-fns tr[data-fn]").count() == 1) and page.evaluate("!document.querySelector(`#d-pane .loop-strip rect[data-i='${LOOPV.envsrv_0.sel}']`).classList.contains('off')"),
+             f"a click on a cause leaves only its stalls lit on the strip and opens one of them ({fn!r}: {lit} of {allr} lit, {ids})")
+        if not args.quick:
+            need(lit == 40, f"the fixture's 40 short stalls share one cause ({lit})")
+        page.locator("#drill").screenshot(path=str(out / f"envsrv-cause{sfx}.png"))
         page.locator("#d-pane .loop-fns tr[data-fn]").nth(0).click(); page.wait_for_timeout(300)
-        if not args.quick and page.evaluate("!!R.loop_stalls"):
+        need(page.locator("#d-pane .loop-strip rect.off").count() == 0, "a second click on the cause lights every stall again")
+        if page.evaluate("!!R.loop_stalls"):
             page.evaluate("select('rollout'); zoomTo(0, 1e6)"); page.wait_for_timeout(400)
             tabs = page.evaluate("[...document.querySelectorAll('#d-tabs button')].map((b) => b.innerText)")
-            need("Event loop" in tabs, f"the rollout worker has an Event loop tab ({tabs})")
+            fl = page.evaluate("!!R.flames?.rollout")
+            need("Event loop stalls" in tabs and ("Event loop flame" in tabs) == fl, f"the rollout worker has its Event loop stalls tab, and its flame tab when it has CPU stacks ({tabs})")
             page.locator('#d-tabs button[data-k="loop"]').click(); page.wait_for_timeout(300)
-            need("score (reward.py)" in page.locator("#d-pane").inner_text(), "the rollout worker's stalls name their function")
+            if not args.quick:
+                need("score (reward.py)" in page.locator("#d-pane").inner_text(), "the rollout worker's stalls name their function")
             page.locator("#drill").screenshot(path=str(out / f"rollout-loop{sfx}.png"))
+            if fl:  # the loop thread's flame: the rollout worker's flame zoomed on its loop thread
+                page.locator('#d-tabs button[data-k="loopflame"]').click(); page.wait_for_timeout(400)
+                cr = page.evaluate("[!!document.querySelector('#d-pane canvas.flame'), document.querySelector('#d-pane .crumbs').innerText]")
+                need(cr[0] and cr[1].endswith(page.evaluate("loopThread(R.loopStalls)")), f"Event loop flame opens on the loop thread ({cr})")
+                page.locator("#drill").screenshot(path=str(out / f"rollout-loopflame{sfx}.png"))
             page.evaluate("select('envsrv'); zoomTo(0, 1e6)"); page.wait_for_timeout(300)
-        page.locator("#d-pane .loop-stalls tr[data-i]").first.click(); page.wait_for_timeout(300)
-        page.locator("#d-pane .loop-at").first.click(); page.wait_for_timeout(500)
-    else:
-        page.locator("#d-pane .srv-at").first.click(); page.wait_for_timeout(500)
+    page.locator(f'#d-pane .loop-strip rect[data-i="{i_long}"]').click(); page.wait_for_timeout(300)
+    page.locator("#d-pane .loop-at").first.click(); page.wait_for_timeout(500)
     v = page.evaluate(f"[VIEW[0] <= {t} && {t + d} <= VIEW[1], VIEW[1] - VIEW[0]]")
     need(v[0] and v[1] < 120, f"'show on the timeline' zooms onto the longest stall ({v})")
     if args.envsrv_stacks:
         page.locator('#d-tabs button[data-k="cpu:envsrv_0"]').click(); page.wait_for_timeout(600)
         c = page.evaluate("({canvas: !!document.querySelector('#d-pane canvas.flame'), rows: document.querySelectorAll('#d-pane .selftop tr').length - 1, text: document.querySelector('#d-pane').innerText.slice(0, 900)})")
-        need(c["canvas"] and c["rows"] >= 1 and "event loop idle" in c["text"] and "thread only" in c["text"], f"CPU stacks: the loop thread's flame and self time, with its idle share ({c['rows']} self-time rows)")
+        need(c["canvas"] and c["rows"] >= 1 and "event loop idle" in c["text"] and "thread only" in c["text"], f"Event loop flame: the loop thread's flame and self time, with its idle share ({c['rows']} self-time rows)")
         page.locator("#drill").screenshot(path=str(out / f"envsrv-stacks{sfx}.png"))
     if n > 1:
         page.locator('#d-pick button[data-n="envsrv"]').click(); page.wait_for_timeout(500)
@@ -198,18 +219,18 @@ def envsrv_check(page, sfx):
         page.locator("#d-pane .srv-back").click(); page.wait_for_timeout(300)
         back = page.evaluate("({cur: SRVV.cur, tab: DRILL.tab, rows: document.querySelectorAll('#d-pane tr[data-srv]').length})")
         need(back == {"cur": None, "tab": "all", "rows": n}, f"← All OpenEnv servers lands on the table ({back})")
-        if args.envsrv_stacks:  # previous / next from CPU stacks: the same tab on a server that has stacks, else its event loop
+        if args.envsrv_stacks:  # previous / next from the flame: the same tab on a server that has stacks, else its event loop
             page.evaluate("srvOpen(0)"); page.wait_for_timeout(300)
             page.locator('#d-tabs button[data-k="cpu:envsrv_0"]').click(); page.wait_for_timeout(400)
             has = page.evaluate("R.srv.map((s) => !!R.flames?.[s.key])")
             page.locator("#d-pane .srv-next").click(); page.wait_for_timeout(400)
             nx = page.evaluate("[SRVV.cur, DRILL.tab]")
-            need(nx == [1, "cpu:envsrv_1" if has[1] else "loop"], f"next › from CPU stacks keeps CPU stacks where the server has them, else Event loop ({nx}, stacks {has})")
+            need(nx == [1, "cpu:envsrv_1" if has[1] else "loop"], f"next › from Event loop flame keeps it where the server has one, else Event loop stalls ({nx}, stacks {has})")
             page.evaluate("srvOpen(0)"); page.wait_for_timeout(300)
             page.locator('#d-tabs button[data-k="cpu:envsrv_0"]').click(); page.wait_for_timeout(400)
             page.locator("#d-pane .srv-prev").click(); page.wait_for_timeout(400)
             pv = page.evaluate("[SRVV.cur, DRILL.tab, !!document.querySelector('#d-pane canvas.flame')]")
-            need(pv == [n - 1, f"cpu:envsrv_{n - 1}" if has[n - 1] else "loop", has[n - 1]], f"‹ previous from CPU stacks likewise ({pv}, stacks {has})")
+            need(pv == [n - 1, f"cpu:envsrv_{n - 1}" if has[n - 1] else "loop", has[n - 1]], f"‹ previous from Event loop flame likewise ({pv}, stacks {has})")
             page.locator("#drill").screenshot(path=str(out / f"envsrv-stacks-prev{sfx}.png"))
             page.evaluate("SRVV.cur = null; select('envsrv'); DRILL.tab = 'all'; renderDrill()"); page.wait_for_timeout(300)
             cells = page.evaluate("[...document.querySelectorAll('#d-pane tr[data-srv] td:first-child')].map((t) => t.innerText)")

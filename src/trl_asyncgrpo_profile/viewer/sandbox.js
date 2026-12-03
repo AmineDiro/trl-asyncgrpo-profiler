@@ -1219,10 +1219,6 @@ function srvIn(s, a, b) {
   for (const [t0, t1, sh] of s.cpu) { const v = Math.min(b, t1) - Math.max(a, t0); if (v > 0) { c += sh * v; dt += v; } }
   return { n, tot, mx, cpu: dt ? c / dt : null };
 }
-function srvLine(s) {
-  const st = s.stacks;
-  return `<b>${esc(srvName(s))}</b> event loop: ${st?.busy != null ? `busy <b class="mono">${pct(st.busy)}</b> of py-spy's samples (${fmtS(st.window[0])} → ${fmtS(st.window[1])}) · ` : ""}${s.cpu_share != null ? `thread on CPU <b class="mono">${pct(s.cpu_share)}</b> · ` : ""}blocked <b class="mono">${fmtS(s.lag_s)}</b> in total over ${fmtI(s.lag_n)} stalls (${pct(s.lag_s / Math.max(1e-9, s.span_s))} of its ${fmtS(s.span_s)}), max <b class="mono">${fmtS(s.lag_max_s ?? 0)}</b> <button class="lnk srv-go" data-srv="${esc(s.key)}">open</button>`;
-}
 function srvWire(el) { $$(".srv-go", el).forEach((b) => (b.onclick = (e) => { e.stopPropagation(); srvOpen(+b.dataset.srv.slice(7)); })); }
 // the OpenEnv servers' drilldown section: SRVV.cur is the server open (an index into R.srv), null for the table
 const SRVV = { cur: null, sort: "lag_s", desc: true };
@@ -1296,13 +1292,8 @@ function srvLegend() {
     + `<div class="tl-note" style="border-left-color:var(--c-wait)"><b>OpenEnv server event loop lane.</b> The OpenEnv server runs every sandbox's start, commands, file copies and stop, and proxies the agents' model calls, on one asyncio event loop in one thread. Red marks the moments that loop was blocked: a heartbeat task asked to wake after 100 ms and woke 50 ms or more late, so nothing else on the loop ran meanwhile.${R.srv.some((s) => s.cpu.length) ? " The line is the CPU time of the loop's thread, once a second." : ""} ${R.srv.length > 1 ? ` With ${R.srv.length} servers the lane is one row with every server's stalls; click it for one row per server, and click a server's row for its view.` : " Click the lane for the server's view: its stalls and its CPU stacks."}</div>`;
 }
 function paneSrvLoop(p, s) {
-  const S = STATS, w = srvIn(s, S.w0, S.w1), st = s.stacks, F = R.flames?.[s.key];
-  const top = s.lag.slice().sort((a, b) => b[1] - a[1]).slice(0, 12);
-  p.innerHTML = `<div class="small">${srvLine(s)}</div>
-  <p class="small">In the window (${fmtS(S.w0)} → ${fmtS(S.w1)}): blocked <b class="mono">${fmtS(w.tot)}</b> over ${fmtI(w.n)} stalls (${pct(w.tot / Math.max(1e-9, S.w1 - S.w0))}), longest <b class="mono">${fmtS(w.mx)}</b>${w.cpu != null ? `; thread on CPU <b class="mono">${pct(w.cpu)}</b>` : ""}.</p>
-  <p class="small">${st?.samples ? `CPU stacks: py-spy on the server's own process at ${esc(F?.rate_hz ?? "?")} Hz, ${st.how === "trainer" ? "over the trainer's py-spy steps" : "over a fixed window (AGPROF_ENVSRV_PYSPY)"}, the event loop's thread only; samples where the loop waited for I/O are the block “event loop idle”.` : st?.why ? `No CPU stacks: ${esc(st.why)}.` : "No CPU stacks: the server did not sample itself (an older capture, or it stopped before its window)."}</p>
-  ${s.stalls ? "" : `<h4 style="margin:8px 0 0;font-size:14px">Longest stalls</h4>${top.length ? `<table class="srv-stalls"><tr><th class="n">at</th><th class="n">blocked</th><th></th></tr>${top.map(([t, d]) => `<tr><td class="n mono">${fmtS(t)}</td><td class="n mono">${fmtS(d)}</td><td><button class="lnk srv-at" data-t="${t}" data-d="${d}">show on the timeline</button></td></tr>`).join("")}</table>` : `<p class="small">No stall recorded.</p>`}`}`;
-  if (s.stalls) { const q = document.createElement("div"); p.appendChild(q); paneStalls(q, s.stalls, s.key); }
-  srvWire(p);
-  $$(".srv-at", p).forEach((b) => (b.onclick = () => { const t = +b.dataset.t, d = +b.dataset.d; zoomTo(t - Math.max(2, 4 * d), t + d + Math.max(2, 4 * d)); }));
+  if (!R.flames?.[s.key]) p.innerHTML = `<p class="small">No event loop flame: ${s.stacks?.why ? esc(s.stacks.why) : "the server did not sample itself (an older capture, or it stopped before its window)"}.</p>`;
+  const q = document.createElement("div"); p.appendChild(q);
+  // an older capture has the stalls' times only (`lag`)
+  paneStalls(q, s.stalls || prepStalls({ stalls: s.lag.map(([t, d]) => ({ t, d })) }), s.key);
 }
