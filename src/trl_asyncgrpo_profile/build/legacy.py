@@ -969,7 +969,7 @@ def build_run(RAW, NAME, warmup_steps=5):
         "duration_s": r3(DUR),
         "model": cap.get("model"),
         "dataset": cap.get("dataset"),
-        "hardware": f"1 node, {len(gpus_meta)} x {gpu_name} ({sum(g['role'] == 'trainer' for g in gpus_meta)} trainer{dist_label}, {sum(g['role'] == 'vllm' for g in gpus_meta)} vLLM{', shared with vLLM' if any('vllm_engine' in g for g in gpus_meta) else ''})",
+        "hardware": f"1 node, {len(gpus_meta)} x {gpu_name} ({sum(g['role'] == 'trainer' for g in gpus_meta)} trainer{dist_label}, {'vLLM on the same GPU' if any('vllm_engine' in g for g in gpus_meta) else str(sum(g['role'] == 'vllm' for g in gpus_meta)) + ' vLLM'})",
         "versions": {"trl": trl_sha, "vllm": ver.get("vllm"), "torch": ver.get("torch"), "cuda": ver.get("cuda"),
                      "transformers": ver.get("transformers"), "nvidia_driver": sampler_status.get("driver")},  # fmt: skip
         "config": config,
