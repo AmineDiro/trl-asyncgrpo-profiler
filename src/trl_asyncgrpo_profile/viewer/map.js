@@ -89,7 +89,7 @@ function buildMap() {
     const d = document.createElement("div");
     d.className = "node " + cls; d.tabIndex = 0; d.setAttribute("role", "button"); d.dataset.id = id;
     d.style.cssText = `left:${(g.x / VB[0]) * 100}%;top:${(g.y / VB[1]) * 100}%;width:${(g.w / VB[0]) * 100}%;height:${(g.h / VB[1]) * 100}%`;
-    d.innerHTML = `<span class="badge"></span><div class="nh"><b>${title}</b><span>${sub || ""}</span></div><div class="now"></div><div class="big"></div><div class="cap"></div><div class="nbar"></div><div class="meters"></div>`;
+    d.innerHTML = `<span class="badge"></span><div class="nh"><b>${esc(title)}</b><span>${esc(sub || "")}</span></div><div class="now"></div><div class="big"></div><div class="cap"></div><div class="nbar"></div><div class="meters"></div>`;
     wrap.appendChild(d);
     const pick = () => {
       if (id === "prompts") return;
@@ -110,7 +110,7 @@ function buildMap() {
   R.trainers.forEach((t) => mk(t, `Trainer rank ${t.slice(9)}`, dev(t)));
   mk("drop", "Thrown away", "", "sink");
   mk("prompts", "Prompts", "", "chipnode");
-  MAP.depthMax = Math.max(1, ...(R.series.queue?.depth || []).map((x) => x || 0));
+  MAP.depthMax = arrMax((R.series.queue?.depth || []).map((x) => x || 0), 1);
 }
 
 function card(id, o) {

@@ -38,7 +38,7 @@ class Flame {
   path(n) { const p = []; const walk = (x, acc) => { if (x === n) { p.push(...acc, x); return true; } return x.ch.some((c) => walk(c, [...acc, x])); }; walk(this.root, []); return p; }
   draw() {
     const RH = this.opts.rh || 19;
-    const depth = (n) => 1 + Math.max(0, ...n.ch.filter((c) => c.v / this.zoom.v > 0.002).map(depth));
+    const depth = (n) => 1 + arrMax(n.ch.filter((c) => c.v / this.zoom.v > 0.002).map(depth), 0);
     const anc = this.path(this.zoom);
     const rows = Math.min(60, anc.length - 1 + depth(this.zoom));
     const [ctx, w] = setupCanvas(this.c, rows * RH + 2);
@@ -185,7 +185,7 @@ function paneWall(p, id) {
 function paneCpu(p, key) {
   const F = R.flames[key];
   const tot = Object.values(F.stacks).reduce((a, b) => a + b, 0);
-  p.innerHTML = `<div class="small">py-spy, ${fmtN(tot)} samples at ${F.rate_hz} Hz over ${fmtS(F.window[1] - F.window[0])} (t = ${fmtS(F.window[0])} → ${fmtS(F.window[1])}) of <b>${esc(key)}</b>. Hatched red frames are blocking calls (waits, locks, sleeps, socket reads, CUDA syncs).</div>
+  p.innerHTML = `<div class="small">py-spy, ${fmtN(tot)} samples at ${esc(F.rate_hz)} Hz over ${fmtS(F.window[1] - F.window[0])} (t = ${fmtS(F.window[0])} → ${fmtS(F.window[1])}) of <b>${esc(key)}</b>. Hatched red frames are blocking calls (waits, locks, sleeps, socket reads, CUDA syncs).</div>
   <div class="crumbs"></div><canvas class="flame"></canvas>
   <div class="legend" style="border:0;padding:0">${Object.entries(KIND_COL).map(([k, c]) => `<span><i style="background:var(${c})"></i>${{ block: "blocking", torch: "torch / CUDA", vllm: "vLLM", trl: "TRL", io: "asyncio / HTTP / IPC", py: "other Python", native: "native" }[k]}</span>`).join("")}</div>
   <h4 style="margin:8px 0 0;font-size:14px">Top self time</h4><div class="selftop"></div>`;
@@ -237,7 +237,7 @@ function paneKernels(p) {
     kernelTables($(".klay", p), K);
     new Flame($(".flame", p), stacksToTree(K.stacks, "GPU time"), { rh: 28, color: (n) => cssv(CC[kcat(n.name)] || "--c-fwd"), kind: (n) => "GPU kernel category: " + kcat(n.name), fmt: (v) => fmtS(v / 1000), onZoom: (a, f) => crumbs($(".crumbs", p), a, f) });
   }
-  const mx = Math.max(...K.top.map((k) => k.cuda_ms));
+  const mx = arrMax(K.top.map((k) => k.cuda_ms));
   $(".ktop", p).innerHTML = `<table><tr><th>kernel</th><th>category</th><th class="n">calls</th><th class="n">GPU time</th><th style="width:22%"></th></tr>${K.top.slice(0, 20).map((k) => `<tr><td class="mono" style="font-size:12px;word-break:break-all">${esc(k.name.slice(0, 110))}${CM?.kernels?.[k.name] ? `<div class="kc-n">alone on the GPU <b>${fmtS(CM.kernels[k.name].alone_ms / 1000)}</b> of ${fmtS(CM.kernels[k.name].wall_ms / 1000)} · the rest overlaps compute</div>` : ""}</td><td>${k.category}</td><td class="n">${fmtN(k.calls)}</td><td class="n">${fmtS(k.cuda_ms / 1000)}</td><td><div class="kbar" style="width:${(100 * k.cuda_ms) / mx}%;background:var(${CC[k.category] || "--c-other"})"></div></td></tr>`).join("")}</table>`;
 }
 // GPU time per layer and per module, from the profiler's module stacks ("phase;model;layers.3;mlp;down_proj;kernel" -> ms)
@@ -271,7 +271,7 @@ function kernelTables(box, K) {
   const bar = (o, mx) => `<div class="kstack" style="width:${(100 * sum(o)) / mx}%">${KPH.map(([k, , c]) => o[k] ? `<span style="flex:${o[k]};background:var(${c})"></span>` : "").join("")}${o.other ? `<span style="flex:${o.other};background:var(--c-other)"></span>` : ""}</div>`;
   const cell = (v, c) => `<td class="n">${v ? `<i class="kdot" style="background:var(${c})"></i>${fmtS(v / 1000)}` : "–"}</td>`;
   const table = (title, note, rows, first, click) => {
-    const mx = Math.max(...rows.map(([, o]) => sum(o)), 1e-9);
+    const mx = arrMax(rows.map(([, o]) => sum(o)), 1e-9);
     return `<h4 style="margin:14px 0 0;font-size:14px">${title}</h4><div class="small">${note}</div><table class="klt"><tr><th>${first}</th><th class="n">forward</th><th class="n">recompute</th><th class="n">gradients</th><th class="n">total</th><th class="n">share</th><th style="width:34%"></th></tr>` +
       rows.map(([k, o, id]) => `<tr ${tip(String(k), o)} ${click && id != null ? `data-layer="${id}" class="clk${KM.layer === id ? " on" : ""}"` : ""}><td class="mono">${esc(String(k))}</td>${cell(o.forward, "--c-fwd")}${cell(o.recompute, "--c-collate")}${cell(o.backward, "--c-bwd")}<td class="n"><b>${fmtS(sum(o) / 1000)}</b></td><td class="n">${pct(sum(o) / total, 1)}</td><td>${bar(o, mx)}</td></tr>`).join("") + `</table>`;
   };
@@ -285,7 +285,7 @@ function kernelTables(box, K) {
   const heat = (f) => `color-mix(in srgb, var(--heat3) ${Math.round(8 + 80 * clamp(f, 0, 1))}%, var(--panel))`;
   const pre = orows.filter(([k]) => /^forward$|embed/.test(k)), post = orows.filter(([k]) => !/^forward$|embed/.test(k));
   const blocks = [...pre.map(([k, o]) => [k === "forward" ? "embed + glue" : k, o, null]), ...lrows.map(([k, o, id]) => [String(id), o, id]), ...post.map(([k, o]) => [k.replace(/^(forward|backward) · /, ""), o, null])];
-  const bmx = Math.max(...blocks.map(([, o]) => val(o)), 1e-9);
+  const bmx = arrMax(blocks.map(([, o]) => val(o)), 1e-9);
   const metrics = [["total", "Total"], ["forward", "Forward"], ["recompute", "Recompute"], ["backward", "Gradients"]];
   let h = `<h4 style="margin:12px 0 0;font-size:14px">Model map: GPU kernel time per block</h4><div class="small">${fmtS(total / 1000)} of kernel time over ${nStep} profiled steps on rank 0; ${pct(lsum / total)} is inside the ${lrows.length} transformer layers. Darker = more time. Click a layer to open it.</div>
     <div class="seg" id="km-metric" style="margin:8px 0 6px">${metrics.map(([k, l]) => `<button data-m="${k}" aria-pressed="${KM.metric === k}">${l}</button>`).join("")}</div>
@@ -306,7 +306,7 @@ function kernelTables(box, K) {
     for (const [path, o] of P.mods) { const [top, ...rest] = path.split("."); if (!tree.has(top)) tree.set(top, { self: zero(), ch: new Map() }); const T = tree.get(top); if (rest.length) T.ch.set(rest.join("."), o); else T.self = o; }
     const tot = (T) => { const o = { ...T.self }; for (const c of T.ch.values()) for (const k in o) o[k] += c[k]; return o; };
     const tops = [...tree.entries()].map(([k, T]) => [k, T, tot(T)]);
-    const mx = Math.max(...tops.flatMap(([, T, o]) => [sum(o), ...[...T.ch.values()].map(sum)]), 1e-9);
+    const mx = arrMax(tops.flatMap(([, T, o]) => [sum(o), ...[...T.ch.values()].map(sum)]), 1e-9);
     const kr = [...P.kern.entries()].map(([k, ms]) => { const [name, ph] = k.split("\u0001"); return [name, ph, ms]; }).sort((a, b) => b[2] - a[2]).slice(0, 12);
     const phc = { forward: "--c-fwd", recompute: "--c-collate", backward: "--c-bwd", other: "--c-other" };
     D.innerHTML = `<div class="kdetail"><div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap"><h4 style="margin:0;font-size:15px">Layer ${L}</h4><span class="mono small">${fmtS(sum(lo) / 1000)} · ${pct(sum(lo) / total, 1)} of GPU kernel time · forward ${fmtS(lo.forward / 1000)} · recompute ${fmtS(lo.recompute / 1000)} · gradients ${fmtS(lo.backward / 1000)}</span><span class="seg" style="margin-left:auto"><button id="km-prev">‹ layer ${L - 1}</button><button id="km-next">layer ${L + 1} ›</button><button id="km-close">Close</button></span></div>
@@ -356,7 +356,7 @@ function pausedShade(lanes, w0, w1) {
   return out;
 }
 function miniGrid(p, items) {
-  p.insertAdjacentHTML("beforeend", `<div class="grid2">${items.map((it, i) => `<div class="mini"><h5>${it.title}<span>${it.sub || ""}</span></h5><canvas data-i="${i}"></canvas></div>`).join("")}</div>`);
+  p.insertAdjacentHTML("beforeend", `<div class="grid2">${items.map((it, i) => `<div class="mini"><h5>${esc(it.title)}<span>${esc(it.sub || "")}</span></h5><canvas data-i="${i}"></canvas></div>`).join("")}</div>`);
   items.forEach((it, i) => lineChart($(`canvas[data-i="${i}"]`, p), it.series, W[0], W[1], { title: it.title.replace(/<[^>]+>/g, ""), ...it.opts }));
 }
 function paneResources(p, id) {
@@ -426,7 +426,7 @@ function paneRequests(p, server) {
     const c = $(".gantt", p); const [ctx, w, h] = setupCanvas(c, 260);
     ctx.fillStyle = cssv("--bg"); ctx.fillRect(0, 0, w, h);
     const rr = reqs.slice().sort((a, b) => a[0] - b[0]);
-    const a = Math.min(W[0], ...rr.slice(0, 1).map((r) => r[0])), b = W[1];
+    const a = arrMin(rr.slice(0, 1).map((r) => r[0]), W[0]), b = W[1];
     const X = (t) => ((t - a) / (b - a)) * w;
     const cols = FATES.map((f) => cssv(f.c));
     const n = rr.length, rh = (h - 4) / Math.max(1, n);
@@ -451,7 +451,7 @@ function paneSteps(p) {
   const c = $(".stp", p); const [ctx, w, h] = setupCanvas(c, 240);
   ctx.fillStyle = cssv("--bg"); ctx.fillRect(0, 0, w, h);
   const tot = (s) => s.t1 - s.t0;
-  const mx = Math.max(1e-6, ...steps.map(tot));
+  const mx = arrMax(steps.map(tot), 1e-6);
   const bw = (w - 40) / Math.max(1, steps.length);
   const bars = [];
   steps.forEach((s, i) => {
@@ -484,7 +484,7 @@ function paneSync(p) {
   p.innerHTML = `<p class="small">${syncs.length} syncs in the window, mean ${fmtS(syncs.reduce((a, s) => a + s.t1 - s.t0, 0) / Math.max(1, syncs.length))}. Bars split each sync into pause, NCCL transfer and resume.</p><canvas class="sy" style="width:100%;height:200px;display:block"></canvas>`;
   const c = $(".sy", p); const [ctx, w, h] = setupCanvas(c, 200);
   ctx.fillStyle = cssv("--bg"); ctx.fillRect(0, 0, w, h);
-  const mx = Math.max(1e-6, ...syncs.map((s) => s.t1 - s.t0));
+  const mx = arrMax(syncs.map((s) => s.t1 - s.t0), 1e-6);
   const bw = (w - 40) / Math.max(1, syncs.length);
   const bars = [];
   syncs.forEach((s, i) => {
@@ -495,7 +495,7 @@ function paneSync(p) {
     bars.push({ x, w: bw, s, list });
   });
   ctx.fillStyle = cssv("--muted"); ctx.font = `10px ${cssv("--font-mono")}`; ctx.fillText(fmtS(mx), 2, 10);
-  c.onmousemove = (e) => { const b = c.getBoundingClientRect(); const x = e.clientX - b.left; const r = bars.find((r) => x >= r.x && x < r.x + r.w); if (!r) return hideTip(); showTip(e, `<b>sync after step ${r.s.step ?? "?"}</b> · ${fmtS(r.s.t1 - r.s.t0)}<br>${r.list.map((u) => `${SW(stageColor(u.name))}${stageLabel(u.name)}: <b>${fmtS(u.t1 - u.t0)}</b>`).join("<br>")}${r.s.attrs ? "<br><span class='mono'>" + esc(JSON.stringify(r.s.attrs)) + "</span>" : ""}`); };
+  c.onmousemove = (e) => { const b = c.getBoundingClientRect(); const x = e.clientX - b.left; const r = bars.find((r) => x >= r.x && x < r.x + r.w); if (!r) return hideTip(); showTip(e, `<b>sync after step ${r.s.step ?? "?"}</b> · ${fmtS(r.s.t1 - r.s.t0)}<br>${r.list.map((u) => `${SW(stageColor(u.name))}${esc(stageLabel(u.name))}: <b>${fmtS(u.t1 - u.t0)}</b>`).join("<br>")}${r.s.attrs ? "<br><span class='mono'>" + esc(JSON.stringify(r.s.attrs)) + "</span>" : ""}`); };
   c.onmouseleave = hideTip;
   paneResourcesInto(p);
 }

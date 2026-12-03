@@ -16,7 +16,9 @@ let SBV = SBV_DEFAULT();
 
 function prepSandbox() {
   SBV = SBV_DEFAULT();
-  const S = R.sandboxes;
+  // every column a number (or null) but these text ones, which the templates escape
+  const S = numCols(R.sandboxes, ["trial", "role", "backend", "image", "err", "ready_at", "clk", "level", "why", "stk_how", "stk_why", "stk_skip"]);
+  numCols(R.sbcmds, ["name", "src"]); numCols(R.sbprocs?.folded, ["comm"]); numCols(R.sbprocs, ["comm", "folded"]); numCols(R.sbstacks, ["frames"]);
   if (!S?.sb?.length) { R.sbx = null; return; }
   const X = (R.sbx = { S, C: R.sbcmds || null, P: R.sbprocs || null, K: R.sbstacks || null, row: new Map(), cmds: new Map(), all: new Map(), kids: new Map(), procs: new Map(), loose: new Map(), calls: new Map(), stk: new Map(), ext: new Map(), usual: new Map(), ros: [], byRo: new Map(), srv: new Map() });
   S.sb.forEach((g, i) => X.row.set(g, i));
@@ -32,12 +34,12 @@ function prepSandbox() {
   // to its last call done
   if (R.tl) {
     const { T, A } = R.tl;
-    for (let i = 0; i < R.tl.n; i++) { const a = A(i); if (a.src === "sandbox" && a.sb != null && SB_PH.includes(a.phase)) push(X.calls, a.sb, i); }
+    for (let i = 0; i < R.tl.n; i++) { const a = A(i); if (a.src === "sandbox") for (const k of ["sb", "x", "rc", "in_ms"]) if (k in a) a[k] = numOnly(a[k]); if (a.src === "sandbox" && a.sb != null && SB_PH.includes(a.phase)) push(X.calls, a.sb, i); }
     for (const [g, js] of X.calls) { const e = {}; for (const j of js) { const v = (e[A(j).phase] ||= [Infinity, -Infinity]); v[0] = Math.min(v[0], T.tq[j]); v[1] = Math.max(v[1], T.t1[j]); } X.ext.set(g, e); }
   }
   // the usual wall of a program (and of a host call, by name) across the run, for the "N times its usual" flag
   const med = new Map();
-  if (C) for (let i = 0; i < C.sb.length; i++) if (!C.run[i] && C.t1[i] != null) push(med, C.name[i], C.t1[i] - C.t0[i]);
+  if (C) for (let i = 0; i < C.sb.length; i++) if (!C.run[i] && C.t1[i] != null) push(med, C.name[i], sbWall(i));
   if (R.tl) for (const js of X.calls.values()) for (const j of js) push(med, "host:" + R.tl.T.names[R.tl.T.name[j]], R.tl.T.t1[j] - R.tl.T.t0[j]);
   for (const [k, v] of med) X.usual.set(k, { p50: quant(v, 0.5), n: v.length });
   // one row per rollout that had a sandbox: its first sandbox, its phases in seconds, its counts
@@ -49,7 +51,7 @@ function prepSandbox() {
     const base = Math.min(Ro.t0[k], S.t_ask[i] ?? Ro.t0[k]), end = Math.max(Ro.t1[k], S.t_down1[i] ?? Ro.t1[k]);
     const r = { k, id: Ro.id[k], g, i, t0: Ro.t0[k], t1: Ro.t1[k], base, end, wall: Ro.t1[k] - Ro.t0[k], gen, modelS, sp: Ro.agent_split?.[k] || null,
       ph: { wait: sw, start: Math.max(0, (ps.start || 0) - sw), setup: ps.setup || 0, agent: ps.agent || 0, download: ps.download || 0, grade: ps.grade || 0, teardown: ps.teardown || 0 },
-      nCmd: C ? cm.filter((c) => !C.run[c]).length : null, nFail: C ? cm.filter((c) => C.rc[c] != null && C.rc[c] !== 0).length : null, nOpen: C ? cm.filter((c) => C.t1[c] == null).length : 0,
+      nCmd: C ? cm.filter((c) => !C.run[c]).length : null, nFail: C && cm.some((c) => C.rc[c] != null) ? cm.filter((c) => C.rc[c] !== 0 && C.rc[c] != null).length : null, nOpen: C ? cm.filter((c) => C.t1[c] == null).length : 0,
       nModel: gen.length / 2, level: S.level[i], trial: Ro.trial?.[k] };
     X.ros.push(r); X.byRo.set(r.id, r);
   }
@@ -57,6 +59,9 @@ function prepSandbox() {
   X.steps = sbSteps();
 }
 const sbFail = (c) => R.sbx.C.rc[c] != null && R.sbx.C.rc[c] !== 0;
+// a bash command's end is known to one poller tick, [t1, t1_hi]: its wall in tallies and flags is the middle of that
+const sbEnd = (c) => { const C = R.sbx.C, a = C.t1[c], b = C.t1_hi[c]; return a == null ? null : b != null && b > a ? (a + b) / 2 : a; };
+const sbWall = (c) => (R.sbx.C.t1[c] == null ? null : sbEnd(c) - R.sbx.C.t0[c]);
 // rc null on a command that ended: bash alone ran it (no EXIT trap), so its exit code is unknown, not 0 and not failed
 const RC_UNK = "exit code not recorded for commands run by bash alone";
 const sbRcUnk = (c) => { const C = R.sbx.C; return C.rc[c] == null && C.t1[c] != null && C.src[c] === "sh"; };
@@ -79,7 +84,7 @@ function sbStkNote(i) {
   const S = R.sbx.S, on = S.stk?.[i];
   if (on == null) return "";
   if (!on || !S.stk_n[i]) return `stacks off: ${esc(S.stk_why[i] || "no samples came back")}`;
-  return `stacks: ${fmtI(S.stk_n[i])} samples at ${S.stk_rate[i]} Hz${S.stk_why[i] ? ` (then off: ${esc(S.stk_why[i])})` : ""}${S.stk_skip?.[i] ? `; the agent (${esc(S.stk_skip[i])}) is not a Python process: no stacks of it` : ""}`;
+  return `stacks: ${fmtI(S.stk_n[i])} samples at ${S.stk_rate[i]} Hz${S.stk_why[i] ? ` (then off: ${esc(S.stk_why[i])})` : ""}${S.stk_skip?.[i] ? `; the agent (${esc(S.stk_skip[i])}) is not a Python process: no stacks of it` : S.stk_miss?.[i] ? "; the agent process was not sampled" : ""}`;
 }
 const lvlChip = (l, n) => `<span class="sbx-lvl" data-tip="level ${esc(l)}: ${esc(LEVEL_TXT[l] || l)}">${LEVEL_ICON[l] || "·"} ${esc(l)}${n != null ? ` <b>${n}</b>` : ""}</span>`;
 const sbProcsFolded = (g) => { const F = R.sbx.P?.folded; if (!F?.sb) return 0; let n = 0; for (let i = 0; i < F.sb.length; i++) if (F.sb[i] === g) n += F.count[i]; return n; };
@@ -139,7 +144,7 @@ function sbxAll(el) {
     + `${alive ? `<span class="chip warn">${alive} left running at the end</span>` : ""}${lost ? `<span class="chip warn">${lost} with inside records cut or lost</span>` : ""}${opens ? `<span class="chip warn">${opens} command${opens === 1 ? "" : "s"} with no end recorded</span>` : ""}${sbxCapNote()}</div>`;
   h += sbxWhere(ros);
   // ---- all rollouts
-  const list = sbxList(), shown = SBV.all ? list : list.slice(0, 200), mx = Math.max(1e-9, ...ros.map((r) => r.end - r.base));
+  const list = sbxList(), shown = SBV.all ? list : list.slice(0, 200), mx = arrMax(ros.map((r) => r.end - r.base), 1e-9);
   const step = niceStep(mx, 380), ticks = []; for (let t = 0; t <= mx + 1e-9; t += step) ticks.push(t);
   const p50x = (100 * quant(ros.map((r) => r.t1 - r.base), 0.5)) / mx;
   const cols = [["start", (r) => r.ph.start + r.ph.wait], ["setup", (r) => r.ph.setup], ["agent", (r) => r.ph.agent], ["grade", (r) => r.ph.grade], ["wall", (r) => r.wall], ["cmd", (r) => r.nCmd], ["model", (r) => r.nModel]];
@@ -216,7 +221,7 @@ function sbxWhere(ros) {
 function sbxCommands() {
   const X = R.sbx, C = X.C; if (!C) return `<h3 class="sbx-h">Commands</h3><p class="small">No command was recorded inside any sandbox: ${X.S.level.every((l) => l === "host" || l === "open") ? "the in-box kit was not installed (level host), so only the host's calls to each sandbox are known" : "the sandboxes reported none"}.</p>`;
   const roOf = (c) => X.ros.find((r) => r.g === C.sb[c]);
-  const wall = (c) => (C.t1[c] != null ? C.t1[c] - C.t0[c] : null);
+  const wall = sbWall;
   const cpu = (c) => { const w = wall(c), u = C.u[c] != null || C.s[c] != null ? (C.u[c] || 0) + (C.s[c] || 0) : null; return w && u != null ? pct(clamp(u / w, 0, 9.99)) : "–"; };
   const ids = C.sb.map((_, i) => i);
   const open = ids.filter((c) => C.t1[c] == null).sort((a, b) => C.t0[a] - C.t0[b]).slice(0, 12);
@@ -245,7 +250,7 @@ function sbxDetails() {
     const val = (k, i) => (k === "start" ? (S.ask_box[i] == null ? Math.max(0, (S.ask_up[i] ?? 0) - (S.start_wait[i] || 0)) : 0) : k === "ask_box" && S.ask_box[i] != null ? Math.max(0, S.ask_box[i] - (S.start_wait[i] || 0)) : S[k][i] || 0);
     const buckets = [["up to p50", ready.filter((i) => S.ready_s[i] <= p50)], ["p50 to p90", ready.filter((i) => S.ready_s[i] > p50 && S.ready_s[i] <= p90)], ["slowest tenth", ready.filter((i) => S.ready_s[i] > p90)]].filter((x) => x[1].length);
     const used = parts.filter(([k]) => ready.some((i) => val(k, i) > 0));
-    h += `<h4 class="th">Becoming ready <span class="small">asked for → ready for the agent, ${ready.length} sandboxes: p50 <b>${fmtS(p50)}</b>, p90 <b>${fmtS(p90)}</b>, max <b>${fmtS(Math.max(...v))}</b>; ${S.cold.filter(Boolean).length} cold (the first start of an image in this run)</span></h4>`
+    h += `<h4 class="th">Becoming ready <span class="small">asked for → ready for the agent, ${ready.length} sandboxes: p50 <b>${fmtS(p50)}</b>, p90 <b>${fmtS(p90)}</b>, max <b>${fmtS(arrMax(v))}</b>; ${S.cold.filter(Boolean).length} cold (the first start of an image in this run)</span></h4>`
       + `<div class="sbx-scroll"><table class="ttab"><thead><tr><th>Bucket</th><th class="n">Sandboxes</th><th class="n">Cold</th><th class="n">Mean</th>${used.map(([, l]) => `<th class="n">${l}</th>`).join("")}</tr></thead><tbody>${buckets.map(([lb, ids]) => {
         const m = (k) => ids.reduce((s, i) => s + val(k, i), 0) / ids.length;
         return `<tr><td class="nowrap">${lb}</td><td class="n">${ids.length}</td><td class="n">${ids.filter((i) => S.cold[i]).length}</td><td class="n">${fmtS(ids.reduce((s, i) => s + S.ready_s[i], 0) / ids.length)}</td>${used.map(([k]) => `<td class="n">${fmtS(m(k))}</td>`).join("")}</tr>`;
@@ -262,18 +267,18 @@ function sbxDetails() {
     const by = new Map();
     for (let i = 0; i < C.sb.length; i++) {
       if (C.run[i]) continue;
-      const nm = C.name[i]; if (!by.has(nm)) by.set(nm, { n: 0, fail: 0, wall: [], self: 0, cpu: 0, cw: 0 });
-      const b = by.get(nm), w = C.t1[i] != null ? C.t1[i] - C.t0[i] : null;
-      b.n++; if (sbFail(i)) b.fail++;
+      const nm = C.name[i]; if (!by.has(nm)) by.set(nm, { n: 0, fail: 0, rc: 0, wall: [], self: 0, cpu: 0, cw: 0 });
+      const b = by.get(nm), w = sbWall(i);
+      b.n++; if (sbFail(i)) b.fail++; if (C.rc[i] != null) b.rc++;
       if (w != null) {
         b.wall.push(w);
-        b.self += Math.max(0, w - (X.kids.get(i) || []).reduce((a, k) => a + (C.t1[k] != null ? C.t1[k] - C.t0[k] : 0), 0));
+        b.self += Math.max(0, w - (X.kids.get(i) || []).reduce((a, k) => a + (sbWall(k) ?? 0), 0));
         if (C.u[i] != null || C.s[i] != null) { b.cpu += (C.u[i] || 0) + (C.s[i] || 0); b.cw += w; }
       }
     }
     const rows = [...by.entries()].sort((x, y) => y[1].self - x[1].self);
     h += `<h4 class="th">Programs <span class="small">every command the agent ran, by program, ${fmtI(C.sb.length)} commands. Self time leaves out the commands a command started. CPU = on-CPU time over wall time.</span></h4><div class="sbx-scroll"><table class="ttab"><thead><tr><th>Program</th><th class="n">Calls</th><th class="n">Exit ≠ 0</th><th class="n">Wall p50</th><th class="n">Wall p90</th><th class="n">Longest</th><th class="n">Self time</th><th class="n">CPU</th></tr></thead><tbody>${rows.slice(0, 20).map(([nm, b]) =>
-      `<tr><td class="mono">${esc(nm)}</td><td class="n">${fmtI(b.n)}</td><td class="n">${b.fail ? `<b class="fl">${b.fail}</b>` : 0}</td><td class="n">${fmtS(quant(b.wall, 0.5))}</td><td class="n">${fmtS(quant(b.wall, 0.9))}</td><td class="n">${b.wall.length ? fmtS(Math.max(...b.wall)) : "–"}</td><td class="n">${fmtS(b.self)}</td><td class="n">${b.cw > 0 ? pct(b.cpu / b.cw) : "–"}</td></tr>`).join("")}</tbody></table></div>${rows.length > 20 ? `<p class="small">${rows.length - 20} more programs not shown.</p>` : ""}`;
+      `<tr><td class="mono">${esc(nm)}</td><td class="n">${fmtI(b.n)}</td><td class="n">${b.fail ? `<b class="fl">${b.fail}</b>` : b.rc ? 0 : "–"}</td><td class="n">${fmtS(quant(b.wall, 0.5))}</td><td class="n">${fmtS(quant(b.wall, 0.9))}</td><td class="n">${b.wall.length ? fmtS(arrMax(b.wall)) : "–"}</td><td class="n">${fmtS(b.self)}</td><td class="n">${b.cw > 0 ? pct(b.cpu / b.cw) : "–"}</td></tr>`).join("")}</tbody></table></div>${rows.length > 20 ? `<p class="small">${rows.length - 20} more programs not shown.</p>` : ""}`;
   }
   // host calls into the sandboxes, by name
   if (R.tl) {
@@ -281,7 +286,7 @@ function sbxDetails() {
     for (const js of X.calls.values()) for (const j of js) { const nm = T.names[T.name[j]]; if (!by.has(nm)) by.set(nm, { w: [], q: [], fail: 0 }); const b = by.get(nm); b.w.push(T.t1[j] - T.t0[j]); b.q.push(T.t0[j] - T.tq[j]); if (!T.ok[j] || (A(j).rc ?? 0) !== 0) b.fail++; }
     const rows = [...by.entries()].sort((x, y) => y[1].w.reduce((a, v) => a + v, 0) - x[1].w.reduce((a, v) => a + v, 0));
     h += `<h4 class="th">Host calls into the sandboxes <span class="small">the env server's calls (start, exec, upload, stop), by name</span></h4><div class="sbx-scroll"><table class="ttab"><thead><tr><th>Call</th><th class="n">Calls</th><th class="n">Failed</th><th class="n">p50</th><th class="n">p90</th><th class="n">Longest</th><th class="n">Waited, longest</th></tr></thead><tbody>${rows.map(([nm, b]) =>
-      `<tr><td class="mono">${esc(nm === "exec ?" ? "exec (unnamed)" : nm)}</td><td class="n">${fmtI(b.w.length)}</td><td class="n">${b.fail ? `<b class="fl">${b.fail}</b>` : 0}</td><td class="n">${fmtS(quant(b.w, 0.5))}</td><td class="n">${fmtS(quant(b.w, 0.9))}</td><td class="n">${fmtS(Math.max(...b.w))}</td><td class="n">${fmtS(Math.max(...b.q))}</td></tr>`).join("")}</tbody></table></div>`;
+      `<tr><td class="mono">${esc(nm === "exec ?" ? "exec (unnamed)" : nm)}</td><td class="n">${fmtI(b.w.length)}</td><td class="n">${b.fail ? `<b class="fl">${b.fail}</b>` : 0}</td><td class="n">${fmtS(quant(b.w, 0.5))}</td><td class="n">${fmtS(quant(b.w, 0.9))}</td><td class="n">${fmtS(arrMax(b.w))}</td><td class="n">${fmtS(arrMax(b.q))}</td></tr>`).join("")}</tbody></table></div>`;
   }
   const alive = S.sb.map((_, i) => i).filter((i) => S.alive_at_end[i]);
   if (alive.length) h += `<h4 class="th">Left running <span class="small">no stop recorded when the capture ended (still running, or the env server died with them)</span></h4><div class="sbx-scroll"><table class="ttab"><thead><tr><th>Sandbox</th><th>Rollout</th><th>Backend</th><th class="n">Asked at</th><th class="n">Age at the end</th><th class="n">Last inside record</th><th>Level</th></tr></thead><tbody>${alive.map((i) =>
@@ -310,7 +315,7 @@ function sbRows(r) {
   };
   const cmdRow = (c, d) => {
     const w = C.t1[c] != null ? C.t1[c] - C.t0[c] : null, cpu = C.u[c] != null || C.s[c] != null ? (C.u[c] || 0) + (C.s[c] || 0) : null;
-    const row = mk({ kind: "cmd", label: C.name[c], t0: C.t0[c], t1: C.t1[c], t1hi: C.t1_hi[c], rcUnk: sbRcUnk(c), open: !!C.run[c] || (w != null && w >= 0.5), cpu: w && cpu != null ? cpu / Math.max(1e-6, w) : null, rc: C.rc[c], fail: sbFail(c), noEnd: C.t1[c] == null, durs, slow: C.run[c] ? null : sbSlow(C.name[c], w), sel: { type: "cmd", c } });
+    const row = mk({ kind: "cmd", label: C.name[c], t0: C.t0[c], t1: C.t1[c], t1hi: C.t1_hi[c], rcUnk: sbRcUnk(c), open: !!C.run[c] || (w != null && w >= 0.5), cpu: w && cpu != null ? cpu / Math.max(1e-6, w) : null, rc: C.rc[c], fail: sbFail(c), noEnd: C.t1[c] == null, durs, slow: C.run[c] ? null : sbSlow(C.name[c], sbWall(c)), sel: { type: "cmd", c } });
     for (const p of X.procs.get(c) || []) row.children.push(procRow(p, ""));
     if (d < 64) for (const k of (X.kids.get(c) || []).slice().sort((a, b) => C.t0[a] - C.t0[b])) row.children.push(cmdRow(k, d + 1));
     return row;
@@ -329,7 +334,7 @@ function sbRows(r) {
     for (const j of mine) if (small.length < 2 || !small.includes(j)) pr.children.push(hostRow(j));
     if (small.length >= 2) {
       const sum = small.reduce((s, j) => s + (T.t1[j] - T.t0[j]), 0), bad = small.filter((j) => !T.ok[j] || (A(j).rc ?? 0) !== 0).length;
-      pr.children.push(mk({ kind: "ticks", label: `${small.length} short host calls`, note: `each under 0.3 s, ${fmtS(sum)} in all`, t0: Math.min(...small.map((j) => T.tq[j])), t1: Math.max(...small.map((j) => T.t1[j])), dur: sum, ticks: small, failIn: bad, sel: { type: "ticks", js: small } }));
+      pr.children.push(mk({ kind: "ticks", label: `${small.length} short host calls`, note: `each under 0.3 s, ${fmtS(sum)} in all`, t0: arrMin(small.map((j) => T.tq[j])), t1: arrMax(small.map((j) => T.t1[j])), dur: sum, ticks: small, failIn: bad, sel: { type: "ticks", js: small } }));
     }
     if (ph === "agent") {
       if (run != null) {
@@ -360,7 +365,7 @@ function sbRows(r) {
 // what the agent process does at each moment of its run: a command running > a model call in flight > neither
 function sbStates(r, run, endPh) {
   const C = R.sbx.C, a = C.t0[run], b = C.t1[run] ?? endPh, ev = [];
-  for (const c of R.sbx.kids.get(run) || []) ev.push([C.t0[c], C.t1[c] ?? b, 0]);
+  for (const c of R.sbx.kids.get(run) || []) ev.push([C.t0[c], sbEnd(c) ?? b, 0]);
   for (let q = 0; q + 1 < r.gen.length; q += 2) ev.push([r.gen[q], r.gen[q + 1], 1]);
   const cuts = [...new Set([a, b, ...ev.flatMap((e) => [e[0], e[1]])])].filter((t) => t >= a && t <= b).sort((x, y) => x - y), segs = [];
   for (let q = 0; q < cuts.length - 1; q++) {
@@ -606,7 +611,7 @@ function sbxDetail() {
   } else if (s.type === "model") {
     q.type = "span"; q.a = row.t0; q.b = row.t1; const g = row.gen, d = [];
     for (let k = 0; k + 1 < g.length; k += 2) d.push(g[k + 1] - g[k]);
-    kv = [["calls", d.length], ["in flight, total", fmtS(d.reduce((a, b) => a + b, 0))], ["p50 / longest", `${fmtS(quant(d, 0.5))} / ${fmtS(Math.max(...d))}`], ["first / last", `${rel(g[0])} / ${rel(g[g.length - 1])}`]];
+    kv = [["calls", d.length], ["in flight, total", fmtS(d.reduce((a, b) => a + b, 0))], ["p50 / longest", `${fmtS(quant(d, 0.5))} / ${fmtS(arrMax(d))}`], ["first / last", `${rel(g[0])} / ${rel(g[g.length - 1])}`]];
     scope = "samples taken between the first and the last model call";
   } else {
     q.type = "all"; title = `sandbox ${r.g}`;
@@ -637,8 +642,8 @@ function sbxFlame(q, scope, wallOf) {
     stacks.set(key, (stacks.get(key) || 0) + K.n[j]); tot += K.n[j];
   }
   // the agent is not Python (pi is Node): py-spy never sampled it, so a flame over the agent holds only its Python tools
-  const skip = S.stk_skip?.[i] && ((q.type === "cmd" && run != null && q.set.has(run)) || (q.type === "proc" && P && [...Array(P.sb.length).keys()].some((p) => P.sb[p] === g && P.agent[p] && P.pid[p] === q.pid)));
-  const skipNote = skip ? `<div class="small sbx-cov">The agent process (<b>${esc(S.stk_skip[i])}</b>) is not a Python process: py-spy samples Python processes only, so ${q.type === "proc" ? "it has no stacks" : "only the Python tools it ran appear here"}.</div>` : "";
+  const skip = (S.stk_skip?.[i] || S.stk_miss?.[i]) && ((q.type === "cmd" && run != null && q.set.has(run)) || (q.type === "proc" && P && [...Array(P.sb.length).keys()].some((p) => P.sb[p] === g && P.agent[p] && P.pid[p] === q.pid)));
+  const skipNote = skip ? `<div class="small sbx-cov">${S.stk_skip?.[i] ? `The agent process (<b>${esc(S.stk_skip[i])}</b>) is not a Python process: py-spy samples Python processes only, so` : "The agent process was not sampled, so"} ${q.type === "proc" ? "it has no stacks" : "only the Python tools it ran appear here"}.</div>` : "";
   const tog = srvN ? `<label class="small sbx-tog"><input type="checkbox" ${SBV.showSrv ? "checked" : ""}> show the box's exec server (${fmtI(srvN)} samples, mostly waiting for the agent)</label>` : "";
   if (!tot) { box.innerHTML = `<div class="small"><b>CPU stacks</b>: no py-spy sample of ${scope}${srvN && !SBV.showSrv ? " outside the exec server" : ""}. A Python process is sampled once it has run about 1 s; shell tools have no Python stacks.</div>${skipNote}${tog}`; sbxWireTog(box, q, scope, wallOf); return; }
   const root = { name: "all", v: 0, kids: new Map() };
@@ -692,13 +697,14 @@ function sbxTurns() {
   if (!gen.length && !top.length) { el.innerHTML = h + `<p class="small">No model call or command recorded in this rollout.</p>` + sbxHostSummary(); return; }
   h += `<div class="sbx-scroll"><table class="ttab sbx-turns"><thead><tr><th class="n">turn</th><th class="n">at</th><th class="n">model call</th><th>commands it led to</th><th class="n">commands wall</th><th class="n">CPU</th><th>exit</th></tr></thead><tbody>`;
   for (const t of rows) {
-    const cw = t.cmds.reduce((a, c) => a + (C.t1[c] != null ? C.t1[c] - C.t0[c] : 0), 0), cpu = t.cmds.reduce((a, c) => a + (C.u[c] || 0) + (C.s[c] || 0), 0);
+    const cw = t.cmds.reduce((a, c) => a + (sbWall(c) ?? 0), 0), cpu = t.cmds.reduce((a, c) => a + (C.u[c] || 0) + (C.s[c] || 0), 0);
     const bad = t.cmds.filter((c) => sbFail(c)), first = t.cmds[0];
     const own = t.n === 0 ? (t.cmds.length ? C.t0[t.cmds[0]] : gen[0] ?? (run != null ? C.t1[run] : null)) - t.a : null;
-    h += `<tr ${first != null ? `data-c="${first}"` : ""}><td class="n">${t.n || "–"}</td><td class="n">${rel(t.a)}</td><td class="n">${t.m != null ? fmtS(t.m) : `<span class="small">agent start-up${own != null && own > 0 ? ` ${fmtS(own)}` : ""}</span>`}</td><td class="mono">${t.cmds.length ? t.cmds.map((c) => `<span class="${sbFail(c) ? "fl" : ""}">${esc(C.name[c])}</span>${C.t1[c] == null ? "<span class=\"small\"> (no end)</span>" : ""}`).join(", ") : '<span class="small">none</span>'}</td><td class="n">${t.cmds.length ? fmtS(cw) : "–"}</td><td class="n">${t.cmds.length ? fmtS(cpu) : "–"}</td><td>${bad.length ? bad.map((c) => `<b class="fl">${C.rc[c]}</b>`).join(", ") : t.cmds.length ? "0" : ""}</td></tr>`;
+    h += `<tr ${first != null ? `data-c="${first}"` : ""}><td class="n">${t.n || "–"}</td><td class="n">${rel(t.a)}</td><td class="n">${t.m != null ? fmtS(t.m) : `<span class="small">agent start-up${own != null && own > 0 ? ` ${fmtS(own)}` : ""}</span>`}</td><td class="mono">${t.cmds.length ? t.cmds.map((c) => `<span class="${sbFail(c) ? "fl" : ""}">${esc(C.name[c])}</span>${C.t1[c] == null ? "<span class=\"small\"> (no end)</span>" : ""}`).join(", ") : '<span class="small">none</span>'}</td><td class="n">${t.cmds.length ? fmtS(cw) : "–"}</td><td class="n">${t.cmds.length ? fmtS(cpu) : "–"}</td><td>${bad.length ? bad.map((c) => `<b class="fl">${C.rc[c]}</b>`).join(", ") : t.cmds.some((c) => C.rc[c] != null) ? "0" : t.cmds.length ? `<span data-tip="${RC_UNK}">–</span>` : ""}</td></tr>`;
   }
   h += `</tbody></table></div>` + sbxHostSummary();
   el.innerHTML = h;
+  tipify(el);
   $$("tr[data-c]", el).forEach((tr) => (tr.onclick = () => {
     const row = SBV.allRows.find((x) => x.kind === "cmd" && x.sel.c === +tr.dataset.c); if (!row) return;
     for (const a of row.anc) a.open = true;
@@ -734,11 +740,11 @@ function sbSteps() {
   ev.sort((x, y) => x[0] - y[0] || x[2] - y[2]);
   const cur = { starting: 0, waiting: 0, stopping: 0, up: 0, busy: 0 }, steps = [];
   for (const [t, k, d] of ev) { cur[k] += d; const s = { t, ...cur }; if (steps.length && steps[steps.length - 1].t === t) steps[steps.length - 1] = s; else steps.push(s); }
-  X.max = Math.max(1, ...steps.map((s) => s.starting + s.up + s.stopping));
+  X.max = arrMax(steps.map((s) => s.starting + s.up + s.stopping), 1);
   return steps;
 }
 function sbAt(t) { const st = R.sbx.steps; let lo = 0, hi = st.length - 1, k = -1; while (lo <= hi) { const m = (lo + hi) >> 1; if (st[m].t <= t) { k = m; lo = m + 1; } else hi = m - 1; } return k < 0 ? { starting: 0, waiting: 0, stopping: 0, up: 0, busy: 0 } : st[k]; }
-function sbCap() { const c = R.sbx?.caps || {}; return { envs: c.MAX_CONCURRENT_ENVS || null, starts: c.OPENENV_HARBOR_MAX_SANDBOX_STARTS || null }; }
+function sbCap() { const c = R.sbx?.caps || {}; return { envs: numOnly(c.MAX_CONCURRENT_ENVS) || null, starts: numOnly(c.OPENENV_HARBOR_MAX_SANDBOX_STARTS) || null }; }
 // the lane's colors: the phase palette (busy = a call running, mostly the agent run), grey hatching for waiting
 const SB_LANE = () => ({ busy: cssv("--ph-agent"), idle: `color-mix(in srgb, ${cssv("--ph-agent")} 30%, transparent)`, waiting: cssv("--muted"), starting: cssv("--ph-start"), stopping: cssv("--ph-teardown") });
 function drawSandboxLane(ctx, X, r, v0, v1, clipL, w) {

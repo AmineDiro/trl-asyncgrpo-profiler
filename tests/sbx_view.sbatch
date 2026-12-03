@@ -31,5 +31,7 @@ run $W/shots/server $W/server.agprof --min-cmds 0 --cap 0 --calls "start,exec so
 run $W/shots/inside $W/inside.agprof --ro 0 --cap 4 --stacks
 run $W/shots/inside-hf $W/inside.agprof --ro 3 --cap 4 --stacks
 run $W/shots/inside-ext $W/inside-ext.agprof --cap 4
+# a bundle from anyone: HTML in its numbers and names neither injects an element nor runs a handler
+uv run --no-project --with playwright==1.55.0 python sbx_xss_check.py $W/xss $W/inside.agprof || rc=1
 echo "viewer rc=$rc"
 exit $rc

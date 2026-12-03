@@ -1,0 +1,106 @@
+"""A bundle can come from anyone (`?run=<url>` on a public Space). Rewrite a bundle with sandboxes so its number and
+text fields hold HTML (exit codes, pids, ids, counts, names, comms, frames, the run index's numbers), open it in the
+real viewer (headless Chromium) and visit every sandbox view: no injected element may appear and no injected handler
+may run.
+
+    python sbx_xss_check.py <work dir> <bundle with sandboxes and stacks>
+"""
+import json, os, socket, subprocess, sys, time, zipfile, zlib
+from pathlib import Path
+from playwright.sync_api import sync_playwright
+
+W, src = Path(sys.argv[1]), Path(sys.argv[2])
+W.mkdir(parents=True, exist_ok=True)
+PAY = '<img src=x data-xss=1 onerror="window.__xss=(window.__xss||0)+1"><script data-xss=1>window.__xss=1</script>'
+
+
+def poison(k, d):
+    def put(col, i=0):
+        if col in d and len(d[col]) > i:
+            d[col][i] = PAY
+    if k == "sbcmds":
+        for c in ("rc", "pid", "ppid", "name", "u", "t1_hi", "src"):
+            put(c)
+        put("rc", 1)
+    elif k == "sbprocs":
+        for c in ("pid", "comm", "rss"):
+            put(c)
+        if d.get("folded", {}).get("comm"):
+            d["folded"]["comm"][0], d["folded"]["count"][0] = PAY, PAY
+    elif k == "sbstacks":
+        d["frames"] = [PAY + f for f in d["frames"]]
+        put("pid")
+    elif k == "sandboxes":
+        for c in ("sb", "ro", "clk_n", "stk_rate", "n_cmd", "n_proc", "n_cmd_failed", "level", "backend", "why", "stk_skip"):
+            put(c)
+        put("stk_n", 1)
+    elif k == "rollouts":
+        put("g")
+        if d.get("sb"):
+            d["sb"][1] = [PAY]
+    elif k == "tools":
+        for a in d["attrs"]:
+            if a.get("src") == "sandbox":
+                a.update(rc=PAY, in_ms=PAY, phase=PAY if a.get("phase") == "download" else a.get("phase"))
+        d["names"] = [n + PAY if n.startswith("exec") else n for n in d["names"]]
+    return d
+
+
+out = W / "xss.agprof"
+with zipfile.ZipFile(src) as zi, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zo:
+    m = json.loads(zi.read("manifest.json"))
+    paths = {p: k for k, p in (m.get("extras") or {}).items()}
+    for it in zi.infolist():
+        data = zi.read(it.filename)
+        if it.filename in paths:
+            data = json.dumps(poison(paths[it.filename], json.loads(data))).encode()
+        elif it.filename == "manifest.json":
+            m["summary"].update(steps=PAY, wall_s=PAY, sandboxes=PAY)
+            m["meta"].setdefault("summary", {}).setdefault("sandbox", {})["caps"] = {"MAX_CONCURRENT_ENVS": PAY}
+            m["capture"] = dict(m.get("capture") or {}, hook_errors=PAY)
+            data = json.dumps(m).encode()
+        zo.writestr(it, data)
+
+PORT = 20000 + (int(os.environ.get("SLURM_JOB_ID") or os.getpid()) * 7 + zlib.crc32(str(W).encode())) % 20000
+srv = subprocess.Popen([sys.executable, "-m", "trl_asyncgrpo_profile.cli", "view", str(out), "--port", str(PORT), "--no-browser"])
+for _ in range(240):
+    try:
+        socket.create_connection(("127.0.0.1", PORT), timeout=1).close()
+        break
+    except OSError:
+        time.sleep(0.5)
+bad = []
+try:
+    with sync_playwright() as p:
+        b = p.chromium.launch(executable_path=str(next(Path.home().glob(".cache/ms-playwright/chromium_headless_shell-1187/*/headless_shell"))))
+        page = b.new_page(viewport={"width": 1500, "height": 1100})
+        page.on("pageerror", lambda e: bad.append(f"page error: {e}"))
+        page.goto(f"http://127.0.0.1:{PORT}/")
+        page.wait_for_function("(window.AGPROF_SHOWN || 0) >= 1", timeout=60000)
+        page.wait_for_timeout(600)
+        seen = lambda: page.evaluate("document.querySelectorAll('[data-xss]').length + (window.__xss || 0)")  # noqa: E731
+        steps = [
+            ("the run tab and the run index", "sbxTop('run')"),
+            ("the Tools tab", "select('rollout'); DRILL.tab = 'tools'; renderDrill()"),
+            ("the Sandboxes tab", "sbxTop('sbx'); document.querySelectorAll('#sbxcard details').forEach((d) => (d.open = true))"),
+            ("the lane tip", "document.querySelector('#tip').innerHTML = sandboxLaneTip((c, t, b) => t + b, R.sbx.ros[0]?.t0 ?? 1)"),
+            ("every rollout, every row's detail and tip", """(() => { for (const r of R.sbx.ros) { if (r.id == null) continue; sbxOpen(r.id);
+                for (const row of SBV.allRows) { if (!row.sel) continue; SBV.sel = row; sbxWaterfall(); sbxDetail();
+                  document.querySelector('#tip').innerHTML = sbRowTip(row); } } })()"""),
+        ]
+        for what, js in steps:
+            page.evaluate(js)
+            page.wait_for_timeout(300)
+            n = seen()
+            print(("ok  " if not n else "FAIL") + f" {what}: {n} injected element(s) or handler run(s)")
+            if n:
+                bad.append(what)
+        n = page.evaluate("R.sbx.ros.length")
+        print(f"     {n} rollouts visited")
+        if not n:
+            bad.append("no rollout to visit")
+        b.close()
+finally:
+    srv.terminate()
+print("xss check:", "FAIL " + "; ".join(bad) if bad else "ok")
+sys.exit(1 if bad else 0)

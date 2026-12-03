@@ -86,7 +86,7 @@ function prep(run) {
   R.trainers = Object.keys(R.lanes).filter((k) => /^trainer_r\d+$/.test(k)).sort((a, b) => +a.slice(9) - +b.slice(9));
   const vk = new Set(Object.keys(run.series?.vllm || {}).map((i) => "vllm_" + i));
   for (const k in R.lanes) if (/^vllm_\d+$/.test(k)) vk.add(k);
-  R.vllms = [...vk].sort((a, b) => +a.slice(5) - +b.slice(5));
+  R.vllms = [...vk].filter((k) => /^vllm_\d+$/.test(k)).sort((a, b) => +a.slice(5) - +b.slice(5));
   // leaf spans per trainer lane: drop "step", and drop "sync" when it has sub-spans
   R.leaf = {};
   for (const ln of R.trainers) {
@@ -96,7 +96,7 @@ function prep(run) {
     const hasWait = sp.some((s) => s.name === "wait_data");
     R.leaf[ln] = sp.filter((s) => s.name !== "step" && s.name !== "profiler_window" && !(hasSub && s.name === "sync") && !(hasWait && s.name === "fetch"));
   }
-  R.steps = (run.steps || []).slice().sort((a, b) => a.t0 - b.t0);
+  R.steps = (run.steps || []).map((s) => ({ ...s, step: numOnly(s.step ?? null) })).sort((a, b) => a.t0 - b.t0);   // a step number reaches templates
   R.st = run.series?.t || [];
   R.reqs = run.requests || [];
   // one vLLM engine: requests carry no server index, they all went to it
@@ -310,7 +310,16 @@ function computeStats(w0, w1) {
   return S;
 }
 
-function esc(s) { return s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+function esc(s) { return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+// A bundle can come from anyone (?run=<url>). A column of numbers keeps numbers (and true/false) only, at any depth;
+// anything else becomes null, so no string reaches a template through a number. `keep` names the columns of text,
+// which every template escapes.
+const numOnly = (v) => (typeof v === "number" ? (isFinite(v) ? v : null) : typeof v === "boolean" ? v : Array.isArray(v) ? v.map(numOnly)
+  : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, numOnly(x)])) : null);
+function numCols(T, keep = []) { if (T && typeof T === "object") for (const k in T) if (!keep.includes(k)) T[k] = numOnly(T[k]); return T; }
+// the largest and smallest of a list, without spreading it into arguments (a long list throws RangeError)
+const arrMax = (a, init = -Infinity) => a.reduce((m, v) => (v > m ? v : m), init);
+const arrMin = (a, init = Infinity) => a.reduce((m, v) => (v < m ? v : m), init);
 function stateAt(t) {
   const out = {};
   for (const ln of R.trainers) {

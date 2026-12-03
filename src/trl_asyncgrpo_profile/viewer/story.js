@@ -129,9 +129,11 @@ function renderRuns(runs, cur) {
     ["step_mean", "Mean step", (v) => fmtS(v), true], ["busy", "Trainer computing", (v) => pct(v), false], ["wait", "Starved for rollouts", (v) => pct(v), true],
     ["pause_wait", "Stuck in /pause", (v) => pct(v, v < 0.1 ? 1 : 0), true], ["pause_max", "Worst /pause", (v) => fmtS(v), true], ["stale_tok", "Tokens dropped stale", (v) => pct(v), true],
     ["tok_s", "Generated tok/s", (v) => fmtN(v), false], ["samples_min", "Trained samples/min", (v) => fmtN(v), false]] : []),
-    ...(runs.some((r) => r.sandboxes != null) ? [["sandboxes", "Sandboxes", String, false], ["rollouts", "Rollouts", String, false], ["commands", "Commands inside", String, false]] : []),
+    ...(runs.some((r) => r.sandboxes != null) ? [["sandboxes", "Sandboxes", fmtI, false], ["rollouts", "Rollouts", fmtI, false], ["commands", "Commands inside", fmtI, false]] : []),
   ];
-  const max = Object.fromEntries(cols.map(([k]) => [k, Math.max(1e-9, ...runs.map((r) => r[k] || 0))]));
+  // an index row or a bundle's summary can come from anyone: its numbers are numbers or null
+  runs = runs.map((r) => ({ ...r, ...Object.fromEntries(["steps", "wall_s", ...cols.map((c) => c[0])].map((k) => [k, numOnly(r[k] ?? null)])) }));
+  const max = Object.fromEntries(cols.map(([k]) => [k, arrMax(runs.map((r) => r[k] || 0), 1e-9)]));
   const pages = Math.ceil(runs.length / RUNS.per);
   RUNS.page = clamp(RUNS.page, 0, pages - 1);
   const rows = runs.slice(RUNS.page * RUNS.per, (RUNS.page + 1) * RUNS.per);
@@ -268,7 +270,7 @@ function renderCapture(c, problems) {
   const out = [];
   if (c?.complete === false) out.push("This run was interrupted: the capture ends where the data ends.");
   for (const [k, v] of Object.entries(c?.hooks || {})) if (!String(v).startsWith("off")) out.push(`Hook <code>${esc(k)}</code> did not attach (${esc(v)}), so what depends on it is missing.`);
-  if (c?.hook_errors) out.push(`${c.hook_errors} record(s) were lost to errors inside the hooks.`);
+  if (c?.hook_errors) out.push(`${esc(c.hook_errors)} record(s) were lost to errors inside the hooks.`);
   const procs = R.trainers.length || R.vllms.length || R.lanes.rollout;   // no trainer, rollout worker or vLLM (an env server profiled on its own): no stacks to miss
   for (const [k, v] of Object.entries(c?.collectors?.flames || {})) if (procs && v && v.ok === false) out.push(`CPU stacks for <code>${esc(k)}</code> not captured: ${esc(String(v.log || "no output from py-spy")).slice(-200)}`);
   for (const [k, v] of Object.entries(c?.build_problems || {})) out.push(`Section <code>${esc(k)}</code> failed to build: ${esc(v)}`);

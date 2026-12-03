@@ -336,7 +336,7 @@ function readout() {
     const t = hv.t, st = stateAt(t), k = idxAt(t), stEnd = R.st[R.st.length - 1] ?? 0, tel = t <= stEnd + 3;
     const step = R.steps.find((s) => s.t0 <= t && s.t1 >= t);
     h += `<div class="rl"><b class="mono">${fmtS(t)}</b>${step ? ` <span class="muted">step ${step.step}</span>` : ""}`;
-    for (const ln of R.trainers) { const s = st[ln]; h += chip(s ? stageColor(s.name) : cssv("--c-other"), `trainer r${ln.slice(9)}: <b>${s ? stageLabel(s.name) : "untracked"}</b>${s ? ` <span class="muted">(${fmtS(t - s.t0)} of ${fmtS(s.t1 - s.t0)})</span>` : ""}`); }
+    for (const ln of R.trainers) { const s = st[ln]; h += chip(s ? stageColor(s.name) : cssv("--c-other"), `trainer r${ln.slice(9)}: <b>${s ? esc(stageLabel(s.name)) : "untracked"}</b>${s ? ` <span class="muted">(${fmtS(t - s.t0)} of ${fmtS(s.t1 - s.t0)})</span>` : ""}`); }
     const cs = (R.causeSeg || []).find((c) => c[0] <= t && c[1] >= t);
     if (cs) h += chip(cssv(CAUSES[cs[2]].c), `waiting because <b>${CAUSES[cs[2]].label}</b>`);
     R.vllms.forEach((v, i) => { const s = st[v]; h += chip(s.paused ? stageColor("paused") : stageColor("generating"), `vLLM ${v.slice(5)}: <b>${s.paused ? "paused" : "generating"}</b>${tel ? ` · ${fmtN(s.running ?? st.inflight[i])} running` : ""}`); });
@@ -349,7 +349,7 @@ function readout() {
       if (R.health?.[k] != null) h += chip(cssv("--c-wait"), `${ka ? "new connection waits" : "API reply delay"} <b>${fmtS(R.health[k])}</b>`);
       if (ka?.[k] != null) h += chip(cssv("--c-fwd"), `keep-alive waits <b>${fmtS(ka[k])}</b>`);
       if (aq?.[k] != null) h += chip(cssv("--c-wait"), `accept queue <b>${fmtN(aq[k])}</b>`);
-      for (const g of Object.keys(R.series.gpu || {})) h += chip(cssv("--c-fwd"), `GPU ${g} <b>${fmtN(R.series.gpu[g].util?.[k])}%</b>`);
+      for (const g of Object.keys(R.series.gpu || {})) h += chip(cssv("--c-fwd"), `GPU ${esc(g)} <b>${fmtN(R.series.gpu[g].util?.[k])}%</b>`);
       const hot = R.procIds.map((p) => [p, R.series.proc[p].cpu_pct?.[k]]).filter((x) => x[1] != null).sort((a, b) => b[1] - a[1])[0];
       if (hot) h += chip(cssv("--c-opt"), `hottest CPU: ${esc(hot[0])} <b>${fmtN(hot[1])}%</b>`);
     } else h += `<span class="muted">no sampled telemetry here</span>`;
@@ -371,7 +371,7 @@ function meanwhile(sp) {
   const depth = agg(R.series.queue?.depth, a, b);
   const step = R.steps.find((s) => s.t0 <= a + 1e-3 && s.t1 >= a - 1e-3) || R.steps.find((s) => s.t0 >= a);
   const hot = R.procIds.map((p) => [p, agg(R.series.proc[p].cpu_pct, a, b)]).filter((x) => x[1] != null).sort((x, y) => y[1] - x[1])[0];
-  const what = sp.name === "step" ? `Step ${sp.step}` : `${stageLabel(sp.name)}${sp.step != null ? ` (step ${sp.step})` : ""}`;
+  const what = sp.name === "step" ? `Step ${sp.step}` : `${esc(stageLabel(sp.name))}${sp.step != null ? ` (step ${sp.step})` : ""}`;
   const parts = [];
   parts.push(`vLLM paused <b>${pct(paused)}</b>`);
   parts.push(`new rollouts on hold <b>${pct(gated)}</b>`);
