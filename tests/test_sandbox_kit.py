@@ -142,6 +142,31 @@ def test_hook_nested_bash_logs_each_once(kit):
 
 
 @pytest.mark.skipif(BASH is None, reason="no bash")
+def test_hook_bash_that_execs_a_bash_is_one_command(kit):
+    # pi runs `/bin/bash -c <cmd>`: with `bash -c '...'` as the command, the outer bash execs the inner one (same pid,
+    # same parent), and both log a start line
+    env = env_with(kit)
+    subprocess.run(["bash", "-c", "bash -c 'sleep 0.8 & sleep 1.2; wait'"], env=env, check=True)
+    time.sleep(TICK)
+    recs = pull(sp.new_state(kit))[0]
+    cmds = by_kind(recs, "icmd")
+    assert [(r["name"], r["rc"], r.get("noend")) for r in cmds] == [("bash", None, None)]
+    c = cmds[0]
+    assert c["t1"] - c["t0"] <= 1.25 and c["t1_hi"] - c["t0"] >= 1.2
+    sleeps = [p for p in by_kind(recs, "iproc") if p["comm"] == "sleep" and p["ppid"] == c["pid"]]
+    assert len(sleeps) == 2
+
+
+def test_poller_keeps_a_process_latest_name(kit):
+    # a process that changes its name after the poller first saw it (an exec here; Node's process.title does the same)
+    p = subprocess.Popen(["bash", "-c", "sleep 1.2; exec sleep 1"])
+    p.wait()
+    time.sleep(TICK)
+    procs = [r for r in by_kind(pull(sp.new_state(kit))[0], "iproc") if r["pid"] == p.pid]
+    assert [r["comm"] for r in procs] == ["sleep"] and procs[0]["t1_hi"] - procs[0]["t0"] >= 2.2
+
+
+@pytest.mark.skipif(BASH is None, reason="no bash")
 def test_hook_chains_the_images_bash_env(tmp_path):
     img = tmp_path / "image_env.sh"
     marker = tmp_path / "marker"

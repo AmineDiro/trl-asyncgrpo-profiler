@@ -35,6 +35,7 @@ _LINE = {
     ("py", "e"): re.compile(rf"e (\d{{1,10}}) ({_F}) ({_INT}) ({_F}|-) ({_F}|-)"),
     ("a", "a"): re.compile(r"a (\d{1,10}) ([ -~]{0,120})"),
     ("proc", "n"): re.compile(rf"n ({_F}) (\d{{1,10}}) (\d{{1,10}}) (\d{{1,15}}) (\S{{1,32}})"),
+    ("proc", "r"): re.compile(rf"r ({_F}) (\d{{1,10}}) (\d{{1,15}}) (\S{{1,32}})"),
     ("proc", "x"): re.compile(rf"x ({_F}) (\d{{1,10}}) (\d{{1,15}}) ({_F}) (\d{{1,15}}) (\d{{1,15}}) (\d{{1,15}})"),
     ("proc", "c"): re.compile(rf"c ({_F}) ({_F}) ({_F})"),
     ("proc", "g"): re.compile(rf"g ({_F})" + r" (\d{1,20}|-)" * 6),
@@ -292,6 +293,8 @@ def _parse_log(state, log, chunk):
                     opened[log][int(g[0])]["args"] = g[1]
             elif kind == "s":
                 pid = int(g[0])
+                if log == "cmd" and pid in opened["cmd"] and opened["cmd"][pid]["ppid"] == int(g[1]):
+                    continue  # bash exec'd a bash (`bash -c "bash -c '...'"`): the same process, still the outer command
                 if pid in opened[log]:  # pid reused before the end of the earlier one was logged
                     out.append(_noend(opened[log].pop(pid)))
                 if len(opened[log]) >= MAX_OPEN:
@@ -317,6 +320,10 @@ def _parse_log(state, log, chunk):
                     "kind": "iproc", "pid": key[0], "ppid": int(g[2]), "comm": _name(g[4]),
                     "t0": _up(state, key[1] / tck), "seen": _up(state, float(g[0])),
                 }  # fmt: skip
+            elif kind == "r":  # the process renamed itself (an exec, Node's process.title): keep its latest name
+                r = opened["proc"].get((int(g[1]), int(g[2])))
+                if r is not None:
+                    r["comm"] = _name(g[3])
             elif kind in "xl":
                 if kind == "x":
                     key, gone, last, cpu = (int(g[1]), int(g[2])), _up(state, float(g[0])), float(g[3]), g[4:]

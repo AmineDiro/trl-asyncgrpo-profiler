@@ -4,6 +4,7 @@
 #     its own row counts the CPU of the cat and sleep it runs each tick
 #       c <up> <epoch> <up>                                            once: the box clock between two uptime reads
 #       n <up> <pid> <ppid> <starttime> <comm>                         first seen at tick <up>
+#       r <up> <pid> <starttime> <comm>                                  its name changed (an exec, Node's process.title)
 #       x <up> <pid> <starttime> <last up> <utime> <stime> <max rss>   gone by <up> (the end of a tick's walk), last seen at <last up>
 #       g <up> <usage_usec> <throttled_usec> <nr_throttled> <mem.current> <mem.peak> <oom_kill>   1 Hz, cg=1 only
 #       t <up> <up after>                                              end of each tick: a process not listed by now is gone
@@ -78,17 +79,19 @@ run)
       [ "$4" = "$me" ] && continue
       u=${14} s=${15}
       [ "$pid" = "$me" ] && u=$((${14} + ${16})) s=$((${15} + ${17}))  # the poller's own row: with its cat and sleep
-      eval "o=\${P_$pid-}"
+      eval "o=\${P_$pid-} oc=\${C_$pid-}"
+      comm=${st#*(}; comm=${comm%) *}
+      case $comm in ''|*[!A-Za-z0-9._+-]*) comm='?' ;; esac
       if [ "${o%% *}" != "${22}" ]; then
         [ -n "$o" ] && printf 'x %s %s %s\n' "$up" "$pid" "$o" >> "$D/proc.log"
-        comm=${st#*(}; comm=${comm%) *}
-        case $comm in ''|*[!A-Za-z0-9._+-]*) comm='?' ;; esac
         printf 'n %s %s %s %s %s\n' "$up" "$pid" "$4" "${22}" "$comm" >> "$D/proc.log"
         mx=${24}
       else
+        [ "$comm" != "$oc" ] && printf 'r %s %s %s %s\n' "$up" "$pid" "${22}" "$comm" >> "$D/proc.log"
         mx=${o##* }
         [ "${24}" -gt "$mx" ] && mx=${24}
       fi
+      eval "C_$pid=\$comm"
       o="${22} $up $u $s $mx"
       eval "P_$pid=\$o"
       cur="$cur $pid"
@@ -101,7 +104,7 @@ run)
     for pid in $prev; do
       case "$cur " in *" $pid "*) continue ;; esac
       eval "printf 'x %s %s %s\n' \"\$ue\" $pid \"\$P_$pid\"" >> "$D/proc.log"
-      unset "P_$pid"
+      unset "P_$pid" "C_$pid"
     done
     prev=$cur
     printf '%s' "$live" > "$D/live"
