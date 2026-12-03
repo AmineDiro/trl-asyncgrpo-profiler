@@ -4,6 +4,7 @@ run, the span / request / series tables as typed-array columns in time chunks, a
 """
 
 import datetime
+import functools
 import json
 import math
 import os
@@ -13,7 +14,7 @@ import zipfile
 
 import numpy as np
 
-from ..bundlefile import FORMAT, check_bundle, read_manifest  # noqa: F401
+from ..bundlefile import FORMAT
 from .legacy import build_run
 
 
@@ -29,20 +30,21 @@ _ROOTS = {"fsx", "scratch", "admin", "tmp", "home", "Users", "mnt", "data", "opt
 _ROOTS.add(os.path.expanduser("~").strip("/").split("/")[0])
 _PATH = re.compile(r"(?<!\w)/(?:%s)/[^\s\"';:)]*" % "|".join(sorted(map(re.escape, _ROOTS - {""}))))
 _HOST = re.compile(r"\bip-\d+-\d+-\d+-\d+\b")
+_NODE, _USER = os.uname().nodename, os.environ.get("USER", "")
+_USER_RE = re.compile(r"(?<=/)%s(?=/|$)" % re.escape(_USER)) if _USER else None
 
 
+@functools.lru_cache(maxsize=1 << 16)
 def scrub(text: str) -> str:
     """Bundles get shared: take absolute paths, host names and the user name (as a path component) out of one string
     value or key. It is applied before serializing, never to JSON text, so it cannot break the JSON."""
+    if "/" not in text and "ip-" not in text and (len(_NODE) <= 3 or _NODE not in text):
+        return text
     text = _PATH.sub("<path>", text)
     text = _HOST.sub("node", text)
-    node = os.uname().nodename
-    if len(node) > 3:
-        text = text.replace(node, "node")
-    user = os.environ.get("USER", "")
-    if user:
-        text = re.sub(r"(?<=/)%s(?=/|$)" % re.escape(user), "user", text)
-    return text
+    if len(_NODE) > 3:
+        text = text.replace(_NODE, "node")
+    return _USER_RE.sub("user", text) if _USER_RE else text
 
 
 def clean(o):
@@ -59,7 +61,8 @@ def clean(o):
 
 
 def dumps(obj) -> str:
-    return json.dumps(clean(obj), separators=(",", ":"), allow_nan=False, default=lambda x: None)
+    """JSON of an object `clean` already went over."""
+    return json.dumps(obj, separators=(",", ":"), allow_nan=False, default=lambda x: None)
 
 
 # -------------------------------------------------------------------------------------------------------------- columns
@@ -71,20 +74,6 @@ def pack(cols: list[tuple[str, str, np.ndarray]]) -> tuple[bytes, list[dict]]:
         parts.append(raw + b"\0" * (-len(raw) % 8))
         schema.append({"name": name, "dtype": dtype})
     return b"".join(parts), schema
-
-
-def unpack(buf: bytes, schema: list[dict], rows: int) -> dict[str, np.ndarray]:
-    out, off = {}, 0
-    for c in schema:
-        dt = np.dtype(DTYPES[c["dtype"]])
-        out[c["name"]] = np.frombuffer(buf, dtype=dt, count=rows, offset=off)
-        off += rows * dt.itemsize
-        off += -off % 8
-    return out
-
-
-def _num(v, none):
-    return none if v is None else v
 
 
 def span_table(spans):
@@ -104,7 +93,7 @@ def span_table(spans):
         ("t1", "f64", np.array([s["t1"] for s in spans], dtype="f8")),
         ("lane", "u8", np.array([li[s["lane"]] for s in spans], dtype="u1")),
         ("name", "u8", np.array([ni[s["name"]] for s in spans], dtype="u1")),
-        ("step", "i32", np.array([_num(s.get("step"), INT_NONE) for s in spans], dtype="i4")),
+        ("step", "i32", np.array([INT_NONE if s.get("step") is None else s["step"] for s in spans], dtype="i4")),
         ("attr", "u32", np.array(attr_idx, dtype="u4")),
     ]
     return cols, lanes, names, attrs
@@ -119,9 +108,9 @@ def request_table(requests):
     cols = []
     for i, (name, dtype) in enumerate(REQUEST_COLS):
         if dtype == "f64":
-            cols.append((name, dtype, np.array([_num(q[i], math.nan) for q in requests], dtype="f8")))
+            cols.append((name, dtype, np.array([math.nan if q[i] is None else q[i] for q in requests], dtype="f8")))
         else:
-            cols.append((name, dtype, np.array([_num(q[i], INT_NONE) for q in requests], dtype="i4")))
+            cols.append((name, dtype, np.array([INT_NONE if q[i] is None else q[i] for q in requests], dtype="i4")))
     return cols
 
 
@@ -140,7 +129,7 @@ def series_table(series):
                 if sub:
                     extra_node[k] = sub
             elif isinstance(v, list) and len(v) == len(t) and all(x is None or isinstance(x, (int, float)) for x in v):
-                cols.append(("/".join((*path, k)), "f32", np.array([_num(x, math.nan) for x in v], dtype="f4")))
+                cols.append(("/".join((*path, k)), "f32", np.array([math.nan if x is None else x for x in v], dtype="f4")))
             else:
                 extra_node[k] = v
 
@@ -265,7 +254,7 @@ def index_row(run):
 # ---------------------------------------------------------------------------------------------------------------- write
 def write_bundle(run, path, findings=None):
     """`run` is the dict from `build_run`. Written to `<path>.tmp`, then renamed: no half-written bundle is left."""
-    run = clean(run)
+    run, findings = clean(run), clean(findings) if findings else None
     meta = run["meta"]
     if findings:
         meta["findings"] = findings
@@ -372,7 +361,7 @@ def write_bundle(run, path, findings=None):
             "sections": sections,
             "extras": extras,
         }
-        put_json("manifest.json", manifest)
+        put_json("manifest.json", clean(manifest))
     os.replace(tmp, path)
     return manifest
 
@@ -389,6 +378,6 @@ def build_bundle(capture_dir, path=None, name=None, findings=None, also_json=Fal
     run, summ = build_run(capture_dir, name)
     if also_json:
         with open(path[: -len(".agprof")] + ".run.json", "w") as f:
-            f.write(dumps(run))
+            f.write(dumps(clean(run)))
     manifest = write_bundle(run, path, findings)
     return path, manifest, summ
