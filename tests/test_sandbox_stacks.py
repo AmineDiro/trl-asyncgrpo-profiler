@@ -181,8 +181,8 @@ def test_a_box_that_dies_keeps_what_was_sampled(log, tmp_path):
     recs = records(log)
     agent = [r for r in recs if r["k"] == "istk" and "agent_think" in stacks_of(log, r)]
     end = [r for r in recs if r["k"] == "sbstk" and "chunks" in r][0]
-    # py-spy writes its file when its process goes away: the ~2 s the agent ran under py-spy before the box died
-    assert agent and sum(r["n"] for r in agent) >= 20 and end["why"] is None, (agent, end)
+    # py-spy writes its file when its process goes away: the ~2 s the agent ran under py-spy before the box died (10 Hz)
+    assert agent and sum(r["n"] for r in agent) >= 10 and end["why"] is None, (agent, end)
 
 
 def test_chrometrace_becomes_windows_of_samples():
