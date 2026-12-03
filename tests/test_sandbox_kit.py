@@ -142,6 +142,14 @@ def test_hook_nested_bash_logs_each_once(kit):
 
 
 @pytest.mark.skipif(BASH is None, reason="no bash")
+def test_hook_logs_the_bash_start_time(kit):
+    # the start line ends with the bash's own start time (/proc/<pid>/stat field 22): the poller's key for that process
+    out = subprocess.run(["bash", "-c", "cat /proc/$$/stat; true"], env=env_with(kit), capture_output=True, check=True).stdout.decode()
+    s, pid, ppid, _, name, born = open(kit["d"] + "/cmd.log").read().split()
+    assert (s, pid, ppid, name) == ("s", out.split()[0], str(os.getpid()), "cat") and born == out.rsplit(") ", 1)[1].split()[19]
+
+
+@pytest.mark.skipif(BASH is None, reason="no bash")
 def test_hook_bash_that_execs_a_bash_is_one_command(kit):
     # pi runs `/bin/bash -c <cmd>`: with `bash -c '...'` as the command, the outer bash execs the inner one (same pid,
     # same parent), and both log a start line
@@ -542,6 +550,30 @@ def test_parser_brackets_an_end_with_the_clock_interval_edges():
     # seen only at the tick it started in: its last sighting is not put before its start
     cat = next(r for r in by_kind(recs, "iproc") if r["pid"] == 11)
     assert cat["t1"] == cat["t0"] == 1049.895 and cat["t1_hi"] == 1050.41
+
+
+def test_parser_tells_a_reused_pid_by_its_start_time():
+    # two commands of one parent get pid 10 in one pull (ls born 40.00 s, cat 45.00 s): each its own end and CPU
+    cmd = b"s 10 1 1040.001 ls 4000\ns 10 1 1045.001 cat 4500\n"
+    proc = (b"n 40.20 10 1 4000 ls\nx 40.70 10 4000 40.20 1 1 30\nt 40.70 40.71\n"
+            b"n 45.20 10 1 4500 cat\nx 46.20 10 4500 45.70 50 2 30\nt 46.20 46.21\n")  # fmt: skip
+    cmds = by_kind(sp.parse_pull(fake_state(), dump(cmd, proc=proc), final=True)[0], "icmd")
+    assert [(c["name"], c["t0"], c["t1"], c["t1_hi"], c["u"], c.get("noend")) for c in cmds] == [
+        ("ls", 1040.001, 1040.2, 1040.71, 0.01, None), ("cat", 1045.001, 1045.7, 1046.21, 0.5, None)]
+    # a bash that execs a bash: the same pid and start time twice is one command, whatever the parent
+    cmds = by_kind(sp.parse_pull(fake_state(), dump(b"s 10 1 1040.001 bash 4000\ns 10 7 1040.01 ls 4000\n", proc=proc.split(b"n 45.20")[0]), final=True)[0], "icmd")
+    assert [(c["name"], c["t1_hi"]) for c in cmds] == [("bash", 1040.71)]
+
+
+@pytest.mark.parametrize("born", [b" 4000", b""], ids=["start-time", "no-start-time"])
+def test_parser_does_not_end_a_command_with_an_older_process(born):
+    # an older process with pid 10 (born 30.00 s) is gone as the bash with that pid starts (stamped 40.00 s): the
+    # bash's end and CPU are its own. A start line without a start time (an older kit) is told apart by its stamp.
+    cmd = b"s 10 1 1040.000 make" + born + b"\n"
+    proc = (b"n 30.00 10 1 3000 oldproc\nt 30.00 30.01\n"
+            b"x 40.20 10 3000 39.70 900 100 30\nn 40.20 10 1 4000 make\nx 48.20 10 4000 47.70 300 30 30\nt 48.20 48.21\n")
+    cmds = by_kind(sp.parse_pull(fake_state(), dump(cmd, proc=proc), final=True)[0], "icmd")
+    assert [(c["name"], c["t1"], c["t1_hi"], c["u"], c["s"]) for c in cmds] == [("make", 1047.7, 1048.21, 3.0, 0.3)]
 
 
 def test_parser_survives_hostile_dumps():

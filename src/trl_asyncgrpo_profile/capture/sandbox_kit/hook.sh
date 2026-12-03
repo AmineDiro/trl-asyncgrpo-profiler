@@ -1,5 +1,5 @@
 # agprof: sourced through BASH_ENV by every non-interactive bash of the agent run. One `s` line when bash starts
-# (pid, ppid, time, first word), in one write so lines of concurrent shells never interleave. No trap: bash still execs
+# (pid, ppid, time, first word, start time from /proc/$$/stat in clock ticks, `-` when unreadable), in one write so lines of concurrent shells never interleave. No trap: bash still execs
 # the last command of `bash -c` exactly as it would have (same pid, same signal deaths, nothing left behind when it is
 # killed), so the end of a command comes from the poller (rec.sh) and its exit code is not known. Forks nothing,
 # writes nothing to the command's output, leaves no variable behind and puts `$_` and `$?` back as they were. When the
@@ -17,10 +17,11 @@
   __agprof_w=${__agprof_w##*/}; __agprof_w=${__agprof_w:0:32}
   [[ $__agprof_w == *[!A-Za-z0-9._+-]* || -z $__agprof_w ]] && __agprof_w='?'
   if [[ -n ${EPOCHREALTIME-} ]]; then __agprof_t=$EPOCHREALTIME; else __agprof_t=; builtin read -r __agprof_t _ </proc/uptime || :; __agprof_t=u$__agprof_t; fi
-  { builtin printf 's %s %s %s %s\n' "$$" "$PPID" "$__agprof_t" "$__agprof_w"
+  __agprof_s=; builtin read -r __agprof_s </proc/$$/stat || :; __agprof_s=(${__agprof_s##*) })
+  { builtin printf 's %s %s %s %s %s\n' "$$" "$PPID" "$__agprof_t" "$__agprof_w" "${__agprof_s[19]:--}"
     if [[ ${AGPROF_SANDBOX_ARGS-} == 1 ]]; then __agprof_t=${BASH_EXECUTION_STRING-}; __agprof_t=${__agprof_t:0:120}; builtin printf 'a %s %s\n' "$$" "${__agprof_t//[^ -~]/ }"; fi
   } >>"${BASH_SOURCE[0]%/*}/cmd.log" || :
   builtin printf -v __agprof_u %q "$__agprof_u"
 fi; } 2>/dev/null
 # agprof: the image's own BASH_ENV
-{ if [[ ${BASH_LINENO[0]-0} == 0 ]]; then builtin eval "builtin unset -v __agprof_u __agprof_w __agprof_t; builtin : $__agprof_u; builtin return 0"; fi; } 2>/dev/null
+{ if [[ ${BASH_LINENO[0]-0} == 0 ]]; then builtin eval "builtin unset -v __agprof_u __agprof_w __agprof_t __agprof_s; builtin : $__agprof_u; builtin return 0"; fi; } 2>/dev/null

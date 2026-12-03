@@ -22,6 +22,7 @@ KIT = Path(__file__).parent / "sandbox_kit"
 MAX_PULL = 2 << 20  # bytes per file per pull: at most 6 MB of logs per pull
 MAX_LINES = 200_000  # per sandbox
 MAX_OPEN = 20_000  # started and not yet ended, per log
+BORN_S = 1.0  # a bash logs its start line within this long of its birth (a start line without a start time only)
 _EOF = "__AGPROF_KIT_EOF__"
 _CHAIN = "# agprof: the image's own BASH_ENV\n"  # hook.sh's line after which the install sources it, in place of the rest
 
@@ -30,7 +31,7 @@ _T = r"u?\d{1,12}(?:[.,]\d{1,9})?"
 _F = r"\d{1,12}(?:\.\d{1,9})?"
 _NAME = re.compile(r"[A-Za-z0-9._+-]{1,32}")
 _LINE = {
-    ("cmd", "s"): re.compile(rf"s (\d{{1,10}}) (\d{{1,10}}) ({_T}) (\S{{1,32}})"),
+    ("cmd", "s"): re.compile(rf"s (\d{{1,10}}) (\d{{1,10}}) ({_T}) (\S{{1,32}})(?: (\d{{1,15}}|-))?"),
     ("py", "s"): re.compile(rf"s (\d{{1,10}}) (\d{{1,10}}) ({_F}) (\S{{1,32}})"),
     ("py", "e"): re.compile(rf"e (\d{{1,10}}) ({_F}) ({_INT}) ({_F}|-) ({_F}|-)"),
     ("a", "a"): re.compile(r"a (\d{1,10}) ([ -~]{0,120})"),
@@ -83,7 +84,7 @@ for c in {dirs}; do mkdir -p "$c/py" 2>/dev/null && [ -w "$c" ] && D=$c && break
 if [ -n "${{BASH_ENV-}}" ] && [ "$BASH_ENV" != "$D/hook.sh" ]; then
   case $BASH_ENV in *"'"*) ;; *) chain=$BASH_ENV ;; esac
 fi
-if [ -n "$chain" ]; then printf '{{ builtin unset -v __agprof_u __agprof_w __agprof_t; }} 2>/dev/null\\n. %s\\n' "'$chain'" >> "$D/hook.sh"
+if [ -n "$chain" ]; then printf '{{ builtin unset -v __agprof_u __agprof_w __agprof_t __agprof_s; }} 2>/dev/null\\n. %s\\n' "'$chain'" >> "$D/hook.sh"
 else {cat("hook.sh", tail, ">>")}fi
 : >> "$D/cmd.log"; : >> "$D/py.log"; : >> "$D/proc.log"
 chmod 1777 "$D" 2>/dev/null; chmod 755 "$D/py" 2>/dev/null; chmod 666 "$D/cmd.log" "$D/py.log" 2>/dev/null
@@ -196,7 +197,7 @@ def parse_pull(state, output, final=False):
     """
     Records from one pull's output, and a summary `{ok, in_clk, in_res, bytes, rec, bad}` for the `sbpull` record.
     Updates `state` in place: offsets advance to the last complete line of each log, so a line cut mid-write is read
-    whole next time. A bash command (`src: "sh"`) ends when the poller sees its pid gone: `t1` last seen alive (its
+    whole next time. A bash command (`src: "sh"`) ends when the poller sees its process (pid and start time) gone: `t1` last seen alive (its
     start when never seen), `t1_hi` the tick that found it gone, `rc` None. With `final`, commands still running come out
     with `t1=None` and `noend=True`, processes still running with `open=True` and no `t1_hi`.
     """
@@ -300,20 +301,27 @@ def _parse_log(state, log, chunk):
         try:
             kind = line[0]
             if kind == "a":
-                if state["args"] and log in ("cmd", "py") and int(g[0]) in opened[log]:
-                    opened[log][int(g[0])]["args"] = g[1]
+                if state["args"] and log in ("cmd", "py"):
+                    pid = int(g[0])  # the latest command of that pid: its `s` line came just before
+                    r = opened["py"].get(pid) if log == "py" else next((r for k, r in reversed(opened["cmd"].items()) if k[0] == pid), None)
+                    if r is not None:
+                        r["args"] = g[1]
             elif kind == "s":
+                # bash commands are keyed by (pid, start time), so a reused pid is another command; a line without a
+                # start time (kits before it was logged, or /proc unreadable) is keyed by (pid, None)
                 pid = int(g[0])
-                if log == "cmd" and pid in opened["cmd"] and opened["cmd"][pid]["ppid"] == int(g[1]):
+                key = (pid, int(g[4]) if g[4] not in (None, "-") else None) if log == "cmd" else pid
+                o = opened[log].get(key)
+                if log == "cmd" and o is not None and (key[1] is not None or o["ppid"] == int(g[1])):
                     continue  # bash exec'd a bash (`bash -c "bash -c '...'"`): the same process, still the outer command
-                if pid in opened[log]:  # pid reused before the end of the earlier one was logged
-                    out.append(_noend(opened[log].pop(pid)))
+                if o is not None:  # pid reused before the end of the earlier one was logged
+                    out.append(_noend(opened[log].pop(key)))
                 if len(opened[log]) >= MAX_OPEN:
                     state["dropped"] += 1
                     continue
                 r = {"kind": "icmd", "src": "sh" if log == "cmd" else "py", "pid": pid, "ppid": int(g[1])}
                 r.update(t0=_epoch(state, g[2]) if log == "cmd" else float(g[2]), name=_name(g[3]))
-                opened[log][pid] = r
+                opened[log][key] = r
             elif kind == "e":
                 r = opened[log].pop(int(g[0]), None)
                 if r is None:
@@ -340,10 +348,16 @@ def _parse_log(state, log, chunk):
                     key, gone, last, cpu = (int(g[1]), int(g[2])), _up(state, float(g[0]), "hi"), float(g[3]), g[4:]
                 else:
                     key, gone, last, cpu = (int(g[0]), int(g[1])), None, float(g[2]), g[3:]
-                c, seen = opened["cmd"].get(key[0]), _up(state, last, "lo")
-                lo = _up(state, key[1] / tck, "lo")  # born no later than the bash's stamp, at the clock bound's early edge
-                if kind == "x" and c is not None and None not in (c["t0"], lo) and lo <= c["t0"] + 0.01:
-                    del opened["cmd"][key[0]]  # the bash of a command (or what it exec'd) is gone: its end
+                ck, seen = key, _up(state, last, "lo")
+                c = opened["cmd"].get(key)
+                if c is None:  # a start line without a start time: born no later than the bash's stamp nor more than
+                    ck = (key[0], None)  # BORN_S before it (else an older process with that pid), on the clock bound's edges
+                    c = opened["cmd"].get(ck)
+                    lo, hi = _up(state, key[1] / tck, "lo"), _up(state, key[1] / tck, "hi")
+                    if c is not None and (None in (c["t0"], lo) or not (c["t0"] - BORN_S <= hi and lo <= c["t0"] + 0.01)):
+                        c = None
+                if kind == "x" and c is not None:
+                    del opened["cmd"][ck]  # the bash of a command (or what it exec'd) is gone: its end
                     c.update(t1=_after(seen, c["t0"]), t1_hi=gone, rc=None, u=int(cpu[0]) / tck, s=int(cpu[1]) / tck)
                     out.append(c)
                 r = opened["proc"].pop(key, None)
@@ -359,9 +373,10 @@ def _parse_log(state, log, chunk):
             elif kind == "t":  # a command started before this tick whose pid the tick did not list ended in between
                 lo, hi = state["off_clk"] or (0.0, 0.0)
                 tick, alive = _up(state, float(g[0])), {k[0] for k in opened["proc"]}
-                for pid, c in list(opened["cmd"].items()):
-                    if tick is not None and c["t0"] is not None and c["t0"] < tick - (hi - lo) and pid not in alive:
-                        del opened["cmd"][pid]
+                for key, c in list(opened["cmd"].items()):
+                    gone = key not in opened["proc"] if key[1] is not None else key[0] not in alive
+                    if tick is not None and c["t0"] is not None and c["t0"] < tick - (hi - lo) and gone:
+                        del opened["cmd"][key]
                         c.update(t1=c["t0"], t1_hi=_up(state, float(g[1]), "hi"), rc=None, u=None, s=None)
                         out.append(c)
             elif kind == "c":  # the poller's own clock line, finer than the pull's on busybox
