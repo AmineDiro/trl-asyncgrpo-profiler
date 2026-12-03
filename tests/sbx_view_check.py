@@ -359,10 +359,10 @@ try:
             need(page.locator("#sbd h3").count() == 1, "the detail panel shows the selected row")
             page.locator("#sbd").screenshot(path=str(out / f"detail{sfx}.png"))
             if args.stacks:
-                notes = page.evaluate("R.sbx.S.sb.map((g, i) => sbStkNote(i))")
-                need(any("stacks:" in n and "samples at 20 Hz" in n for n in notes), "a sampled sandbox's note gives its samples and rate")
-                if args.stacks_off:
-                    need(any("stacks off: ptrace denied" in n for n in notes), "a sandbox whose stacks went off says why")
+                if args.stacks_off:  # a sandbox whose stacks went off says why in its detail panel
+                    off = page.evaluate("(() => { const S = R.sbx.S, i = S.stk.findIndex((x, i) => x === false && R.sbx.byRo.has(S.ro[i])); if (i < 0) return null; sbxOpen(S.ro[i]); SBV.sel = SBV.allRows[0]; sbxDetail(); return document.querySelector('#sbd').innerText; })()")
+                    need(off is not None and "CPU stacks off in this sandbox: ptrace denied" in off, f"a sandbox whose stacks went off says why: {(off or '')[-160:]!r}")
+                    page.evaluate(f"sbxOpen({ro})"); page.wait_for_timeout(300)
                 # the sandbox row: every sample of the sandbox
                 page.evaluate("SBV.sel = SBV.allRows[0]; SBV.fpath = null; sbxWaterfall(); sbxDetail()"); page.wait_for_timeout(300)
                 d = page.locator("#sbd")

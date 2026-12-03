@@ -76,25 +76,11 @@ const sbWallTxt = (c) => { const C = R.sbx.C, w = sbWall(c), h = C.t1_hi[c] != n
 const RC_UNK = "exit code not recorded for commands run by bash alone";
 const sbRcUnk = (c) => { const C = R.sbx.C; return C.rc[c] == null && C.t1[c] != null && C.src[c] === "sh"; };
 const sbRcCell = (c) => { const rc = R.sbx.C.rc[c]; return rc == null ? (sbRcUnk(c) ? `<span data-tip="${RC_UNK}">–</span>` : "–") : rc ? `<b class="fl">exit ${rc}</b>` : "0"; };
-// the order commands are listed in: depth first, each level by start time
-function sbTree(sb) {
-  const X = R.sbx, C = X.C, out = [], t0 = (i) => C.t0[i] ?? Infinity;
-  const walk = (ids, guard) => { for (const i of ids.slice().sort((a, b) => t0(a) - t0(b))) { out.push(i); if (guard < 64) walk(X.kids.get(i) || [], guard + 1); } };
-  walk(X.cmds.get(sb) || [], 0);
-  return out;
-}
 function sbClock(i) {
   const S = R.sbx.S, clk = S.clk[i];
   if (clk === "sb") return `sandbox clock aligned to ±${Math.max(1, Math.round(((S.clk_hi[i] - S.clk_lo[i]) / 2) * 1000))} ms from ${S.clk_n[i]} pull${S.clk_n[i] === 1 ? "" : "s"}`;
   if (clk === "dur") return "durations only: the sandbox clock could not be aligned, positions inside are a guess";
   return "same clock as the host";
-}
-// stacks: not asked for this sandbox -> nothing; on -> how many samples; off -> why
-function sbStkNote(i) {
-  const S = R.sbx.S, on = S.stk?.[i];
-  if (on == null) return "";
-  if (!on || !S.stk_n[i]) return `stacks off: ${esc(S.stk_why[i] || "no samples came back")}`;
-  return `stacks: ${fmtI(S.stk_n[i])} samples at ${S.stk_rate[i]} Hz${S.stk_why[i] ? ` (then off: ${esc(S.stk_why[i])})` : ""}${S.stk_skip?.[i] ? `; the agent (${esc(S.stk_skip[i])}) is not a Python process: no stacks of it` : S.stk_miss?.[i] ? "; the agent process was not sampled" : ""}`;
 }
 // why a sandbox has no stacks record (stk null), and how to get its stacks next time
 function sbStkNone(i) {
@@ -321,7 +307,6 @@ function countBy(arr) { const o = {}; for (const x of arr) o[x] = (o[x] || 0) + 
 
 // ---------------------------------------------------------------- one rollout: rows of the waterfall
 // row: {id, depth, kind, label, note, t0, t1, children, open, sel, ...}; kinds: life, phase, host, ticks, state, cmd, proc, model
-const sbOv = (e, a, b) => Math.max(0, Math.min(e[1], b) - Math.max(e[0], a));
 function sbSlow(key, wall) { const u = R.sbx.usual.get(key); return u && u.n >= 4 && wall != null && wall > 0.1 && wall > 2 * u.p50 ? wall / u.p50 : null; }
 function sbRows(r) {
   const X = R.sbx, S = X.S, C = X.C, P = X.P, tl = R.tl, T = tl?.T, A = tl?.A;
