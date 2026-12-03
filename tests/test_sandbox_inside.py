@@ -214,7 +214,7 @@ def test_inside_stacks_sampler_processes_go_into_its_own_row(tmp_path):
 
 
 def test_ext_only_capture_builds_with_the_inside(tmp_path):
-    """An env server profiled on its own (no trainer, no TRL): every trial gets a rollout row, the inside views build."""
+    """An OpenEnv server profiled on its own (no trainer, no TRL): every trial gets a rollout row, the inside views build."""
     e, manifest = built(tmp_path, ext_only=True)
     Ro = e["extra/rollouts.json"]
     assert len(Ro["id"]) == 6 and all(j is None for j in Ro["join"])
@@ -251,7 +251,7 @@ def test_stacks_interned_and_tied_to_their_commands(tmp_path):
 
 
 def test_a_sandbox_left_out_of_one_in_n_says_so(tmp_path):
-    """The env server ran with AGPROF_SANDBOX_STACKS=3 (the fixture's `sbsrv`): the bundle carries N, and the text view
+    """The OpenEnv server ran with AGPROF_SANDBOX_STACKS=3 (the fixture's `sbsrv`): the bundle carries N, and the text view
     says why a sandbox that was not sampled has no stacks."""
     e, manifest = built(tmp_path)
     assert manifest["meta"]["summary"]["sandbox"]["stacks_every"] == 3
@@ -372,12 +372,12 @@ def test_no_agent_without_an_agent_run(tmp_path):
 
 def test_slow_start_and_install_get_a_finding(tmp_path):
     """The fixture's boxes start in 1.1 to 8 s (median 4 s, Apptainer) and install the agent in 2.5 s: one finding, for
-    the start, with the env server's loop lag (blocked 4.4 s of its 60 s, max 1.2 s), measured facts only. Without the
+    the start, with the OpenEnv server's loop lag (blocked 4.4 s of its 60 s, max 1.2 s), measured facts only. Without the
     lag records the finding is the median alone; with every start call cut to 1 s, none."""
     _, manifest = built(tmp_path)
     slow = manifest["meta"]["summary"]["sandbox"]["slow"]
-    assert slow == ["Sandbox start takes 4.00 s (median); the OpenEnv env server event loop was blocked 4.4 s in total over 41 stalls (7% of its 60 s), "
-                    "max 1.20 s (OpenEnv env server lane) (docs/SANDBOX.md, Making sandboxes start fast)"]  # fmt: skip
+    assert slow == ["Sandbox start takes 4.00 s (median); the OpenEnv server event loop was blocked 4.4 s in total over 41 stalls (7% of its 60 s), "
+                    "max 1.20 s (OpenEnv server lane) (docs/SANDBOX.md, Making sandboxes start fast)"]  # fmt: skip
     path = str(tmp_path / "cap.agprof")
     assert f"SLOW {slow[0]}" in check_bundle(path)[1]
 
@@ -401,7 +401,7 @@ def test_slow_start_and_install_get_a_finding(tmp_path):
 
 @pytest.mark.parametrize("ext_only", [False, True], ids=["with-trainer", "ext-only"])
 def test_env_server_loop_and_stacks(tmp_path, ext_only):
-    """The env server's own records: its loop stalls and loop-thread CPU in `extra/envsrv.json` (times from the run's
+    """The OpenEnv server's own records: its loop stalls and loop-thread CPU in `extra/envsrv.json` (times from the run's
     start), its py-spy run as the flame `envsrv_0` of the loop's thread only (the pool thread dropped, the selector wait
     as one idle block, the select under subprocess.run kept as work), and the numbers in the summary and `agprof check`."""
     e, manifest = built(tmp_path, ext_only=ext_only)
@@ -425,7 +425,7 @@ def test_env_server_loop_and_stacks(tmp_path, ext_only):
     assert (srv["trials"], srv["sandboxes"], srv["model_calls"]) == (6, 6, manifest["meta"]["summary"]["sandbox"]["model_calls"])
     assert manifest["meta"]["summary"]["sandbox"]["envsrv"] == [{k: srv[k] for k in ("i", "host", "caps", "span_s", "lag_n", "lag_s", "lag_max_s", "cpu_share", "trials", "sandboxes", "model_calls", "stacks")}]
     notes = check_bundle(str(tmp_path / "cap.agprof"))[1]
-    assert "env server 0: event loop blocked 4.4 s over 41 stalls, max 1.20 s; loop thread on CPU 42%; stacks: 1000 samples, loop busy 70%" in notes
+    assert "OpenEnv server 0: event loop blocked 4.4 s over 41 stalls, max 1.20 s; loop thread on CPU 42%; stacks: 1000 samples, loop busy 70%" in notes
 
 
 def test_several_env_servers_are_numbered_in_file_order(tmp_path):
@@ -455,7 +455,7 @@ def test_env_server_without_stacks_says_why(tmp_path):
 
 
 def test_env_servers_on_two_hosts_with_the_same_pid(tmp_path):
-    """Two env servers with pid 100 on hosts node-a and node-b (`envsrv-<host>-<pid>` logs in one OUT), server 1
+    """Two OpenEnv servers with pid 100 on hosts node-a and node-b (`envsrv-<host>-<pid>` logs in one OUT), server 1
     running trials 3-5: each gets its own sessions, sandboxes and model calls, its own cap; the hosts are indices, and
     no host name reaches the bundle. The sandboxes lane's cap is the sum of the two."""
     raw = str(tmp_path / "cap")
@@ -550,7 +550,7 @@ def test_a_cancelled_pull_finishes_its_parse_first():
 
 
 def test_loop_thread_cpu_from_the_real_heartbeat(tmp_path):
-    """The env server's heartbeat with `lcpu` records: each covers its stretch of wall time with the CPU time of the
+    """The OpenEnv server's heartbeat with `lcpu` records: each covers its stretch of wall time with the CPU time of the
     loop's thread; a stretch where the loop spins is near one core, one where it sleeps near zero."""
     auto.install(("lag",))
     log = SpanLog(str(tmp_path / "ext"), "envsrv-node-a-1")

@@ -108,7 +108,7 @@ Every lane shares one time axis. The strip at the top is the whole run with the 
 
 **TRL rollout worker event loop.** The moments the rollout worker's asyncio loop was blocked by code that did not yield, darker the longer (1 s and more is full).
 
-**OpenEnv env server event loop.** With an env server under `agprof exec --out` (Harbor/OpenEnv sandboxes): the moments its one event loop was blocked, darker the longer, and a line for the CPU of the loop's thread. With several servers it is one summary row that a click opens into one row per server. A click on a server's row opens its view in the drilldown, with its stalls and CPU stacks. See docs/SANDBOX.md, "The env server".
+**OpenEnv server event loop.** With the OpenEnv server (`openenv harbor serve`, the process that runs the Harbor sandboxes and the capture proxy) under `agprof exec --out` (Harbor/OpenEnv sandboxes): the moments its one event loop was blocked, darker the longer, and a line for the CPU of the loop's thread. With several servers it is one summary row that a click opens into one row per server. A click on a server's row opens its view in the drilldown, with its stalls and CPU stacks. See docs/SANDBOX.md, "The OpenEnv server".
 
 **API reply delay.** How long a `GET /health` on a new connection took to be answered, probed every 0.5 s. Darker is slower; the scale tops out at 10 s. It measures how responsive vLLM's API servers are, independently of the trainer.
 

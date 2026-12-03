@@ -232,7 +232,7 @@ def test_failures_turn_stacks_off_with_a_reason(log, tmp_path):
         time.sleep(0.1)
     why = {r["sb"]: r["why"] for r in records(log) if r["k"] == "sbstk"}
     assert all(not r["on"] for r in records(log) if r["k"] == "sbstk")
-    assert why == {0: "the sandbox shares the env server's pid namespace", 1: "no pid namespace from the install exec",
+    assert why == {0: "the sandbox shares the OpenEnv server's pid namespace", 1: "no pid namespace from the install exec",
                    2: "not root inside", 3: "in-box kit not installed", 4: "the sandbox's processes are not visible from the host"}  # fmt: skip
 
 
@@ -255,7 +255,7 @@ def test_pull_parser_is_strict():
 
 
 def _server_run(tmp_path, go):
-    """The env server's self-sampling thread under a trainer that samples (capture.json says so): with `go`, the
+    """The OpenEnv server's self-sampling thread under a trainer that samples (capture.json says so): with `go`, the
     trainer's window opens 1 s in and closes 3 s later while the main thread spins; without, it never opens and the
     server stops after 2 s. Returns the srvstk records and the capture directory. The thread is started by hand: under
     `agprof exec` it starts with the server's log, and the trainer's window cannot be timed from a test."""

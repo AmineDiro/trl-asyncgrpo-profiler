@@ -1,22 +1,22 @@
 """
 A capture directory with the inside of the sandboxes, written record by record in the formats of docs/SANDBOX.md
-(what the env server under `agprof exec --out` and the rollout child write, the in-box kit's records included): six
+(what the OpenEnv server under `agprof exec --out` and the rollout child write, the in-box kit's records included): six
 Harbor trials of mini-swe-agent, model calls through the capture proxy, tool calls and processes inside each box.
 
 - trials 0-2: Apptainer boxes on the host's clock; 0 and 1 share an image (cold, then warm start), 2 waits 3 s for a
   start slot; trial 0 has a tool call that exits 3; trial 1 runs `cd ... && pytest` (named after pytest)
 - trial 3: an HF sandbox whose clock is 37.25 s ahead, bounded by its pulls
-- trial 4: an Apptainer box the env server never stopped (the capture ends before), and its TRL rollout's result was
+- trial 4: an Apptainer box the OpenEnv server never stopped (the capture ends before), and its TRL rollout's result was
   lost (`ext.trial` null): joined by time
 - trial 5: an HF sandbox whose clock jumped between pulls (durations only), with no TRL rollout
 - stacks (py-spy chunk files under ext/stacks/): trial 0 sampled from the host through `nsenter -U`, trial 3 sampled
   inside the HF sandbox (chunks on its clock), trial 1 asked for but off (ptrace denied)
-- the env server itself: its event loop stalls 80 ms every 1.5 s and once for 1.2 s (at T + 13), its loop thread's CPU
+- the OpenEnv server itself: its event loop stalls 80 ms every 1.5 s and once for 1.2 s (at T + 13), its loop thread's CPU
   a second at a time (40 %, 90 % from T + 12 to T + 15), and its own py-spy run (T + 20 to T + 50 at 100 Hz) with
   1,000 samples of the loop's thread, 300 of them idle in the selector, and 1,000 of a pool thread the builder drops
 
     python tests/sbx_fixture.py OUT [--ext-only] [--servers N]
-    (--ext-only: just the env server's file, no trainer, no TRL; --servers N: N - 1 more env servers, with their loop's
+    (--ext-only: just the OpenEnv server's file, no trainer, no TRL; --servers N: N - 1 more OpenEnv servers, with their loop's
     stalls and CPU only)
 """
 
@@ -34,7 +34,7 @@ def _h(i, kind):
 
 
 class Box:
-    """One trial in one sandbox, written as the env server's records."""
+    """One trial in one sandbox, written as the OpenEnv server's records."""
 
     def __init__(self, out, sb, trial, cap, t, backend, image, *, start_wait=0.0, start_s=1.0, off=0.0, calls=4,
                  tools=(), stop=True, jump=False, rtt=0.004, stacks=None):  # fmt: skip
@@ -214,7 +214,7 @@ AGENT_STACKS = [
 TOOL_STACKS = [("<module> (solve.py:14);fib (solve.py:6);fib (solve.py:6);fib (solve.py:6)", 0.7), ("<module> (solve.py:14);fib (solve.py:6)", 0.3)]
 
 
-SRV_STACKS = [  # the env server's loop thread: idle in the selector, a blocking pkill in stop, a fork in start
+SRV_STACKS = [  # the OpenEnv server's loop thread: idle in the selector, a blocking pkill in stop, a fork in start
     ("<module> (openenv:10);run (asyncio/runners.py:194);Runner.run (asyncio/runners.py:118);run_until_complete (asyncio/base_events.py:687)"
      ";run_forever (asyncio/base_events.py:654);_run_once (asyncio/base_events.py:1990);select (selectors.py:468)", 300),
     ("<module> (openenv:10);run (asyncio/runners.py:194);Runner.run (asyncio/runners.py:118);run_until_complete (asyncio/base_events.py:687)"
@@ -227,7 +227,7 @@ SRV_STACKS = [  # the env server's loop thread: idle in the selector, a blocking
 
 
 def server_loop(name="envsrv-100"):
-    """The env server's own records: loop stalls, loop-thread CPU, its py-spy run; and its flame file's text."""
+    """The OpenEnv server's own records: loop stalls, loop-thread CPU, its py-spy run; and its flame file's text."""
     recs = [{"k": "lag", "t0": T + 0.5 + 1.5 * i, "t1": T + 0.58 + 1.5 * i} for i in range(40)]
     recs.append({"k": "lag", "t0": T + 13.0, "t1": T + 14.2})
     recs += [{"k": "lcpu", "t0": T + i, "t1": T + i + 1, "cpu": 0.9 if 12 <= i < 15 else 0.4} for i in range(60)]

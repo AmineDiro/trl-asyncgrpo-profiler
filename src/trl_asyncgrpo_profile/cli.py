@@ -36,7 +36,7 @@ Share and annotate
 Capture (in the training environment)
   agprof exec -- COMMAND                 start vLLM so its CPU stacks can be sampled
                                            agprof exec -- vllm serve MODEL --port 8000
-  agprof exec --out DIR -- COMMAND       also record an env server's sandboxes into the capture DIR
+  agprof exec --out DIR -- COMMAND       also record an OpenEnv server's sandboxes into the capture DIR
                                            agprof exec --out profiles/my-run -- openenv harbor serve ...
   agprof sandbox CAPTURE_DIR [TRIAL]     a trial's sandbox timeline: phases, commands, model calls
                                            agprof sandbox profiles/my-run
@@ -430,9 +430,9 @@ def parser():
             "examples:\n  agprof exec -- vllm serve MODEL --port 8000\n"
             "  agprof exec --out profiles/my-run -- openenv harbor serve --dataset D --port 8200 ...\n\n"
             "Adds a directory to PYTHONPATH and runs the command. Use it to start vLLM when you\nprofile with pyspy=Steps(...); "
-            "without it everything else is still captured.\nWith --out, a Harbor/OpenEnv env server also records its sandboxes, trials and model calls\n"
+            "without it everything else is still captured.\nWith --out, an OpenEnv server also records its sandboxes, trials and model calls\n"
             "into DIR/ext/ (give it the directory profile() writes to, so one build has both).")  # fmt: skip
-    p.add_argument("--out", metavar="DIR", help="capture directory to record an env server's sandboxes into")
+    p.add_argument("--out", metavar="DIR", help="capture directory to record an OpenEnv server's sandboxes into")
     p.add_argument("cmd", nargs=argparse.REMAINDER, metavar="-- COMMAND")
 
     p = add("sandbox", cmd_sandbox, "print the sandbox timeline of one trial from a capture directory",

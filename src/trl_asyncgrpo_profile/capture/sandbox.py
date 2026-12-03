@@ -1,7 +1,7 @@
 """
 The sandbox layer: what a rollout's sandbox does, seen from the host. Standard library only.
 
-It runs in TRL's rollout child (the `sandbox` automatic-capture layer) and in an env server started under
+It runs in TRL's rollout child (the `sandbox` automatic-capture layer) and in an OpenEnv server started under
 `agprof exec --out OUT` (the injected sitecustomize calls `install(out=OUT)`). It does nothing until Harbor, OpenEnv
 or `harbor_env` is imported: a post-import hook patches each of these when its module loads, after probing the names
 in `compat.SANDBOX_MODULES` (a missing name turns that one component off, with a status line):
@@ -11,7 +11,7 @@ in `compat.SANDBOX_MODULES` (a missing name turns that one component off, with a
   `upload_*`, `download_*` wrapped as instance attributes. Each call is one `tool` record with
   `a = {src: "sandbox", phase, sb, rc, in_ms}`; the sandbox's life is `sbx0` (created) and `sbx` (stopped).
 - `Trial.run`: one `trial` record (hashed names, and the hashes of the agent's env and kwarg strings, which carry the
-  capture session id), the rollout context set to the trial when no TRL rollout is running (the env server), and a
+  capture session id), the rollout context set to the trial when no TRL rollout is running (the OpenEnv server), and a
   hook on every `TrialEvent` that writes a `tev` record and moves the sandbox to its next phase.
 - `huggingface_hub` `Sandbox.run`: the server-side `duration_ms` that Harbor drops, as `in_ms` on the exec.
 - Model calls, through public interfaces only: the capture proxy is an ASGI app, so `Starlette.__call__` notes the
@@ -32,7 +32,7 @@ Python agent) to the agent-run exec only; `kit_pull` reads the new bytes every 3
 `stop`, and parses them and writes their records in the profiler's own threads, off the event loop. The kit's own
 execs go through the environment class's public `exec` and are not `tool` records.
 
-The env server itself (under `agprof exec --out`): its event loop's lag (`lag` records) and the CPU time of the loop's
+The OpenEnv server itself (under `agprof exec --out`): its event loop's lag (`lag` records) and the CPU time of the loop's
 thread (`lcpu`, one a second), and py-spy on its own process once (`srvstk`, `ext/flame_envsrv-<host>-<pid>.txt`): over the
 trainer's py-spy window when the capture has a trainer that samples (`pyspy_go` to `pyspy_stop` in OUT), else for
 `AGPROF_ENVSRV_PYSPY=S:D` (default 30:60) D seconds from S seconds after its first trial; `0` turns it off.
@@ -91,15 +91,15 @@ def h8(v):
 
 class _State:
     def __init__(self, out):
-        self.out = out  # env server: the capture directory its log goes into (OUT/ext/envsrv-<host>-<pid>.jsonl)
+        self.out = out  # OpenEnv server: the capture directory its log goes into (OUT/ext/envsrv-<host>-<pid>.jsonl)
         self.status = {}
         self.counts = {"sandboxes": 0, "calls": 0, "trials": 0, "events": 0, "preq": 0, "sessions": 0, "hook_errors": 0}
         self.undo = []  # (class, attribute, original, ours)
         self.boxes = {}  # trial hash -> its sandboxes
         self.trials = {}  # trial hash -> {"agent": name, "installed": bool} (WP2b decides on env injection with it)
-        self.loops = set()  # event loops with a lag heartbeat (env server)
-        self.t_trial0 = None  # when the first trial began (env server): the fixed py-spy window counts from it
-        self.loop_thread = None  # the name of the thread whose event loop runs the sandbox calls (env server)
+        self.loops = set()  # event loops with a lag heartbeat (OpenEnv server)
+        self.t_trial0 = None  # when the first trial began (OpenEnv server): the fixed py-spy window counts from it
+        self.loop_thread = None  # the name of the thread whose event loop runs the sandbox calls (OpenEnv server)
         self.finder = None
         self.lock = threading.Lock()
 
@@ -242,7 +242,7 @@ def _replace(cls, attr, new):
 
 
 def install(out=None):
-    """Arm the post-import hooks (and patch what is already imported). `out`: the env server's capture directory;
+    """Arm the post-import hooks (and patch what is already imported). `out`: the OpenEnv server's capture directory;
     its log `OUT/ext/envsrv-<host>-<pid>.jsonl` is opened when Harbor or OpenEnv is first imported, so a Python process of
     the wrapped command that never imports them writes nothing."""
     global _STATE
@@ -292,7 +292,7 @@ def summary():
     return {"status": dict(st.status), "counts": dict(st.counts)}
 
 
-# ---------------------------------------------------------------------------------------------- env server
+# ---------------------------------------------------------------------------------------------- OpenEnv server
 def _open_server_log(st):
     if T._LOG is not None:
         return
@@ -333,7 +333,7 @@ def _open_server_log(st):
 
 
 def server_window():
-    """(S, D) from `AGPROF_ENVSRV_PYSPY=S:D`: the env server samples itself D seconds from S seconds after its first
+    """(S, D) from `AGPROF_ENVSRV_PYSPY=S:D`: the OpenEnv server samples itself D seconds from S seconds after its first
     trial when no trainer window comes; None for `0`. Default `SRV_WINDOW`."""
     v = os.environ.get("AGPROF_ENVSRV_PYSPY", "").strip()
     if v == "0":
@@ -415,7 +415,7 @@ def _server_stacks(st, log, stop):
 
 
 def _heartbeat(st):
-    """The env server's event-loop lag (the rollout child starts its own heartbeat in the loop's setup)."""
+    """The OpenEnv server's event-loop lag (the rollout child starts its own heartbeat in the loop's setup)."""
     if st.out is None:
         return
     loop = asyncio.get_running_loop()
@@ -842,7 +842,7 @@ def _trial_begin(st, trial):
     st.counts["trials"] += 1
     _rec("trial", trial=th, task=h8(trial.task.name), agent=name, installed=installed, keys=keys, ro=ro, t=time.time())
     _heartbeat(st)
-    # the env server: records of this trial's task (its environment calls, thread calls) carry the trial
+    # the OpenEnv server: records of this trial's task (its environment calls, thread calls) carry the trial
     return T.rollout_of.set(th) if ro is None else None
 
 

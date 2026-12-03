@@ -64,7 +64,7 @@ _INSTALL = {
 
 @functools.lru_cache(maxsize=None)
 def _kit(name):
-    """A kit file's text, read once per process (install_command runs on the env server's loop at every start)."""
+    """A kit file's text, read once per process (install_command runs on the OpenEnv server's loop at every start)."""
     return (KIT / name).read_text()
 
 

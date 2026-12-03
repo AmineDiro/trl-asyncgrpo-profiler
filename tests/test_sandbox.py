@@ -269,7 +269,7 @@ def test_env_server_under_agprof_exec(tmp_path):
 
 
 def test_a_server_log_cut_mid_line_builds(tmp_path):
-    """The env server died mid-write: the cut line is skipped, the sandbox it opened is shown as still open."""
+    """The OpenEnv server died mid-write: the cut line is skipped, the sandbox it opened is shown as still open."""
     os.makedirs(tmp_path / "cap" / "ext")
     T = 1_800_000_000.0
     recs = [{"k": "pid", "pid": 1, "ppid": 0},

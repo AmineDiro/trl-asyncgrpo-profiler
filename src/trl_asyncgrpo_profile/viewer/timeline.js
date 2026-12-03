@@ -1,21 +1,21 @@
 // ---------------------------------------------------------------- timeline
 const TL = { rows: [], lab: 130 };
 function tlRows() {
-  const rows = R.trainers.length ? [{ id: "steps", label: "steps", h: 24 }] : [];   // no trainer (an env server profiled on its own): no steps
+  const rows = R.trainers.length ? [{ id: "steps", label: "steps", h: 24 }] : [];   // no trainer (an OpenEnv server profiled on its own): no steps
   for (const t of R.trainers) {
     rows.push({ id: t, label: `trainer r${t.slice(9)}`, h: 52, kind: "trainer" });
     if (t === R.trainers[0] && R.causeSeg?.length) rows.push({ id: "cause", label: "↳ waiting because", h: 16, kind: "cause" });
   }
   for (const v of R.vllms) rows.push({ id: v, label: `vLLM ${v.slice(5)}`, h: 52, kind: "vllm" });
-  if (R.trainers.length || R.series.queue) rows.push({ id: "rollout", label: "rollouts running", h: 72, kind: "rollout" });   // not for an env server profiled on its own
+  if (R.trainers.length || R.series.queue) rows.push({ id: "rollout", label: "rollouts running", h: 72, kind: "rollout" });   // not for an OpenEnv server profiled on its own
   if (R.tl && R.series.tools) rows.push({ id: "tools", label: R.tl.tw && R.tl.n ? "tool calls, task waits" : R.tl.tw ? "task waits" : "tool calls", h: 104, kind: "tools" });
   if (R.sbx) rows.push({ id: "sandboxes", label: "sandboxes", h: 70, kind: "sandboxes" });
-  // one env server: its own row. Several: one summary row (every server's stalls drawn together), collapsed until
+  // one OpenEnv server: its own row. Several: one summary row (every server's stalls drawn together), collapsed until
   // clicked open, then one row per server; R.srvOpen keeps the choice for this run
-  if (R.srv.length === 1) rows.push({ id: R.srv[0].key, label: "OpenEnv env server event loop", h: 30, kind: "envsrv", srv: R.srv[0] });
+  if (R.srv.length === 1) rows.push({ id: R.srv[0].key, label: "OpenEnv server event loop", h: 30, kind: "envsrv", srv: R.srv[0] });
   else if (R.srv.length) {
-    rows.push({ id: "envsrv_all", label: `${R.srvOpen ? "▾" : "▸"} OpenEnv env server event loop (${R.srv.length} servers)`, h: 44, kind: "envsrv", srv: R.srvAll, group: true });
-    if (R.srvOpen) for (const s of R.srv) rows.push({ id: s.key, label: `OpenEnv env server ${s.i}`, h: 26, kind: "envsrv", srv: s });
+    rows.push({ id: "envsrv_all", label: `${R.srvOpen ? "▾" : "▸"} OpenEnv server event loop (${R.srv.length} servers)`, h: 44, kind: "envsrv", srv: R.srvAll, group: true });
+    if (R.srvOpen) for (const s of R.srv) rows.push({ id: s.key, label: `OpenEnv server ${s.i}`, h: 26, kind: "envsrv", srv: s });
   }
   if (R.http_errors?.rows?.length) rows.push({ id: "httperr", label: "failed requests", h: 16, kind: "httperr" });
   if (R.series.queue?.loop_lag_s?.some((v) => v > 0.05)) rows.push({ id: "looplag", label: "TRL rollout worker event loop", h: 30, kind: "heat", arr: R.series.queue.loop_lag_s, c: "--c-wait", max: 1 });

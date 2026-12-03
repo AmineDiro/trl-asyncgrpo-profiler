@@ -7,8 +7,8 @@ same command line. Launched by `run.sh`.
 
 Environment:
     TRL_SRC       a TRL checkout that has examples/async_grpo_harbor
-    PROFILE_OUT   the capture directory; the env server's `agprof exec --out` gets the same one
-    PYSPY_STEPS   optional, `a:b`: CPU stacks of the trainer, rollout worker, vLLM and env server over steps a to b - 1
+    PROFILE_OUT   the capture directory; the OpenEnv server's `agprof exec --out` gets the same one
+    PYSPY_STEPS   optional, `a:b`: CPU stacks of the trainer, rollout worker, vLLM and OpenEnv server over steps a to b - 1
 """
 
 import os

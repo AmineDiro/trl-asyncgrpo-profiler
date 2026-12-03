@@ -66,8 +66,8 @@ function wire() {
       else if (!d.moved) {
         const sp = spanAt(h0.row, h0.t);
         if (h0.row?.kind === "sandboxes" && R.sbx?.ros.some((r) => r.base <= h0.t && r.end >= h0.t)) sbxAlive(h0.t);   // the rollouts alive here, in the drilldown's Sandboxes section
-        else if (h0.row?.group) { R.srvOpen = !R.srvOpen; drawLanes(); }   // the env servers' summary row opens or closes the group
-        else if (h0.row?.kind === "envsrv") srvOpen(h0.row.srv.i);   // the env server's view
+        else if (h0.row?.group) { R.srvOpen = !R.srvOpen; drawLanes(); }   // the OpenEnv servers' summary row opens or closes the group
+        else if (h0.row?.kind === "envsrv") srvOpen(h0.row.srv.i);   // the OpenEnv server's view
         else if (h0.row?.id === "steps" && sp) zoomTo(sp.t0, sp.t1);
         else if (sp) { TL.pin = TL.pin && TL.pin.t0 === sp.t0 && TL.pin.name === sp.name ? null : { ...sp, lane: h0.row.id }; drawLanes(); readout(); }
         else { TL.pin = null; playT = h0.t; drawReplay(playT); drawOverview(); drawLanes(); readout(); }

@@ -1,4 +1,4 @@
-"""An env server's work in one process: a capture proxy and one Harbor trial (oracle agent, local box).
+"""An OpenEnv server's work in one process: a capture proxy and one Harbor trial (oracle agent, local box).
 
     agprof exec --out OUT -- python tests/sbx_driver.py WORKDIR [TRIALS]
 """

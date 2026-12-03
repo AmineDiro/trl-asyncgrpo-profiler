@@ -1,5 +1,6 @@
 #!/bin/bash
-# A profiled AsyncGRPO + OpenEnv + Harbor run on one GPU: vLLM, the env server with its local sandboxes, and TRL's
+# A profiled AsyncGRPO + OpenEnv + Harbor run on one GPU: vLLM, the OpenEnv server (`openenv harbor serve`, the process
+# that runs the Harbor sandboxes and the capture proxy) with its local sandboxes, and TRL's
 # examples/async_grpo_harbor trainer (through train.py), then the bundle. Run from this directory:
 #   TRL_SRC=/path/to/trl TASK_IMAGE=/path/to/image.sif ./run.sh
 # The two `agprof exec` prefixes and train.py are the only differences from an unprofiled launch.
@@ -33,7 +34,7 @@ LORA_R=${LORA_R:-8} MAX_STALENESS=${MAX_STALENESS:-4} VLLM_MEM=${VLLM_MEM:-0.35}
 VLLM_PORT=${VLLM_PORT:-8000} SERVER_PORT=${SERVER_PORT:-8200} CAPTURE_PORT=${CAPTURE_PORT:-8300}
 AGPROF=${AGPROF:-agprof}
 OUT=$(realpath -m "${OUT:-profiles/harbor-run}")
-# The trainer would capture a second run into $OUT.1 while the env server kept writing into $OUT: one run, one directory
+# The trainer would capture a second run into $OUT.1 while the OpenEnv server kept writing into $OUT: one run, one directory
 [ -e "$OUT" ] && { echo "$OUT already exists: pick another OUT"; exit 1; }
 LOGS=$OUT-logs   # vllm.log, harbor.log, train.log, Harbor's trial files
 mkdir -p "$LOGS/trials" "$LOGS/tmp"
@@ -67,7 +68,7 @@ trap 'kill -INT ${SERVER_PID:-} 2>/dev/null; kill -- -$VLLM_PID 2>/dev/null' EXI
 wait_up $VLLM $VLLM_PID "$LOGS/vllm.log"
 echo "vLLM ready on $VLLM"
 
-# 2. The env server, after vLLM (it probes the engine at start). `agprof exec --out $OUT --` records its sandboxes,
+# 2. The OpenEnv server, after vLLM (it probes the engine at start). `agprof exec --out $OUT --` records its sandboxes,
 #    trials, model calls and event loop into the trainer's capture directory. One slot more than the trainer's
 #    concurrency, for the client's metadata session.
 TMPDIR=$LOGS/tmp OPENENV_HARBOR_TRIALS_DIR=$LOGS/trials MAX_CONCURRENT_ENVS=$((CONCURRENCY + 1)) \
@@ -76,7 +77,7 @@ TMPDIR=$LOGS/tmp OPENENV_HARBOR_TRIALS_DIR=$LOGS/trials MAX_CONCURRENT_ENVS=$((C
     --expose direct --no-rollouts --no-run-history > "$LOGS/harbor.log" 2>&1 &
 SERVER_PID=$!
 wait_up $SERVER $SERVER_PID "$LOGS/harbor.log"
-echo "env server ready on $SERVER"
+echo "OpenEnv server ready on $SERVER"
 
 # 3. The trainer: TRL's example, unchanged, with train() inside profile($OUT)
 python "$HERE/train.py" --server $SERVER --vllm-url $VLLM --model "$MODEL" --split "$DATASET" \
@@ -86,7 +87,7 @@ python "$HERE/train.py" --server $SERVER --vllm-url $VLLM --model "$MODEL" --spl
 rc=$?
 echo "trainer exit code $rc (log: $LOGS/train.log)"
 
-# 4. Stop the env server first, so it writes its last records, then rebuild the bundle with them: profile() built one
+# 4. Stop the OpenEnv server first, so it writes its last records, then rebuild the bundle with them: profile() built one
 #    when train() returned, while the server was still running.
 kill -INT $SERVER_PID 2>/dev/null
 for _ in $(seq 30); do kill -0 $SERVER_PID 2>/dev/null || break; sleep 1; done

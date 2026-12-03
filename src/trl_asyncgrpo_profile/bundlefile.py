@@ -128,7 +128,7 @@ def check_bundle(path):
             notes.append(f"SLOW {slow}")
         for s in ((((m.get("meta") or {}).get("summary") or {}).get("sandbox") or {}).get("envsrv") or ()):
             st = s.get("stacks") or {}
-            notes.append(f"env server {s['i']}: event loop blocked {s['lag_s']:.1f} s over {s['lag_n']} stalls, max {s['lag_max_s'] or 0:.2f} s"
+            notes.append(f"OpenEnv server {s['i']}: event loop blocked {s['lag_s']:.1f} s over {s['lag_n']} stalls, max {s['lag_max_s'] or 0:.2f} s"
                          + (f"; loop thread on CPU {s['cpu_share']:.0%}" if s.get("cpu_share") is not None else "")
                          + (f"; stacks: {st['samples']} samples, loop busy {st['busy']:.0%}" if st.get("samples") else f"; no stacks: {st.get('why') or 'not sampled'}"))  # fmt: skip
         if "findings.json" in names:

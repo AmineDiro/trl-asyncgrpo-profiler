@@ -72,7 +72,7 @@ function budgetGo(k) {
 function renderVerdict(S) {
   if (!R.trainers.length) {
     const n = R.sbx?.S.sb.length || 0;
-    $("#lede").innerHTML = `No trainer in this capture: an env server profiled on its own${n ? `, with <b>${n}</b> sandbox${n === 1 ? "" : "es"}` : ""}. Its rollouts, sandboxes, commands and model calls are in the drilldown's <b>Sandboxes</b> section below.`;
+    $("#lede").innerHTML = `No trainer in this capture: an OpenEnv server profiled on its own${n ? `, with <b>${n}</b> sandbox${n === 1 ? "" : "es"}` : ""}. Its rollouts, sandboxes, commands and model calls are in the drilldown's <b>Sandboxes</b> section below.`;
     return;
   }
   const t = R.trainers[0], N = S.nodes[t], pw = (N.b.sync_pause || 0) / S.dur, tok = S.req.tok || 1, lost = 1 - (S.req.fateTok[0] || 0) / tok;
@@ -123,7 +123,7 @@ const RUNS = { page: 0, per: 6 };
 function renderRuns(runs, cur) {
   if (!runs?.length) return;
   $("#runscard").hidden = false;
-  // trainer columns when a run has steps, sandbox columns when a run has sandboxes (an env server profiled on its own)
+  // trainer columns when a run has steps, sandbox columns when a run has sandboxes (an OpenEnv server profiled on its own)
   const cols = [
     ...(runs.some((r) => r.step_mean != null) ? [
     ["step_mean", "Mean step", (v) => fmtS(v), true], ["busy", "Trainer computing", (v) => pct(v), false], ["wait", "Starved for rollouts", (v) => pct(v), true],
@@ -256,7 +256,7 @@ async function showRun(file) {
   $("#winlabel").textContent = `map shows ${fmtS(a)} → ${fmtS(b)} (${fmtS(b - a)})`;
   refresh();
   select(R.trainers[0] || "rollout");
-  // no trainer (an env server profiled on its own): the drilldown opens on its sandboxes, else on its tool calls
+  // no trainer (an OpenEnv server profiled on its own): the drilldown opens on its sandboxes, else on its tool calls
   if (!R.trainers.length && R.sbx) sbxShow("all", false);
   else if (!R.trainers.length && R.tl) { DRILL.tab = "tools"; renderDrill(); }
   renderCapture(run.meta.capture_status, run.meta.load_problems);
@@ -271,7 +271,7 @@ function renderCapture(c, problems) {
   if (c?.complete === false) out.push("This run was interrupted: the capture ends where the data ends.");
   for (const [k, v] of Object.entries(c?.hooks || {})) if (!String(v).startsWith("off")) out.push(`Hook <code>${esc(k)}</code> did not attach (${esc(v)}), so what depends on it is missing.`);
   if (c?.hook_errors) out.push(`${esc(c.hook_errors)} record(s) were lost to errors inside the hooks.`);
-  const procs = R.trainers.length || R.vllms.length || R.lanes.rollout;   // no trainer, rollout worker or vLLM (an env server profiled on its own): no stacks to miss
+  const procs = R.trainers.length || R.vllms.length || R.lanes.rollout;   // no trainer, rollout worker or vLLM (an OpenEnv server profiled on its own): no stacks to miss
   for (const [k, v] of Object.entries(c?.collectors?.flames || {})) if (procs && v && v.ok === false) out.push(`CPU stacks for <code>${esc(k)}</code> not captured: ${esc(String(v.log || "no output from py-spy")).slice(-200)}`);
   for (const [k, v] of Object.entries(c?.build_problems || {})) out.push(`Section <code>${esc(k)}</code> failed to build: ${esc(v)}`);
   for (const p of problems || []) out.push(`Could not load ${esc(p)}`);

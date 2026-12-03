@@ -1,10 +1,10 @@
 # Harbor sandboxes, profiled
 
-TRL's `examples/async_grpo_harbor` on one GPU, with the profiler on every part: vLLM, an `openenv harbor serve` env server with one local sandbox per rollout, mini-swe-agent inside each box, and the trainer. At the end you have one bundle with the trainer, the rollout worker, vLLM, the env server and every sandbox on one timeline. How the pieces fit is in [docs/SANDBOX_QUICKSTART.md](../../docs/SANDBOX_QUICKSTART.md).
+TRL's `examples/async_grpo_harbor` on one GPU, with the profiler on every part: vLLM, the OpenEnv server (`openenv harbor serve`, the process that runs the Harbor sandboxes and the capture proxy) with one local sandbox per rollout, mini-swe-agent inside each box, and the trainer. At the end you have one bundle with the trainer, the rollout worker, vLLM, the OpenEnv server and every sandbox on one timeline. How the pieces fit is in [docs/SANDBOX_QUICKSTART.md](../../docs/SANDBOX_QUICKSTART.md).
 
 | File | What it is |
 |---|---|
-| [run.sh](run.sh) | the launcher: vLLM under `agprof exec --`, the env server under `agprof exec --out $OUT --`, then `train.py`; after training it stops the server and runs `agprof build`, `check` and `sandbox` |
+| [run.sh](run.sh) | the launcher: vLLM under `agprof exec --`, the OpenEnv server under `agprof exec --out $OUT --`, then `train.py`; after training it stops the server and runs `agprof build`, `check` and `sandbox` |
 | [train.py](train.py) | runs TRL's example with `trainer.train()` inside `profile()`, without editing it |
 | [dataset/](dataset/) | three tiny Harbor tasks with partial credit (write a file, count lines), so a small model gets mixed rewards from the first step |
 
@@ -25,7 +25,7 @@ cd examples/harbor_sandbox
 TRL_SRC=/path/to/trl TASK_IMAGE=/path/to/task-image.sif ./run.sh
 ```
 
-With CPU stacks of the trainer, vLLM and the env server over steps 2 and 3, and of the agent in every sandbox:
+With CPU stacks of the trainer, vLLM and the OpenEnv server over steps 2 and 3, and of the agent in every sandbox:
 
 ```bash
 TRL_SRC=/path/to/trl TASK_IMAGE=/path/to/task-image.sif PYSPY_STEPS=2:4 AGPROF_SANDBOX_STACKS=1 OUT=profiles/harbor-stacks ./run.sh
@@ -43,9 +43,9 @@ agprof view profiles/harbor-run.agprof
 
 Over SSH it prints the `ssh -N -L 8123:127.0.0.1:8123 ...` line to open on your own machine. Then:
 
-- the timeline's **sandboxes** and **OpenEnv env server event loop** lanes: how many boxes are up and what they're doing, and whether the server's loop stalls;
+- the timeline's **sandboxes** and **OpenEnv server event loop** lanes: how many boxes are up and what they're doing, and whether the server's loop stalls;
 - **Drilldown → Sandboxes → All rollouts**: where each rollout's wall goes (start, agent install, agent run, verifier), and **One rollout**: one rollout turn by turn, each model call and tool command at its place;
-- **Drilldown → OpenEnv env server**: the server's stalls and, with `PYSPY_STEPS`, its event loop's CPU stacks.
+- **Drilldown → OpenEnv server**: the server's stalls and, with `PYSPY_STEPS`, its event loop's CPU stacks.
 
 `agprof sandbox profiles/harbor-run` prints the same trials as text.
 

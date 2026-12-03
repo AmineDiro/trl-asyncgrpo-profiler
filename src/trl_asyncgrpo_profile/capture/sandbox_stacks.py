@@ -8,12 +8,12 @@ the box's exec server or other long-lived daemons, at most 4 at once per box. Ea
 cut into `AGPROF_SANDBOX_STACKS_CHUNK_S` windows afterwards; each window keeps the process's ancestry, which ties it to
 the command that ran it. Who runs py-spy depends on where the box is:
 
-- a box on this machine whose processes the host can see (rootless Podman, Apptainer): the env server runs it from
+- a box on this machine whose processes the host can see (rootless Podman, Apptainer): the OpenEnv server runs it from
   the host, at most `MAX_PYSPY` at once over all boxes, from one thread per sampled box. The box is found by its pid
   namespace (the kit's install exec reports `pidns`); a host pid maps to its box pid through the last field of
   `/proc/<pid>/status` `NSpid`. When the box's root is a FUSE mount the host cannot read (Apptainer), py-spy runs as
   `nsenter -U --preserve-credentials -t <pid> py-spy ...`. Every walk of /proc (finding the box, then its new
-  processes) runs in that thread, never on the env server's event loop, and one walk serves every box for 0.5 s.
+  processes) runs in that thread, never on the OpenEnv server's event loop, and one walk serves every box for 0.5 s.
 - an HF Sandbox (dedicated: root, ptrace allowed): the static py-spy binary is uploaded with the environment's public
   `upload_file`, a small `sh` sampler runs in the box (public `exec`) and writes one file per py-spy run; they come
   back with an exec of the same script every `AGPROF_SANDBOX_PULL_S` seconds and once at `stop`. The agent phase
@@ -26,7 +26,7 @@ the command that ran it. Who runs py-spy depends on where the box is:
     ...
     await sandbox_stacks.stop(env, box)                # in the stop wrapper, before the kit's final pull
 
-Records (the env server's log): `sbstk` (`sb`, `on`, `how`: `host`, `host-nsenter`, `inside`; `why` when off, `rate`,
+Records (the OpenEnv server's log): `sbstk` (`sb`, `on`, `how`: `host`, `host-nsenter`, `inside`; `why` when off, `rate`,
 `chunk_s`, `pid`: the inside sampler's box pid; again at stop with `chunks`, `samples`, `runs`: py-spy processes
 started, `capped`: processes not sampled because `MAX_PYSPY` py-spy were running), `istk` per window (`sb`, `pid` and
 `anc`: box pids of the process and its ancestors, `t0`, `t1`, `clk`: `host` or `sb` for the box's own clock, `n`
@@ -60,7 +60,7 @@ CHUNK_S = 2.0  # samples are cut into windows of this length (one `istk` record 
 SCAN_S = 1.0  # how often the box is searched for Python processes, while an agent-phase exec runs
 MIN_AGE_S = 1.0  # a process is sampled once it has lived this long
 MAX_PROCS = 4  # processes sampled at once per sandbox, oldest first (the agent, its Python tools)
-MAX_PYSPY = 64  # host py-spy processes at once in this env server, over every sandbox
+MAX_PYSPY = 64  # host py-spy processes at once in this OpenEnv server, over every sandbox
 ANC = 8  # ancestors kept per process
 INSIDE_BACKENDS = ("hf-sandbox",)  # remote boxes where py-spy runs inside
 PULL_S = 30.0
@@ -80,7 +80,7 @@ _IO = concurrent.futures.ThreadPoolExecutor(2, thread_name_prefix="agprof-io")  
 
 async def off_loop(fn, *a):
     """Run `fn(*a)` in the profiler's own two threads instead of on the event loop (parsing what a box sent back,
-    writing records and stack files) and return its result. Not the loop's default executor, which the env server's
+    writing records and stack files) and return its result. Not the loop's default executor, which the OpenEnv server's
     own work fills, and not `run_in_executor`, which the `threads` layer records as the caller's tool calls. Cancelling
     the caller waits for `fn` to finish before the CancelledError goes on: `fn` changes state the next pull reads."""
     fut = asyncio.wrap_future(_IO.submit(fn, *a))
@@ -455,7 +455,7 @@ def _host_mode(pidns):
     if not pidns:
         return None, "no pid namespace from the install exec"
     if pidns == _ns("self"):
-        return None, "the sandbox shares the env server's pid namespace"
+        return None, "the sandbox shares the OpenEnv server's pid namespace"
     pids = box_processes(pidns, fresh=True)
     if not pids:
         return None, "the sandbox's processes are not visible from the host"

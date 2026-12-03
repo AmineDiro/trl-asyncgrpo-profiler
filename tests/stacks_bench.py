@@ -4,7 +4,7 @@ What stacks cost, measured on a box in its own namespaces (tests/sbx_stacks_box.
 1. slowdown of the sampled process: a CPU-bound Python loop's iterations per second, unsampled, then sampled at
    20 Hz (the default) and 100 Hz; and the samplers' own CPU (py-spy processes, as children of this process)
 2. bundle growth: an agent-like Python process (model calls over HTTP to a thread that answers slowly, parsing,
-   tokenizing and diffing stdlib files between calls, Python and shell tool calls through subprocess) sampled for STACKS_BENCH_S seconds (default 300), written as the env server's log,
+   tokenizing and diffing stdlib files between calls, Python and shell tool calls through subprocess) sampled for STACKS_BENCH_S seconds (default 300), written as the OpenEnv server's log,
    built into a bundle; the compressed size of `extra/sbstacks.json` is the growth per sampled rollout
 
     PYTHONPATH=src:tests python tests/stacks_bench.py [OUT]

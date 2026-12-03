@@ -150,7 +150,7 @@ def build_run(RAW, NAME, warmup_steps=5):
     r0_spans = [r for r in r0 if r["k"] == "span"]
     from .sandbox import build_sandbox, ext_window
 
-    ext_only = ext_window(RAW) if not r0_spans else None  # an env server profiled alone: its records are the run
+    ext_only = ext_window(RAW) if not r0_spans else None  # an OpenEnv server profiled alone: its records are the run
     if not r0_spans and ext_only is None:
         raise BuildError(f"{RAW}: no span from trainer rank 0 (trainer_r0.jsonl is missing or empty), so there is no run to build. "
                          "The capture was probably interrupted before the first training step.")  # fmt: skip
@@ -641,7 +641,7 @@ def build_run(RAW, NAME, warmup_steps=5):
             flame_status[lane] = {"ok": True, "samples": total}
     except Exception as e:  # noqa: BLE001
         problems["flames"] = repr(e)
-    if sbx is not None:  # the env servers' own py-spy runs (the event loop's thread)
+    if sbx is not None:  # the OpenEnv servers' own py-spy runs (the event loop's thread)
         flames.update(sbx["flames"])
         flame_status.update(sbx["flame_status"])
 

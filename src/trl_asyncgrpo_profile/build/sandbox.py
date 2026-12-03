@@ -2,14 +2,14 @@
 Sandboxes, trials and model calls (capture/sandbox.py) -> the bundle's tool rows, `extra/sandboxes.json`, rollout
 columns, series and summary; and the text timeline `agprof sandbox` prints. Standard library only.
 
-Inputs: the rollout child's `rollout.jsonl` and every `ext/*.jsonl` (an env server under `agprof exec --out`, or a
+Inputs: the rollout child's `rollout.jsonl` and every `ext/*.jsonl` (an OpenEnv server under `agprof exec --out`, or a
 driver). Each file numbers its own sandboxes, so a sandbox is (file, sb) here and gets one number for the run.
 
 Join: a TRL rollout -> its trial by the `ext` record's trial hash (the trial name OpenEnv returned), cross-checked
 with the capture session hash against the trial's key hashes; a trial built in the rollout child itself (white-box
 Harbor) carries the rollout it ran in. A model call (`preq`) -> its trial by the session hash. A TRL rollout whose
 result was lost (`ext.trial` null) is paired by time with the one trial nobody claimed whose window overlaps it,
-when exactly one such pair exists (`join: "time"`). A trial no TRL rollout claims (an env server profiled alone, or
+when exactly one such pair exists (`join: "time"`). A trial no TRL rollout claims (an OpenEnv server profiled alone, or
 an ambiguous lost result) gets a rollout row of its own, so its sandbox rows still have a rollout to sit in.
 
 Inside a sandbox (the in-box kit's `icmd`, `iproc`, `sbpull` records): every stamp is on the sandbox's clock. The
@@ -21,7 +21,7 @@ Stacks (capture/sandbox_stacks.py: `istk` chunks of py-spy samples, `sbstk` stat
 per (chunk, stack) in `extra/sbstacks.json`, each chunk tied to the command its process ran under, by the process's
 ancestry (box pids) at the chunk's middle.
 
-The env servers (`ext/envsrv-<host>-<pid>.jsonl`, `envsrv-<pid>.jsonl` in older captures; numbered 0, 1, ... in file
+The OpenEnv servers (`ext/envsrv-<host>-<pid>.jsonl`, `envsrv-<pid>.jsonl` in older captures; numbered 0, 1, ... in file
 order): their event loop's lag (`lag`), the loop thread's CPU (`lcpu`), their caps (`sbsrv`) and their own py-spy run
 (`srvstk`, `ext/flame_<log name>.txt`) -> `extra/envsrv.json` and one flame per server, `envsrv_<i>`, of the loop's
 thread only. Host names stay out of the bundle: a server's host is an index, 0, 1, ... in file order.
@@ -186,7 +186,7 @@ def pair_by_time(lost, free):
 
 
 def server_names(names):
-    """{log name: (name for the bundle, host index, pid)} of the env server logs among `names`, in file order. Host
+    """{log name: (name for the bundle, host index, pid)} of the OpenEnv server logs among `names`, in file order. Host
     names stay out of bundles: `envsrv-<host>-<pid>` becomes `envsrv-h<i>-<pid>` with host index i (0, 1, ... in file
     order); an older `envsrv-<pid>` keeps its name, with no host."""
     out, hosts = {}, {}
@@ -213,7 +213,7 @@ class Model:
         self.tools = []  # (file index, record): every tool record of ext files, and sandbox ones of the rollout child
         self.limits = []
         self.names = server_names(name for name, _ in files[1:])
-        # env servers, in file order: (file name, {"lag": [...], "lcpu": [...], "srvstk": [...], "t": stamps on the host clock})
+        # OpenEnv servers, in file order: (file name, {"lag": [...], "lcpu": [...], "srvstk": [...], "t": stamps on the host clock})
         self.servers = [(name, {**{k: [r for r in recs if r["k"] == k] for k in ("lag", "lcpu", "srvstk", "sbsrv")},
                                 "t": [r[k] for r in recs if r["k"] not in INNER for k in ("t", "t0", "t1") if isinstance(r.get(k), (int, float))],
                                 "n": collections.Counter(r["k"] for r in recs)})
@@ -323,9 +323,9 @@ class Model:
         return out
 
 
-# CPU of sampling on the env server's node, measured on hopper-cpu (docs/SANDBOX.md, "Cost of stacks"): py-spy per run
+# CPU of sampling on the OpenEnv server's node, measured on hopper-cpu (docs/SANDBOX.md, "Cost of stacks"): py-spy per run
 # (start, attach, symbol load, through nsenter) and per sample (--idle, 20 Hz or 10 Hz alike); and, in captures from
-# before long-lived runs (no `runs` in `sbstk`), the env server's own walks of /proc, 4 a second per sampled box
+# before long-lived runs (no `runs` in `sbstk`), the OpenEnv server's own walks of /proc, 4 a second per sampled box
 PYSPY_RUN_S = 0.014
 PYSPY_SAMPLE_S = 0.00045
 OLD_SCAN_CORES = 0.075  # per sampled box alive
@@ -366,7 +366,7 @@ def stacks_cost(cols, ins, every):
         which = "every sandbox" if every == 1 else f"1 sandbox in {every}" if every else f"{len(on)} sandboxes"
         hz = "/".join(f"{r:g}" for r in rates) + " Hz" if rates else "an unknown rate"
         warn = (f"stacks sampled in {which} at {hz} with up to {peak} sampled at once: sampling used about "
-                f"{cores:.1f} cores of the env server's node while they ran ({runs:,} py-spy runs, {samples:,} samples)" if cores is not None else
+                f"{cores:.1f} cores of the OpenEnv server's node while they ran ({runs:,} py-spy runs, {samples:,} samples)" if cores is not None else
                 f"stacks sampled in {which} at {hz} with up to {peak} sampled at once ({runs:,} py-spy runs, {samples:,} samples)")  # fmt: skip
         warn += (f"; the sampled sandboxes' agent phase p50 is {a_on:.2f} s against {a_off:.2f} s unsampled ({delta:+.0%})" if delta is not None
                  else "; rollout timings include that load")  # fmt: skip
@@ -376,23 +376,23 @@ def stacks_cost(cols, ins, every):
 
 SLOW_PHASE_S = 3.0  # a median sandbox start or agent install above this gets a finding
 FAST_DOC = "docs/SANDBOX.md, Making sandboxes start fast"
-LAG_HIGH_SHARE = 0.02  # an env server's loop blocked this share of its time or more: the slow findings name it
+LAG_HIGH_SHARE = 0.02  # an OpenEnv server's loop blocked this share of its time or more: the slow findings name it
 LAG_HIGH_MAX_S = 0.5  # ... or once for this long or more
 
 
 def lag_line(servers):
-    """The measured env-server loop lag the slow findings add, when it is high (LAG_HIGH_*), else None."""
+    """The measured OpenEnv server loop lag the slow findings add, when it is high (LAG_HIGH_*), else None."""
     hi = [s for s in servers or () if s["lag_s"] >= LAG_HIGH_SHARE * max(1e-9, s["span_s"]) or (s["lag_max_s"] or 0) >= LAG_HIGH_MAX_S]
     if not hi:
         return None
     one = len(servers) == 1
-    return "; ".join(f"the OpenEnv env server{'' if one else ' ' + str(s['i'])} event loop was blocked {s['lag_s']:.1f} s in total over {s['lag_n']} stalls "
-                     f"({s['lag_s'] / max(1e-9, s['span_s']):.0%} of its {s['span_s']:.0f} s), max {s['lag_max_s']:.2f} s" for s in hi) + " (OpenEnv env server lane)"
+    return "; ".join(f"the OpenEnv server{'' if one else ' ' + str(s['i'])} event loop was blocked {s['lag_s']:.1f} s in total over {s['lag_n']} stalls "
+                     f"({s['lag_s'] / max(1e-9, s['span_s']):.0%} of its {s['span_s']:.0f} s), max {s['lag_max_s']:.2f} s" for s in hi) + " (OpenEnv server lane)"
 
 
 def slow_phases(cols, servers=None):
     """Findings for a slow sandbox start or agent install: the median over the agent sandboxes (start without its wait
-    for a start slot) when above SLOW_PHASE_S, from the sandboxes table; with the env server's measured loop lag when it
+    for a start slot) when above SLOW_PHASE_S, from the sandboxes table; with the OpenEnv server's measured loop lag when it
     is high, since every start and install runs on that loop. Measured facts only."""
     env = [i for i, r in enumerate(cols["role"]) if r in (None, "env")]
     start = _q([cols["phase_s"][i]["start"] - (cols["start_wait"][i] or 0) for i in env if cols["phase_s"][i].get("start")], 0.5)
@@ -431,7 +431,7 @@ NO_PY_FRAME = "(no Python frame)"  # a sample of the loop's thread outside Pytho
 
 
 def loop_flame(path, thread=None):
-    """({stack: samples}, idle samples) of the event loop's thread in one env server's py-spy raw file (`--idle
+    """({stack: samples}, idle samples) of the event loop's thread in one OpenEnv server's py-spy raw file (`--idle
     --threads`), with an idle sample's stack replaced by IDLE_FRAME. The loop's thread is `thread` (its name, from the
     `srvstk` record) when py-spy names it, else MainThread when it runs a loop, else the thread with the most samples
     under a loop runner or `_run_once` (a server can run several loops: its capture proxy's in a thread)."""
@@ -463,8 +463,8 @@ def loop_flame(path, thread=None):
 
 
 def build_envsrv(m, T0, END):
-    """The env servers: ({"servers": [...]} for `extra/envsrv.json`, {flame key: flame}, {flame key: status}), or
-    (None, {}, {}) when no env server log is in the capture. Per server: its loop's stalls `lag` [[t, s]], the loop
+    """The OpenEnv servers: ({"servers": [...]} for `extra/envsrv.json`, {flame key: flame}, {flame key: status}), or
+    (None, {}, {}) when no OpenEnv server log is in the capture. Per server: its loop's stalls `lag` [[t, s]], the loop
     thread's CPU `cpu` [[t0, t1, share]], the trials (sessions), sandboxes and model calls (through its capture proxy) it
     recorded, its caps, its host as an index (None in older captures, whose log names have no host), and the numbers the
     viewer and the findings quote. A flame py-spy wrote after the server was killed (no end `srvstk`) is used too."""
@@ -774,7 +774,7 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
     """
     Returns None when nothing was recorded, else a dict:
     - `rollout`: the rollout records to give `build_tools` (joined rollouts with their model calls as requests,
-      one rollout per unclaimed trial, the env server's tool rows with their rollout and run-wide sandbox numbers)
+      one rollout per unclaimed trial, the OpenEnv server's tool rows with their rollout and run-wide sandbox numbers)
     - `req_done`: request records, the model calls included
     - `sandboxes`, `series`, `summary`, and `annotate(rollouts)` to add the per-rollout columns
     """
@@ -1059,7 +1059,7 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
                 elif up is not None and up <= x and (d0 is None or x < d0):
                     key = "busy" if any(p <= x < q for p, q in busy) else "idle"
                     series[key][j] += 1
-        # a cap only when the env server has one set: its sessions, and (OpenEnv) its sandbox starts at once
+        # a cap only when the OpenEnv server has one set: its sessions, and (OpenEnv) its sandbox starts at once
         if m.caps.get("MAX_CONCURRENT_ENVS"):
             series["cap"] = [m.caps["MAX_CONCURRENT_ENVS"]] * len(ts)
         if m.caps.get("OPENENV_HARBOR_MAX_SANDBOX_STARTS"):
@@ -1131,7 +1131,7 @@ def timeline_text(raw, which=None):
     m = load(raw)
     trials = sorted(set(m.trials) | set(m.by_trial), key=lambda th: m.trial_span(th)[0] or 0)
     if not trials:
-        return (f"no sandbox records in {raw} (run the env server under `agprof exec --out {raw} -- ...`, "
+        return (f"no sandbox records in {raw} (run the OpenEnv server under `agprof exec --out {raw} -- ...`, "
                 "or profile() a rollout that builds Harbor trials)"), False  # fmt: skip
     lines = [f"{len(trials)} trial(s), {len(m.boxes)} sandbox(es), {len(m.preqs)} model call(s) in {raw}", ""]
     lines.append(f"  {'#':>3}  {'trial':8}  {'agent':24}  {'sandboxes':>9}  {'wall s':>8}  {'model calls':>11}")

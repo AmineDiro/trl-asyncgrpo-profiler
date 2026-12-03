@@ -13,7 +13,7 @@ const tip = $("#tip");
 const fmtS = (s) => {
   if (s == null || !isFinite(s)) return "–";
   if (s === 0) return "0 s";
-  if (s < 0) return "−" + fmtS(-s);   // a time before the run's start (an env server sampled before the trainer began)
+  if (s < 0) return "−" + fmtS(-s);   // a time before the run's start (an OpenEnv server sampled before the trainer began)
   if (s < 0.001) return (s * 1e6).toFixed(0) + " µs";
   if (s < 1) return (s * 1000).toFixed(s < 0.01 ? 1 : 0) + " ms";
   if (s < 59.95) return s.toFixed(s < 9.995 ? 2 : 1) + " s";
@@ -79,7 +79,7 @@ let lastFrame = 0;
 // ---------------------------------------------------------------- data prep
 function prep(run) {
   R = run;
-  run.series ||= {};   // a capture with no telemetry (an env server profiled on its own) has no series at all
+  run.series ||= {};   // a capture with no telemetry (an OpenEnv server profiled on its own) has no series at all
   run.series.proc ||= {};
   R.T = run.meta.duration_s;
   R.lanes = {};

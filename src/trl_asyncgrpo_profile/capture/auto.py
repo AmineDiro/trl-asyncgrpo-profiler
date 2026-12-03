@@ -12,7 +12,7 @@ While a capture is active these are patched in the rollout child (and only there
   where they were created and how many permits they started with; each task's held permits are tracked, so a thread
   call started while holding permits is attributed to that semaphore as its pool (`pool`, `slots`), and the wait for
   those permits counts as the call's waiting time.
-- `lag`: a heartbeat task writes a `lag` record each time the event loop wakes it late (in an env server also an
+- `lag`: a heartbeat task writes a `lag` record each time the event loop wakes it late (in an OpenEnv server also an
   `lcpu` record a second: the CPU time of the loop's thread).
 - `http` (opt-in): `aiohttp.ClientSession._request` and `httpx.AsyncClient.send`, one record per request to a host
   other than the vLLM server.

@@ -101,7 +101,7 @@ The figures are generated in the viewer's dark theme from a real bundle by `sbat
 | [docs/ROADMAP.md](docs/ROADMAP.md) | What has to be fixed before wider use, what comes next, a map of the code |
 | [docs/DESIGN.md](docs/DESIGN.md) | Goals, the three parts (capture, bundle, viewer), what is measured, milestones |
 | [docs/SANDBOX_QUICKSTART.md](docs/SANDBOX_QUICKSTART.md) | Sandboxed rollouts, start here: what is profiled, how the pieces fit, the commands to run, what the viewer shows, costs |
-| [docs/SANDBOX.md](docs/SANDBOX.md) | Sandboxed rollouts (Harbor, OpenEnv, HF Sandboxes): `agprof exec --out` on the env server, its settings, the viewer's Sandboxes section, CPU stacks and their cost, making sandboxes start fast, what is recorded, the hook points |
+| [docs/SANDBOX.md](docs/SANDBOX.md) | Sandboxed rollouts (Harbor, OpenEnv, HF Sandboxes): `agprof exec --out` on the OpenEnv server (`openenv harbor serve`, the process that runs the Harbor sandboxes and the capture proxy), its settings, the viewer's Sandboxes section, CPU stacks and their cost, making sandboxes start fast, what is recorded, the hook points |
 | [docs/TOOLS.md](docs/TOOLS.md) | Tool calls: what is recorded automatically in the rollout worker (stock tool calls, thread-pool calls, waits on asyncio primitives, event-loop lag, by default), `tool_span` for detail, what the profile shows |
 | [docs/HOOKS.md](docs/HOOKS.md) | How the context attaches to a trainer, every hook point in TRL, what happens when TRL changes |
 | [docs/FORMAT.md](docs/FORMAT.md) | The capture directory and the `.agprof` bundle |
