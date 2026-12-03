@@ -153,7 +153,6 @@ function sbxAll(el) {
   if (stkWarn) h += `<p class="small sbx-cov"><span class="chip warn">stacks cost</span> ${esc(stkWarn[0].toUpperCase() + stkWarn.slice(1))}. Sample fewer sandboxes (AGPROF_SANDBOX_STACKS=N) or at a lower rate (AGPROF_SANDBOX_STACKS_RATE) when these timings matter.</p>`;
   for (const f of sbSlowStart()) h += `<p class="small sbx-cov"><span class="chip warn">slow start</span> ${f}.</p>`;
   h += sbxWhere(ros);
-  for (const s of R.srv) h += `<p class="small sbx-srv">${srvLine(s)}</p>`;
   // ---- all rollouts
   const list = sbxList(), pages = Math.max(1, Math.ceil(list.length / SB_PAGE));
   SBV.page = Math.min(Math.max(0, SBV.page || 0), pages - 1);
@@ -224,7 +223,7 @@ function sbxWhere(ros) {
   if (use.length) {
     const mm = (k) => use.reduce((a, T) => a + T.tot[k], 0) / use.length;
     const of = use.length < n ? ` over the ${use.length} of ${n} rollouts with ${split.length ? "inside records" : "an agent run"}` : "";
-    h += `<p class="small sbx-agent">Inside the agent run (${fmtS(mm("win"))} on average${of}): <i class="kd" style="background:var(--k-model)"></i>model calls <b class="mono" data-part="model" data-s="${mm("model")}">${fmtS(mm("model"))}</b>`
+    h += `<p class="small sbx-agent"><b>The agent run phase, split</b> (${fmtS(mm("win"))} on average${of}): <i class="kd" style="background:var(--k-model)"></i>model calls <b class="mono" data-part="model" data-s="${mm("model")}">${fmtS(mm("model"))}</b>`
       + (split.length ? ` · <i class="kd" style="background:var(--k-cmd)"></i>tool commands <b class="mono" data-part="tools" data-s="${mm("tools")}">${fmtS(mm("tools"))}</b> · <i class="kd hw-own"></i>agent's own time <b class="mono" data-part="own" data-s="${mm("own")}">${fmtS(mm("own"))}</b> (${sbOwnParts({ startup: mm("startup"), between: mm("between"), wrapup: mm("wrapup"), noend: mm("noend") })})`
         : ` · no model call in flight <b class="mono" data-part="own" data-s="${mm("own")}">${fmtS(mm("own"))}</b> (no inside records, so tool commands and the agent's own time are not split)`) + `.</p>`;
   }

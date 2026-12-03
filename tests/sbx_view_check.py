@@ -190,13 +190,11 @@ def envsrv_check(page, sfx):
             page.evaluate("SRVV.cur = null; select('envsrv'); DRILL.tab = 'all'; renderDrill()"); page.wait_for_timeout(300)
             cells = page.evaluate("[...document.querySelectorAll('#d-pane tr[data-srv] td:first-child')].map((t) => t.innerText)")
             need(all("host " in c and "pid " in c for c in cells) or all("host " not in c for c in cells), f"the table names each server by host index and pid ({cells})")
+            heads = page.evaluate("[...document.querySelectorAll('#d-pane .srv-tab th')].map((t) => t.innerText)")
+            need(all(any(h.startswith(w) for h in heads) for w in ("loop busy", "loop thread CPU", "blocked, total", "longest stall", "stalls")), f"the table carries each loop's busy share, thread CPU and stalls ({heads})")
     if page.evaluate("!!(R.sbx && R.sbx.ros.length)"):
         page.evaluate("sbxShow('all', false)"); page.wait_for_timeout(400)
-        line = page.locator("#d-pane .sbx-srv").first
-        need(page.locator("#d-pane .sbx-srv").count() == n and "event loop" in line.inner_text() and "blocked" in line.inner_text(), "Sandboxes -> All rollouts has a line per OpenEnv server")
-        line.screenshot(path=str(out / f"envsrv-sandboxes-line{sfx}.png"))
-        line.locator(".srv-go").click(); page.wait_for_timeout(400)
-        need(page.evaluate("[selNode, SRVV.cur]") == ["envsrv", 0 if n > 1 else page.evaluate("SRVV.cur")], "the line's 'open' goes to that server's view")
+        need("event loop:" not in page.locator("#d-pane").inner_text(), "Sandboxes -> All rollouts leaves the OpenEnv servers' event loops to their own section")
         slow = page.evaluate("sbxShow('all', false), [...document.querySelectorAll('#d-pane .sbx-cov')].map((e) => e.innerText).filter((x) => x.startsWith('slow start'))")
         for s in slow:
             need(not any(w in s for w in ("apt", "pip", "Pre-bake", "usually")), f"the slow finding states measured facts only ({s[:160]!r})")
