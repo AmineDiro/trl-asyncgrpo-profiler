@@ -2,7 +2,9 @@
 # (pid, ppid, time, first word), in one write so lines of concurrent shells never interleave. No trap: bash still execs
 # the last command of `bash -c` exactly as it would have (same pid, same signal deaths, nothing left behind when it is
 # killed), so the end of a command comes from the poller (rec.sh) and its exit code is not known. Forks nothing,
-# writes nothing to the command's output, leaves no variable behind and puts `$_` and `$?` back as they were. Skipped
+# writes nothing to the command's output, leaves no variable behind and puts `$_` and `$?` back as they were. When the
+# image has its own BASH_ENV, the install puts in place of the last line an unset and that file, sourced last, so `$?`
+# and PIPESTATUS are what that file left; `$_` is then the file's path (`.` sets it), not its last argument. Skipped
 # when sourced again by hand (`. "$BASH_ENV"`: BASH_LINENO > 0). Needs bash >= 4.0; bash < 5.0 has no EPOCHREALTIME
 # and stamps `u<uptime>` instead.
 { if [[ ${BASH_LINENO[0]-0} == 0 ]]; then

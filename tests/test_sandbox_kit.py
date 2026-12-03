@@ -170,15 +170,20 @@ def test_poller_keeps_a_process_latest_name(kit):
 def test_hook_chains_the_images_bash_env(tmp_path):
     img = tmp_path / "image_env.sh"
     marker = tmp_path / "marker"
-    img.write_text(f"echo sourced >> {marker}\nIMAGE_VAR=from-image\n")
+    img.write_text(f"echo sourced >> {marker}\nIMAGE_VAR=from-image\ntest -z image-last-arg\n")
     out = sh(sp.install_command(str(tmp_path / "k")), env={**os.environ, "BASH_ENV": str(img)}, timeout=10)
     info = sp.parse_install(out.stdout)
     try:
         assert info["bash_env"] == str(img)
         r = subprocess.run(["bash", "-c", 'echo "$IMAGE_VAR"'], env=env_with(info), capture_output=True)
         assert r.stdout == b"from-image\n" and marker.read_text() == "sourced\n"
+        # `$?` and PIPESTATUS as the image's BASH_ENV left them, as without the hook (`$_` is not: docs/SANDBOX.md)
+        q = ["bash", "-c", 'echo "$? ${PIPESTATUS[*]}"']
+        off = subprocess.run(q, env={**env_with(info), "BASH_ENV": str(img)}, capture_output=True)
+        on = subprocess.run(q, env=env_with(info), capture_output=True)
+        assert on.stdout == off.stdout == b"1 1\n" and on.stderr == off.stderr == b""
         time.sleep(TICK)
-        assert [c["name"] for c in by_kind(pull(sp.new_state(info))[0], "icmd")] == ["echo"]
+        assert [c["name"] for c in by_kind(pull(sp.new_state(info))[0], "icmd")] == ["echo", "echo"]
     finally:
         open(tmp_path / "k" / "stop", "w").close()
 

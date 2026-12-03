@@ -23,7 +23,7 @@ MAX_PULL = 2 << 20  # bytes per file per pull: at most 6 MB of logs per pull
 MAX_LINES = 200_000  # per sandbox
 MAX_OPEN = 20_000  # started and not yet ended, per log
 _EOF = "__AGPROF_KIT_EOF__"
-_CHAIN = "# agprof: the image's own BASH_ENV\n"  # the line of hook.sh after which the install sources it
+_CHAIN = "# agprof: the image's own BASH_ENV\n"  # hook.sh's line after which the install sources it, in place of the rest
 
 _INT = r"-?\d{1,19}"
 _T = r"u?\d{1,12}(?:[.,]\d{1,9})?"
@@ -79,10 +79,13 @@ def install_command(d=None, tag=None):
 D=
 for c in {dirs}; do mkdir -p "$c/py" 2>/dev/null && [ -w "$c" ] && D=$c && break; done
 [ -n "$D" ] || {{ echo 'agprof no-dir'; exit 0; }}
-{cat("py/sitecustomize.py", (KIT / "sitecustomize.py").read_text())}{cat("rec.sh", (KIT / "rec.sh").read_text())}{cat("hook.sh", head + mark)}if [ -n "${{BASH_ENV-}}" ] && [ "$BASH_ENV" != "$D/hook.sh" ]; then
-  case $BASH_ENV in *"'"*) ;; *) printf ". '%s'\\n" "$BASH_ENV" >> "$D/hook.sh" ;; esac
+{cat("py/sitecustomize.py", (KIT / "sitecustomize.py").read_text())}{cat("rec.sh", (KIT / "rec.sh").read_text())}{cat("hook.sh", head + mark)}chain=
+if [ -n "${{BASH_ENV-}}" ] && [ "$BASH_ENV" != "$D/hook.sh" ]; then
+  case $BASH_ENV in *"'"*) ;; *) chain=$BASH_ENV ;; esac
 fi
-{cat("hook.sh", tail, ">>")}: >> "$D/cmd.log"; : >> "$D/py.log"; : >> "$D/proc.log"
+if [ -n "$chain" ]; then printf '{{ builtin unset -v __agprof_u __agprof_w __agprof_t; }} 2>/dev/null\\n. %s\\n' "'$chain'" >> "$D/hook.sh"
+else {cat("hook.sh", tail, ">>")}fi
+: >> "$D/cmd.log"; : >> "$D/py.log"; : >> "$D/proc.log"
 chmod 1777 "$D" 2>/dev/null; chmod 755 "$D/py" 2>/dev/null; chmod 666 "$D/cmd.log" "$D/py.log" 2>/dev/null
 cg=0
 [ "$(cat /proc/self/cgroup 2>/dev/null)" = "0::/" ] && [ -r /sys/fs/cgroup/cpu.stat ] && [ -r /sys/fs/cgroup/memory.current ] && cg=1
@@ -337,8 +340,9 @@ def _parse_log(state, log, chunk):
                     key, gone, last, cpu = (int(g[1]), int(g[2])), _up(state, float(g[0]), "hi"), float(g[3]), g[4:]
                 else:
                     key, gone, last, cpu = (int(g[0]), int(g[1])), None, float(g[2]), g[3:]
-                c, born, seen = opened["cmd"].get(key[0]), _up(state, key[1] / tck), _up(state, last, "lo")
-                if kind == "x" and c is not None and None not in (c["t0"], born) and born <= c["t0"] + 0.05:
+                c, seen = opened["cmd"].get(key[0]), _up(state, last, "lo")
+                lo = _up(state, key[1] / tck, "lo")  # born no later than the bash's stamp, at the clock bound's early edge
+                if kind == "x" and c is not None and None not in (c["t0"], lo) and lo <= c["t0"] + 0.01:
                     del opened["cmd"][key[0]]  # the bash of a command (or what it exec'd) is gone: its end
                     c.update(t1=_after(seen, c["t0"]), t1_hi=gone, rc=None, u=int(cpu[0]) / tck, s=int(cpu[1]) / tck)
                     out.append(c)

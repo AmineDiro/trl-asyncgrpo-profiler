@@ -9,8 +9,8 @@
 #       g <up> <usage_usec> <throttled_usec> <nr_throttled> <mem.current> <mem.peak> <oom_kill>   1 Hz, cg=1 only
 #       t <up> <up after>                                              end of each tick: a process not listed by now is gone
 #     and rewrites `live` (l <pid> <starttime> <last up> <utime> <stime> <max rss>) for the processes still running.
-#     Times are /proc/uptime seconds, CPU in clock ticks, RSS in pages. Stops after the tick that sees `stop` (or when the
-#     directory goes), then creates `done`.
+#     Times are /proc/uptime seconds, CPU in clock ticks, RSS in pages. Stops after a tick that began with `stop` present
+#     (or when the directory goes), then creates `done`.
 #   sh rec.sh pull <cmd.log off> <py.log off> <proc.log off> <max bytes> [final]
 #     prints `== clock <up> <epoch> <up>`, `== rec <pid> <alive>`, then per file `== <name> <off> <n>` followed by
 #     exactly <n> bytes from <off> and a newline; `final` first stops the poller and waits (up to 1.5 s) for its last
@@ -52,6 +52,8 @@ run)
   prev=
   tick=0
   while [ -d "$D" ]; do
+    last=
+    [ -e "$D/stop" ] && last=1  # a tick begun after `stop` lists nothing that ended before the final pull
     read -r up _ < /proc/uptime
     cur=
     live=
@@ -120,8 +122,8 @@ run)
       printf 'g %s %s %s %s %s %s %s\n' "$up" "$u" "$t" "$n" "$m" "$p" "$o" >> "$D/proc.log"
     fi
     tick=$((tick + 1))
-    [ -e "$D/stop" ] && break  # after one last tick, so what ended before the final pull is seen gone
-    sleep 0.5
+    [ -n "$last" ] && break
+    [ -e "$D/stop" ] || sleep 0.5
   done 2>/dev/null
   : > "$D/done" 2>/dev/null
   ;;
