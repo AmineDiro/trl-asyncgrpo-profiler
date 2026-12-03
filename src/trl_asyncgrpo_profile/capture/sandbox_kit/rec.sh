@@ -35,7 +35,7 @@ run)
   ep=$(date +%s.%N 2>/dev/null)
   read -r u2 _ < /proc/uptime
   case $ep in
-  *[!0-9.]* | '')  # busybox: whole seconds only, so find the moment the second turns (within ~30 ms)
+  *[!0-9.]* | *. | '')  # busybox (prints %N as is, or as nothing): whole seconds only, so find the moment the second turns (within ~30 ms)
     u1=$u2 s0=$(date +%s) s1=$s0 ep= i=0
     while [ $i -lt 60 ]; do
       sleep 0.02
@@ -131,7 +131,7 @@ pull)
   shift
   read -r u1 _ < /proc/uptime
   ep=$(date +%s.%N 2>/dev/null)
-  case $ep in *[!0-9.]* | '') ep=$(date +%s) ;; esac
+  case $ep in *[!0-9.]* | *. | '') ep=$(date +%s) ;; esac
   read -r u2 _ < /proc/uptime
   printf '== clock %s %s %s\n' "$u1" "$ep" "$u2"
   rp=

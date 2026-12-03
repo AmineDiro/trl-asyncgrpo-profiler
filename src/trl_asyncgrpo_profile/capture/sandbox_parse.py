@@ -43,6 +43,7 @@ _LINE = {
     ("proc", "t"): re.compile(rf"t ({_F}) ({_F})"),
     ("live", "l"): re.compile(rf"l (\d{{1,10}}) (\d{{1,15}}) ({_F}) (\d{{1,15}}) (\d{{1,15}}) (\d{{1,15}})"),
 }
+_CLOCK = re.compile(rf"^c ({_F}) ({_F}) ({_F})$".encode(), re.M)
 _INSTALL = {
     "d": re.compile(r"/[A-Za-z0-9._/+-]{1,200}"),
     "uid": re.compile(r"\d{1,10}"),
@@ -94,7 +95,7 @@ echo "agprof ok"
 echo "d=$D"
 echo "uid=$(id -u 2>/dev/null)"
 echo "pidns=$(readlink /proc/self/ns/pid 2>/dev/null)"
-read -r u1 _ < /proc/uptime; ep=$(date +%s.%N 2>/dev/null); case $ep in *[!0-9.]* | '') ep=$(date +%s) ;; esac; read -r u2 _ < /proc/uptime
+read -r u1 _ < /proc/uptime; ep=$(date +%s.%N 2>/dev/null); case $ep in *[!0-9.]* | *. | '') ep=$(date +%s) ;; esac; read -r u2 _ < /proc/uptime
 echo "clock=$u1 $ep $u2"
 while read -r k v _; do [ "$k" = btime ] && echo "btime=$v"; done < /proc/stat
 s1=; read -r s1 2>/dev/null < /proc/1/stat; set -- ${{s1##*) }}; echo "pid1=${{20-}}"
@@ -233,6 +234,10 @@ def parse_pull(state, output, final=False):
         if clock and len(clock) == 3 and all(re.fullmatch(_F, x) for x in clock):
             state["off_clk"] = _offset(state["off_clk"], clock)
             pull["in_clk"], pull["in_res"] = _clk(clock[1])
+        if "proc.log" in sections:  # the poller's clock line before any stamp: on busybox it is finer than the pulls'
+            chunk = sections["proc.log"][2]  # whole seconds, and `u<uptime>` stamps go through it; complete lines only
+            for m in _CLOCK.finditer(chunk[: chunk.rfind(b"\n") + 1]):
+                state["off_clk"] = _offset(state["off_clk"], [x.decode() for x in m.groups()])
         rec = sections.get("rec")
         if rec and len(rec) == 2:
             pull["rec"] = rec[1] == "1"

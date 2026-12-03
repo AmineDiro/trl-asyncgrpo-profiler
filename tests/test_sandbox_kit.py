@@ -11,6 +11,7 @@ Measured overheads are printed (`-rA` shows them).
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -36,9 +37,17 @@ def kit(tmp_path):
     out = sh(sp.install_command(d), timeout=10)
     info = sp.parse_install(out.stdout)
     assert info is not None, out
+    first_tick(d)
     yield info
     open(os.path.join(d, "stop"), "w").close()
     time.sleep(0.6)
+
+
+def first_tick(d):
+    # busybox `date` has no %N: the poller first spends up to 1.2 s finding when the second turns, then ticks
+    t = time.time()
+    while time.time() - t < 3 and "\nt " not in "\n" + open(os.path.join(d, "proc.log")).read():
+        time.sleep(0.05)
 
 
 def pull(state, final=False, shell=("sh",)):
@@ -138,7 +147,7 @@ def test_hook_nested_bash_logs_each_once(kit):
     assert sorted(r["name"] for r in cmds) == ["bash", "ls"]
     outer = next(r for r in cmds if r["name"] == "bash")
     inner = next(r for r in cmds if r["name"] == "ls")
-    assert inner["ppid"] == outer["pid"] and outer["t0"] < inner["t0"] <= inner["t1_hi"] <= outer["t1_hi"]
+    assert inner["ppid"] == outer["pid"] and outer["t0"] <= inner["t0"] <= inner["t1_hi"] <= outer["t1_hi"]  # bash < 5.0: 10 ms stamps
 
 
 @pytest.mark.skipif(BASH is None, reason="no bash")
@@ -181,6 +190,7 @@ def test_hook_chains_the_images_bash_env(tmp_path):
     img.write_text(f"echo sourced >> {marker}\nIMAGE_VAR=from-image\ntest -z image-last-arg\n")
     out = sh(sp.install_command(str(tmp_path / "k")), env={**os.environ, "BASH_ENV": str(img)}, timeout=10)
     info = sp.parse_install(out.stdout)
+    first_tick(str(tmp_path / "k"))
     try:
         assert info["bash_env"] == str(img)
         r = subprocess.run(["bash", "-c", 'echo "$IMAGE_VAR"'], env=env_with(info), capture_output=True)
@@ -245,7 +255,7 @@ def test_hook_is_byte_identical(kit, tmp_path):
     env_off = env_with(kit)
     env_off.pop("BASH_ENV")
     for argv, timeout in cases:
-        outs = []
+        outs, took = [], []
         for be in (None, kit["d"] + "/hook.sh", str(ro / "hook.sh")):
             env = dict(env_off) if be is None else dict(env_off, BASH_ENV=be)
             t = time.perf_counter()
@@ -255,11 +265,12 @@ def test_hook_is_byte_identical(kit, tmp_path):
             except subprocess.TimeoutExpired:
                 p.kill()
                 o, e = p.communicate()
-            took = time.perf_counter() - t
+            took.append(time.perf_counter() - t)
             left = subprocess.run(["pgrep", "-f", f"^sleep {orphan}$"], capture_output=True).stdout
             subprocess.run(["pkill", "-f", f"^sleep {orphan}$"])
-            outs.append((o, e, p.returncode, left))
-            assert timeout is None or took < timeout + 0.4, (argv, be, took)
+            outs.append((o, re.sub(rb"line 1: \d+ Killed", b"line 1: <pid> Killed", e), p.returncode, left))  # bash < 5.1: the child's pid
+        # bash < 5.1 does not exec the last command of a list, hooked or not: then the orphan holds the pipe in all three
+        assert timeout is None or all(x < max(timeout, took[0]) + 0.4 for x in took), (argv, took)
         assert outs[0] == outs[1] == outs[2], (argv, outs)
         assert outs[1][3] == b"", (argv, "a command outlived its bash")
     time.sleep(TICK)
@@ -574,6 +585,15 @@ def test_parser_does_not_end_a_command_with_an_older_process(born):
             b"x 40.20 10 3000 39.70 900 100 30\nn 40.20 10 1 4000 make\nx 48.20 10 4000 47.70 300 30 30\nt 48.20 48.21\n")
     cmds = by_kind(sp.parse_pull(fake_state(), dump(cmd, proc=proc), final=True)[0], "icmd")
     assert [(c["name"], c["t1"], c["t1_hi"], c["u"], c["s"]) for c in cmds] == [("make", 1047.7, 1048.21, 3.0, 0.3)]
+
+
+def test_parser_reads_uptime_stamps_through_the_pollers_clock_line():
+    # busybox: the install and the pulls read whole seconds (a 1 s wide bound), the poller's `c` line found the second
+    # turning. A bash < 5.0 stamp (`u<uptime>`) in the same pull is read through the `c` line, not the 1 s bound.
+    state = sp.new_state({"d": "/tmp/.agprof", "clk_tck": 100, "pagesize": 4096, "_off": (999.5, 1000.5)})
+    out = dump(b"s 10 1 u50.00 sleep 4990\n", proc=b"c 49.98 1050.000000 50.00\nn 50.10 10 1 4990 sleep\n")
+    recs, _ = sp.parse_pull(state, out.replace(b"== clock 50.00 1050.00 50.00", b"== clock 50.00 1050 50.00"), final=True)
+    assert abs(by_kind(recs, "icmd")[0]["t0"] - 1050.005) < 0.001
 
 
 def test_parser_survives_hostile_dumps():
