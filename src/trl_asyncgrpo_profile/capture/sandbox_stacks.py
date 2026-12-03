@@ -67,7 +67,7 @@ FINAL_S = 3.0  # bound on the inside sampler's last pull, which `stop` waits for
 FAILS = 3  # the inside puller gives up after this many failed pulls in a row (the box is gone)
 MAX_PULL = 4 << 20  # bytes of py-spy files per pull
 _PY = re.compile(r"python[0-9.]*")
-_LIB = re.compile(r"(?:^|/)(?:site-packages|dist-packages|lib/python3\.\d+)/(.+)$")
+_LIB = re.compile(r"^(?:.*/)?(?:site-packages|dist-packages|lib/python3\.\d+)/(.+)$")  # the last one: site-packages under lib/python3.x
 _INDEX = re.compile(r"k (\d{1,10}) ([0-9,]{1,120}|-) (\d{1,12}\.\d{1,9}) (\d{1,12}\.\d{1,9}) (\d{1,6}) (-?\d{1,4})")
 _SLOTS = threading.BoundedSemaphore(MAX_PYSPY)
 
@@ -194,7 +194,7 @@ def ancestry(pid, pidns):
 
 def short_file(path):
     """A frame's file as py-spy shortens it: the module path under site-packages or the stdlib, else the base name."""
-    m = _LIB.search(path)
+    m = _LIB.match(path)
     return m.group(1) if m else path.rsplit("/", 1)[-1]
 
 

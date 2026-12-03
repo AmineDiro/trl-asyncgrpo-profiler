@@ -121,6 +121,9 @@ def check_bundle(path):
         gm = (m.get("meta") or {}).get("trainer_gpu_mem")
         if gm:
             notes.append(f"trainer GPU memory: peak {gm['peak_alloc_gb']:.1f} GB allocated, {gm['peak_reserved_gb']:.1f} GB reserved, of {gm['total_gb']:.0f} GB; allocator retries {gm['alloc_retries']}")
+        warn = ((((m.get("meta") or {}).get("summary") or {}).get("sandbox") or {}).get("stacks_cost") or {}).get("warn")
+        if warn:
+            notes.append(f"WARNING {warn}")
         if "findings.json" in names:
             f = json.loads(z.read("findings.json"))
             notes.append(f"findings: label {f.get('label')!r}, tag {f.get('tag')!r}, {len(f.get('items') or [])} item(s)")

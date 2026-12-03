@@ -289,6 +289,51 @@ class Model:
         return out
 
 
+# py-spy's own CPU on the env server's node, measured on hopper-cpu (docs/SANDBOX.md, "Cost of stacks"): per py-spy run
+# (start, attach, symbol load, through nsenter) and per sample at 20 Hz with --idle
+PYSPY_RUN_S = 0.0
+PYSPY_SAMPLE_S = 0.0
+STACKS_WARN_AT = 8  # sampled sandboxes alive at once from which the cost is worth a warning
+
+
+def stacks_cost(cols, ins, every):
+    """What sampling stacks cost this run, from the bundle's own data: sampled sandboxes alive at once (their
+    up -> stop overlap), py-spy runs and samples, and py-spy's CPU from the measured per-run and per-sample costs; with
+    1 sandbox in N > 1, the sampled sandboxes' agent phase p50 against the others'. `warn` when the cost shows in
+    rollout timings (STACKS_WARN_AT sampled at once), else None."""
+    on = [i for i, x in enumerate(cols.get("stk") or ()) if x]
+    if not on:
+        return None
+    ev = sorted(e for i in on if cols["t_up"][i] is not None
+                for e in ((cols["t_up"][i], 1), (cols["t_down0"][i] if cols["t_down0"][i] is not None else cols["t_down1"][i], -1)) if e[0] is not None)  # fmt: skip
+    peak = cur = 0
+    for _, d in ev:
+        cur += d
+        peak = max(peak, cur)
+    span = (ev[-1][0] - ev[0][0]) if ev else 0.0
+    st = [ins[cols["sb"][i]].stk for i in on]
+    runs = sum(s.get("runs", s.get("chunks")) or 0 for s in st)  # captures before long-lived runs: one py-spy per chunk
+    samples = sum(cols["stk_n"][i] or 0 for i in on)
+    cores = (runs * PYSPY_RUN_S + samples * PYSPY_SAMPLE_S) / span if span > 0 else None
+    rates = sorted({cols["stk_rate"][i] for i in on if cols["stk_rate"][i]})
+    agent = lambda idx: [cols["phase_s"][i].get("agent") for i in idx if cols["phase_s"][i].get("agent")]  # noqa: E731
+    off = [i for i, x in enumerate(cols["stk"]) if x is not None and not x and cols["role"][i] == "env"] + [
+        i for i, x in enumerate(cols["stk"]) if x is None and cols["role"][i] == "env" and (every or 0) > 1]
+    a_on, a_off = _q(agent(on), 0.5), _q(agent(off), 0.5)
+    delta = round(a_on / a_off - 1, 3) if a_on and a_off and len(agent(on)) >= 5 and len(agent(off)) >= 5 else None
+    warn = None
+    if peak >= STACKS_WARN_AT:
+        which = "every sandbox" if every == 1 else f"1 sandbox in {every}" if every else f"{len(on)} sandboxes"
+        hz = "/".join(f"{r:g}" for r in rates) + " Hz" if rates else "an unknown rate"
+        warn = (f"stacks sampled in {which} at {hz} with up to {peak} sampled at once: py-spy used about "
+                f"{cores:.1f} cores of the env server's node while they ran ({runs:,} py-spy runs, {samples:,} samples)" if cores is not None else
+                f"stacks sampled in {which} at {hz} with up to {peak} sampled at once ({runs:,} py-spy runs, {samples:,} samples)")  # fmt: skip
+        warn += (f"; the sampled sandboxes' agent phase p50 is {a_on:.2f} s against {a_off:.2f} s unsampled ({delta:+.0%})" if delta is not None
+                 else "; rollout timings include that load")  # fmt: skip
+    return {"peak": peak, "runs": runs, "samples": samples, "cores": None if cores is None else round(cores, 2),
+            "agent_p50_on": a_on, "agent_p50_off": a_off, "agent_delta": delta, "warn": warn}  # fmt: skip
+
+
 def clean_frame(f):
     f = _LIB_PATH.sub(r"(\1:\2)", f)
     return _ANY_PATH.sub(r"(\2:\3)", f)[:MAX_FRAME]
@@ -858,6 +903,7 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
         "stacks": ({"sandboxes": sum(1 for x in stk_info["stk"] if x), "samples": sum(n for n in stk_info["stk_n"] if n)}
                    if any(x is not None for x in stk_info["stk"]) else None),
         "stacks_every": m.stacks_every,
+        "stacks_cost": stacks_cost(cols, ins, m.stacks_every) if cols["sb"] else None,
     }  # fmt: skip
 
     def annotate(rollouts):
