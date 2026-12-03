@@ -265,6 +265,7 @@ class HostSampler(_Writer):
         self.capped = set()  # targets left out because MAX_PYSPY py-spy were running
         self.windows = []  # [start, end or None] of each agent-phase exec, in clock ticks since boot (the box shares the host's kernel)
         self.chunks = self.samples = self.runs = 0
+        self.next_scan = 0.0
         self.why = None
         self.tck = os.sysconf("SC_CLK_TCK")
         self.thread = threading.Thread(target=self._run, daemon=True, name=f"agprof-stacks-sb{sb}")
@@ -327,7 +328,8 @@ class HostSampler(_Writer):
                     self._harvest(key)
                     if key not in self.done and self.why is None and not self.stop_ev.is_set():
                         self._launch(key, *self._target(key))  # the process outlived AGPROF_SANDBOX_PULL_S: a new run
-                if self._scanning():
+                if self._scanning() and time.monotonic() >= self.next_scan:  # a /proc walk: once a second at most
+                    self.next_scan = time.monotonic() + SCAN_S
                     self._scan()
                 self.stop_ev.wait(min(SCAN_S, 0.25) if self.running else SCAN_S)
         except Exception as e:  # noqa: BLE001
