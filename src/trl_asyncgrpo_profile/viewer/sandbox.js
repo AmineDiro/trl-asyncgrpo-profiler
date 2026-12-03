@@ -965,7 +965,7 @@ function sbxTurns() {
 // the turns on one time axis, a row each, every segment at its real place
 function sbxTurnChart() {
   const box = $("#sbtl"), T = SBV.track, blocks = SBV.blocks; if (!box) return;
-  const W = Math.max(320, box.clientWidth || 860), LBL = W < 560 ? 92 : 132, RW = W - 12, axisH = 30, rh = 24, H = axisH + blocks.length * rh + 8;
+  const W = Math.max(320, box.clientWidth || 860), LBL = W < 560 ? 112 : 172, RW = W - 12, axisH = 30, rh = 24, H = axisH + blocks.length * rh + 8;
   const pad = (T.w1 - T.w0) * 0.01, [va, vb] = SBV.trange || [T.w0 - pad, T.w1 + pad];
   const x = (t) => LBL + ((t - va) / (vb - va)) * (RW - LBL);
   SBV.tgx = { x, LBL, RW, va, vb, axisH, rh };
