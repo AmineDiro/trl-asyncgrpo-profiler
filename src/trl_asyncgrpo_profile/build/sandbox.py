@@ -594,7 +594,7 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
             continue
         for p in sorted(calls, key=lambda p: p["t0"]):
             rid = f"sbx{len(req_done)}"
-            req_done[rid] = {"k": "req", "id": rid, "t0": p["t0"], "t1": p["t1"], "p": p.get("p"), "c": p.get("c"), "sub": 0}
+            req_done[rid] = {"k": "req", "id": rid, "t0": p["t0"], "t1": p["t1"], "p": p.get("p"), "c": p.get("c"), "st": p.get("st"), "sub": 0}
             extra_reqs[ro].append(rid)
     out_rollout = []
     for r in rollout:

@@ -38,6 +38,10 @@ def poison(k, d):
         put("g")
         if d.get("sb"):
             d["sb"][1] = [PAY]
+        # per model call: tokens and HTTP status, on every rollout
+        for col in ("gen_tok", "gen_st"):
+            if col in d:
+                d[col] = [[PAY] * len(v) for v in d[col]]
     elif k == "tools":
         for a in d["attrs"]:
             if a.get("src") == "sandbox":
@@ -87,6 +91,11 @@ try:
             ("every rollout, every row's detail and tip", """(() => { for (const r of R.sbx.ros) { if (r.id == null) continue; sbxOpen(r.id);
                 for (const row of SBV.allRows) { if (!row.sel) continue; SBV.sel = row; sbxWaterfall(); sbxDetail();
                   document.querySelector('#tip').innerHTML = sbRowTip(row); } } })()"""),
+            ("every rollout's headline split, turn track, turn table, and every track item's detail and hover card", """(() => { for (const r of R.sbx.ros) { if (r.id == null) continue; sbxOpen(r.id);
+                for (const tz of ['agent', 'all']) { SBV.tz = tz; sbxTrack(); }
+                for (const it of SBV.track ? SBV.track.seq : []) { sbxPick(it); document.querySelector('#tip').innerHTML = sbTrackTip(it); } } })()"""),
+            ("the pinned rollout's strip on the sandboxes lane and its tip", """(() => { for (const r of R.sbx.ros) { if (r.id == null) continue; TOOLS.pin = { tq: r.base, t0: r.t0, t1: r.end, ro: r.id };
+                drawLanes(); for (const it of (sbTrack(r) || { seq: [] }).seq) document.querySelector('#tip').innerHTML = sandboxLaneTip((c, t, b) => t + b, (it.t0 + it.t1) / 2); } })()"""),
         ]
         for what, js in steps:
             page.evaluate(js)
@@ -99,6 +108,10 @@ try:
         print(f"     {n} rollouts visited")
         if not n:
             bad.append("no rollout to visit")
+        poisoned = page.evaluate("R.rollouts.gen_st ? R.rollouts.gen_st.some((v) => v.length) : null")
+        print(f"     model call statuses poisoned: {poisoned}")
+        if poisoned is False:
+            bad.append("no model call status to poison")
         b.close()
 finally:
     srv.terminate()

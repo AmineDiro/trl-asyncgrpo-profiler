@@ -326,7 +326,7 @@ def build_tools(rollout, req_done, T0, END, ts):
     for r in tot:
         if r.get("ro") is not None:
             by_ro[r["ro"]].append(r)
-    rollouts = {k: [] for k in ("id", "g", "t0", "t1", "gen_s", "req_s", "n_req", "n_tools", "wait_s", "run_s", "ok", "gen", "gen_sub", "names",
+    rollouts = {k: [] for k in ("id", "g", "t0", "t1", "gen_s", "req_s", "n_req", "n_tools", "wait_s", "run_s", "ok", "gen", "gen_sub", "gen_tok", "gen_st", "names",
                                 "pre_s", "between_s", "post_s")}
     per_name = {n: {"wait": [], "run": [], "fail": 0} for n in names}
     for r in tot:
@@ -381,6 +381,9 @@ def build_tools(rollout, req_done, T0, END, ts):
         rollouts["gen"].append([rel(x) for i in r.get("reqs") or [] if i in req_done for x in (req_done[i]["t0"], req_done[i]["t1"])])
         # which of the rollout's tasks made each turn (see capture/tools.py `subs`); all 0 for a single-task rollout
         rollouts["gen_sub"].append([req_done[i].get("sub") or 0 for i in r.get("reqs") or [] if i in req_done])
+        # each turn's prompt and completion tokens as flat [p, c, ...], and its HTTP status (None where not recorded)
+        rollouts["gen_tok"].append([req_done[i].get(k) for i in r.get("reqs") or [] if i in req_done for k in ("p", "c")])
+        rollouts["gen_st"].append([req_done[i].get("st") for i in r.get("reqs") or [] if i in req_done])
         # {task index: name} for the tasks the user named (asyncio task names), None when none has one
         rollouts["names"].append({str(k): v for k, v in sorted(names_of[r["id"]].items())} if r["id"] in names_of else None)
         ro_split.append({ni[n]: [round(v[0], 3), round(v[1], 3)] for n, v in split.items()})
