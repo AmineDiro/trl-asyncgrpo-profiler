@@ -474,6 +474,10 @@ class Inside:
              "run": False}
             for i, c in enumerate(cmds)
         ]  # fmt: skip
+        for i, c in enumerate(self.cmds):  # a bash command's own pid has only its own CPU: add the processes it ran
+            if c["src"] == "sh" and kids[i]:
+                c["u"] = _num(c["u"], *(p.get("u") for p in kids[i]))
+                c["s"] = _num(c["s"], *(p.get("s") for p in kids[i]))
         self.procs = [
             {"pid": p.get("pid"), "ppid": p.get("ppid"), "comm": p.get("comm"), "t0": H(p.get("t0")), "t1": H(p.get("t1")),
              "t1_hi": H(p.get("t1_hi")), "u": p.get("u"), "s": p.get("s"), "rss": p.get("rss"), "cmd": p_cmd[k],
@@ -901,7 +905,7 @@ def timeline_text(raw, which=None):
         for c in Inside(m, g).cmds:
             if c["t0"] is None:
                 continue
-            more = [f"rc={c['rc']}"] if c["rc"] is not None else ["no end"]
+            more = [f"rc={c['rc']}" if c["rc"] is not None else "no end" if c["t1"] is None else f"rc=- gone by +{(c['t1_hi'] or c['t1']) - c['t0']:.3f} s"]
             if c["u"] is not None or c["s"] is not None:
                 more.append(f"cpu {(c['u'] or 0) + (c['s'] or 0):.2f} s")
             wall = None if c["t1"] is None else c["t1"] - c["t0"]

@@ -96,6 +96,7 @@ def test_commands_land_under_their_command_exec_and_rollout(tmp_path):
     assert busy[0]["u"] + busy[0]["s"] > 1.8
     agent = [p for p in procs if p["sb"] == 0 and p["agent"]]
     assert len(agent) == 1 and C["depth"][agent[0]["cmd"]] == 0
+    assert root["src"] == "sh" and root["u"] + root["s"] >= agent[0]["u"] + agent[0]["s"] > 0
     # the grader's pytest ran with no hook: a process with no command
     assert any(p["comm"] == "pytest" and p["cmd"] is None for p in procs if p["sb"] == 0)
     # the HF box is 37.25 s ahead: its commands are back on the host clock, inside their exec, with the bound
