@@ -6,6 +6,7 @@ caps only when real, and a capture cut while sandboxes were still running. Needs
     sbatch -p <cpu partition> tests/sandbox.sbatch
 """
 
+import collections
 import json
 import os
 import zipfile
@@ -235,6 +236,24 @@ def test_stacks_interned_and_tied_to_their_commands(tmp_path):
         assert {K["cmd"][j] for j in agent} == {next(c for c in range(len(C["sb"])) if C["sb"][c] == g and C["run"][c])}
         assert all(C["name"][K["cmd"][j]] == "python3" and C["sb"][K["cmd"][j]] == g and not C["run"][K["cmd"][j]] for j in tool)
     assert not any("/" in f.split(" (")[0] or f.startswith("/") for f in K["frames"])
+
+
+def test_an_agent_with_no_stacks_is_named_in_the_note(tmp_path):
+    """A Node agent (pi): py-spy samples its Python tools but never the agent itself. The sandbox says so."""
+
+    def edit(path):  # sandbox 0's agent leaves no chunk, as a non-Python agent does
+        recs = [json.loads(line) for line in open(path) if line.strip()]
+        agent = collections.Counter(r["ppid"] for r in recs if r["k"] == "icmd" and r["sb"] == 0).most_common(1)[0][0]
+        with open(path, "w") as f:
+            f.writelines(json.dumps(r) + "\n" for r in recs if not (r["k"] == "istk" and r["sb"] == 0 and r["pid"] == agent))
+
+    e, _ = built(tmp_path, edit=edit)
+    S, P = e["extra/sandboxes.json"], e["extra/sbprocs.json"]
+    agent = next(P["comm"][p] for p in range(len(P["sb"])) if P["sb"][p] == 0 and P["agent"][p])
+    assert S["stk_skip"][S["sb"].index(0)] == agent and S["stk_skip"][S["sb"].index(3)] is None  # 3's agent was sampled
+    assert S["stk_n"][S["sb"].index(0)] > 0  # its tools still were
+    out, ok = timeline_text(str(tmp_path / "cap"))
+    assert ok and f"(the agent, {agent}, is not a Python process: no stacks of it)" in out
 
 
 def test_stack_files_out_of_place_or_garbled_are_skipped(tmp_path):

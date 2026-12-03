@@ -79,7 +79,7 @@ function sbStkNote(i) {
   const S = R.sbx.S, on = S.stk?.[i];
   if (on == null) return "";
   if (!on || !S.stk_n[i]) return `stacks off: ${esc(S.stk_why[i] || "no samples came back")}`;
-  return `stacks: ${fmtI(S.stk_n[i])} samples at ${S.stk_rate[i]} Hz${S.stk_why[i] ? ` (then off: ${esc(S.stk_why[i])})` : ""}`;
+  return `stacks: ${fmtI(S.stk_n[i])} samples at ${S.stk_rate[i]} Hz${S.stk_why[i] ? ` (then off: ${esc(S.stk_why[i])})` : ""}${S.stk_skip?.[i] ? `; the agent (${esc(S.stk_skip[i])}) is not a Python process: no stacks of it` : ""}`;
 }
 const lvlChip = (l, n) => `<span class="sbx-lvl" data-tip="level ${esc(l)}: ${esc(LEVEL_TXT[l] || l)}">${LEVEL_ICON[l] || "·"} ${esc(l)}${n != null ? ` <b>${n}</b>` : ""}</span>`;
 const sbProcsFolded = (g) => { const F = R.sbx.P?.folded; if (!F?.sb) return 0; let n = 0; for (let i = 0; i < F.sb.length; i++) if (F.sb[i] === g) n += F.count[i]; return n; };
@@ -636,15 +636,18 @@ function sbxFlame(q, scope, wallOf) {
     const key = (names.get(K.pid[j]) || `pid ${K.pid[j]}`) + "\u0001" + K.stacks[K.stack[j]].map((f) => K.frames[f]).join("\u0001");
     stacks.set(key, (stacks.get(key) || 0) + K.n[j]); tot += K.n[j];
   }
+  // the agent is not Python (pi is Node): py-spy never sampled it, so a flame over the agent holds only its Python tools
+  const skip = S.stk_skip?.[i] && ((q.type === "cmd" && run != null && q.set.has(run)) || (q.type === "proc" && P && [...Array(P.sb.length).keys()].some((p) => P.sb[p] === g && P.agent[p] && P.pid[p] === q.pid)));
+  const skipNote = skip ? `<div class="small sbx-cov">The agent process (<b>${esc(S.stk_skip[i])}</b>) is not a Python process: py-spy samples Python processes only, so ${q.type === "proc" ? "it has no stacks" : "only the Python tools it ran appear here"}.</div>` : "";
   const tog = srvN ? `<label class="small sbx-tog"><input type="checkbox" ${SBV.showSrv ? "checked" : ""}> show the box's exec server (${fmtI(srvN)} samples, mostly waiting for the agent)</label>` : "";
-  if (!tot) { box.innerHTML = `<div class="small"><b>CPU stacks</b>: no py-spy sample of ${scope}${srvN && !SBV.showSrv ? " outside the exec server" : ""}. A Python process is sampled once it has run about 1 s; shell tools have no Python stacks.</div>${tog}`; sbxWireTog(box, q, scope, wallOf); return; }
+  if (!tot) { box.innerHTML = `<div class="small"><b>CPU stacks</b>: no py-spy sample of ${scope}${srvN && !SBV.showSrv ? " outside the exec server" : ""}. A Python process is sampled once it has run about 1 s; shell tools have no Python stacks.</div>${skipNote}${tog}`; sbxWireTog(box, q, scope, wallOf); return; }
   const root = { name: "all", v: 0, kids: new Map() };
   for (const [k, n] of stacks) { let nd = root; root.v += n; for (const f of k.split("\u0001")) { if (!nd.kids.has(f)) nd.kids.set(f, { name: f, v: 0, kids: new Map(), d: nd === root ? "proc" : null }); nd = nd.kids.get(f); nd.v += n; } }
   let path = SBV.fpath && SBV.fpath[0] === root ? SBV.fpath : [root];
   if (SBV.fpath && SBV.fpath.length > 1) { let nd = root; const keep = [root]; for (const n of SBV.fpath.slice(1)) { nd = nd.kids.get(n.name); if (!nd) break; keep.push(nd); } path = keep; }
   SBV.fpath = path;
   const cur = path[path.length - 1], cov = tot / rate;
-  const note = q.type === "cmd" && wallOf != null && wallOf > 0.2 && cov < 0.8 * wallOf ? `<div class="small sbx-cov">These samples cover <b>${fmtS(cov)}</b> of the command's <b>${fmtS(wallOf)}</b> wall: py-spy attaches to a process after it has run about 1 s, so the start of a short command is not sampled.</div>` : "";
+  const note = skip ? skipNote : q.type === "cmd" && wallOf != null && wallOf > 0.2 && cov < 0.8 * wallOf ? `<div class="small sbx-cov">These samples cover <b>${fmtS(cov)}</b> of the command's <b>${fmtS(wallOf)}</b> wall: py-spy attaches to a process after it has run about 1 s, so the start of a short command is not sampled.</div>` : "";
   const W = Math.max(280, box.clientWidth || 600), fh = 17, MAXD = 22, out = [];
   let deepest = 0;
   const nodes = [];

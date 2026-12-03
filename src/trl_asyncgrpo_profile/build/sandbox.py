@@ -513,6 +513,10 @@ class Inside:
         for p in self.procs:  # the command that holds the agent process is the agent run, not a tool call
             if p["agent"] and p["cmd"] is not None:
                 self.cmds[p["cmd"]]["run"] = True
+        # stacks on, the agent lived past py-spy's 1 s, and no chunk of it: not a Python process (pi is Node)
+        ag = [p for p in self.procs if p["agent"] and p["wall"] >= 1]
+        sampled = {c.get("pid") for c in self.chunks}
+        self.stk_skip = ag[0]["comm"] or "?" if self.stk.get("on") and ag and self.agent_pid not in sampled else None
         self.in_pid1 = H(b.get("in_pid1")) if self.clk != "dur" else None
 
     def host(self, t):
@@ -713,7 +717,7 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
     frames, fid, stacks, sid = [], {}, [], {}
     stk_cols = ("sb", "ro", "pid", "t0", "t1", "cmd", "stack", "n")
     sbstacks = {k: [] for k in stk_cols}
-    stk_info = {k: [] for k in ("stk", "stk_how", "stk_why", "stk_n", "stk_rate")}
+    stk_info = {k: [] for k in ("stk", "stk_how", "stk_why", "stk_n", "stk_rate", "stk_skip")}
     base = 0
     for g in cols["sb"]:
         I, ro = ins[g], trial_ro.get(m.boxes[g].get("trial"), -1)
@@ -756,6 +760,7 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
         stk_info["stk_why"].append(st.get("why"))
         stk_info["stk_n"].append(n_s if st else None)
         stk_info["stk_rate"].append(st.get("rate"))
+        stk_info["stk_skip"].append(I.stk_skip)
     if cols["sb"]:
         cols.update(stk_info)
     sbstacks = dict(sbstacks, frames=frames, stacks=stacks) if sbstacks["sb"] else None
@@ -904,7 +909,8 @@ def timeline_text(raw, which=None):
         lines.append(f"  sandbox {g} ({b.get('backend') or '?'}, {b.get('role')}): level {level}" + (f" ({why})" if why else "")
                      + (f", {clock}, {len(I.cmds)} commands inside" if I.cmds else "")
                      + ("" if not I.stk else f", stacks off: {I.stk.get('why')}" if not I.stk.get("on")
-                        else f", stacks: {sum(c.get('n') or 0 for c in I.chunks)} samples in {len(I.chunks)} chunks at {I.stk.get('rate')} Hz"))
+                        else f", stacks: {sum(c.get('n') or 0 for c in I.chunks)} samples in {len(I.chunks)} chunks at {I.stk.get('rate')} Hz"
+                        + (f" (the agent, {I.stk_skip}, is not a Python process: no stacks of it)" if I.stk_skip else "")))
     rows = []
     for t, ev in m.tevs.get(th, ()):
         rows.append((t, None, "event", ev, ""))
