@@ -64,6 +64,7 @@ function prepSandbox() {
     X.ros.push(r); X.byRo.set(r.id, r);
   }
   X.caps = R.meta?.summary?.sandbox?.caps || {};
+  X.capsBy = R.meta?.summary?.sandbox?.caps_by || {};   // each server's cap, when there are several (caps holds their sum)
   X.steps = sbSteps();
 }
 const sbFail = (c) => R.sbx.C.rc[c] != null && R.sbx.C.rc[c] !== 0;
@@ -191,7 +192,7 @@ function sbxAll(el) {
 function sbxCapNote() {
   const cap = sbCap(); if (!cap.envs && !cap.starts) return "";
   const waited = R.sbx.S.start_wait.filter((v) => v > 0.01).length;
-  return `<span class="chip">${cap.envs ? `MAX_CONCURRENT_ENVS <b>${cap.envs}</b>` : ""}${cap.envs && cap.starts ? " · " : ""}${cap.starts ? `${cap.starts} starts at once` : ""}${waited ? ` · <b>${waited}</b> waited for a start slot` : ""}</span>`;
+  return `<span class="chip">${cap.envs ? (cap.several ? esc(cap.envsTxt) : `MAX_CONCURRENT_ENVS <b>${cap.envs}</b>`) : ""}${cap.envs && cap.starts ? " · " : ""}${cap.starts ? esc(cap.startsTxt) : ""}${waited ? ` · <b>${waited}</b> waited for a start slot` : ""}</span>`;
 }
 const fmtAxis = (t, step) => (step >= 1 ? t.toFixed(0) : t.toFixed(Math.min(3, Math.ceil(-Math.log10(step) - 1e-9)))) + " s";
 function niceStep(span, px) { const raw = span / Math.max(1, px / 90), p = Math.pow(10, Math.floor(Math.log10(raw))); return [1, 2, 5, 10].map((m) => m * p).find((s) => s >= raw * 0.999); }
@@ -1107,7 +1108,14 @@ function sbSteps() {
   return steps;
 }
 function sbAt(t) { const st = R.sbx.steps; let lo = 0, hi = st.length - 1, k = -1; while (lo <= hi) { const m = (lo + hi) >> 1; if (st[m].t <= t) { k = m; lo = m + 1; } else hi = m - 1; } return k < 0 ? { starting: 0, waiting: 0, stopping: 0, up: 0, busy: 0 } : st[k]; }
-function sbCap() { const c = R.sbx?.caps || {}; return { envs: numOnly(c.MAX_CONCURRENT_ENVS) || null, starts: numOnly(c.OPENENV_HARBOR_MAX_SANDBOX_STARTS) || null }; }
+// the caps: one server's as it set them, several servers' as their sum (each server caps only its own sandboxes), with
+// the text the lane and the chips quote: "8 servers × 48 = 384", or "48 + 48 + 40 = 136" when they differ
+function sbCap() {
+  const c = R.sbx?.caps || {}, by = R.sbx?.capsBy || {}, envs = numOnly(c.MAX_CONCURRENT_ENVS) || null, starts = numOnly(c.OPENENV_HARBOR_MAX_SANDBOX_STARTS) || null;
+  const sum = (v, k) => { const b = Array.isArray(by[k]) ? by[k].filter((x) => typeof x === "number") : []; return b.length < 2 ? null : `${b.every((x) => x === b[0]) ? `${b.length} servers × ${b[0]}` : b.join(" + ")} = ${v}`; };
+  const se = sum(envs, "MAX_CONCURRENT_ENVS"), ss = sum(starts, "OPENENV_HARBOR_MAX_SANDBOX_STARTS");
+  return { envs, starts, several: !!(se || ss), envsTxt: se ? `sandbox cap: ${se}` : `MAX_CONCURRENT_ENVS = ${envs}`, startsTxt: ss ? `start slots: ${ss}` : `${starts} starts at once` };
+}
 // the lane's colors: the phase palette (busy = a call running, mostly the agent run), grey hatching for waiting
 const SB_LANE = () => ({ busy: cssv("--ph-agent"), idle: `color-mix(in srgb, ${cssv("--ph-agent")} 30%, transparent)`, waiting: cssv("--muted"), starting: cssv("--ph-start"), stopping: cssv("--ph-teardown") });
 function drawSandboxLane(ctx, X, r, v0, v1, clipL, w) {
@@ -1133,7 +1141,7 @@ function drawSandboxLane(ctx, X, r, v0, v1, clipL, w) {
     for (const o of tk.own) bar(o.t0, o.t1, hatch(ctx, cssv("--k-own")));
     for (const it of tk.items) bar(it.t0, it.t1, cssv(it.kind === "model" ? "--k-model" : it.fail ? "--fail" : "--k-cmd"), 2);
   }
-  const lbl = cap.envs ? `sandboxes, MAX_CONCURRENT_ENVS = ${cap.envs} (dashed)${cap.starts ? `, ${cap.starts} starts at once` : ""}` : `sandboxes alive: up to ${fmtI(Sx.max)} (no cap set)`;
+  const lbl = cap.envs ? `sandboxes, ${cap.envsTxt} (dashed)${cap.starts ? `, ${cap.startsTxt}` : ""}` : `sandboxes alive: up to ${fmtI(Sx.max)} (no cap set)`;
   const tw = ctx.measureText(lbl).width; ctx.fillStyle = cssv("--soft"); ctx.globalAlpha = 0.85; ctx.fillRect(clipL + 2, r.y + 1, tw + 6, 12); ctx.globalAlpha = 1;
   ctx.fillStyle = cssv("--muted"); ctx.fillText(lbl, clipL + 4, r.y + 11);
 }
@@ -1148,13 +1156,13 @@ function sandboxLaneTip(card, t) {
     const what = !it ? (ph ? SB_PH_LABEL[ph] : "between phases") : it.kind === "model" ? `model call, turn ${it.n} (${fmtS(it.t1 - it.t0)})` : it.kind === "cmd" ? `tool command ${esc(it.name)} (${fmtS(it.t1 - it.t0)})` : `${OWN_LBL[it.sub]} (${fmtS(it.t1 - it.t0)})`;
     pin = `<br><b>Rollout ${pr.id}</b> <span class="muted">(the strip along the bottom)</span>: ${what}`;
   }
-  const body = `${SW(L.busy)}<b>${s.busy}</b> busy (a call running)<br>${SW(L.idle)}<b>${s.up - s.busy}</b> idle (up, no call)<br>${SW(hatchCss(L.starting))}<b>${s.starting}</b> starting${s.waiting ? `, of which ${s.waiting} waiting for a start slot` : ""}<br>${SW(L.stopping)}<b>${s.stopping}</b> stopping${cap.envs ? `<br>The env server takes at most ${cap.envs} sessions at once (MAX_CONCURRENT_ENVS).` : ""}${pin}${nro ? `<br><span class="muted">Click to list the ${nro} rollout${nro === 1 ? "" : "s"} alive here.</span>` : ""}`;
+  const body = `${SW(L.busy)}<b>${s.busy}</b> busy (a call running)<br>${SW(L.idle)}<b>${s.up - s.busy}</b> idle (up, no call)<br>${SW(hatchCss(L.starting))}<b>${s.starting}</b> starting${s.waiting ? `, of which ${s.waiting} waiting for a start slot` : ""}<br>${SW(L.stopping)}<b>${s.stopping}</b> stopping${cap.envs ? (cap.several ? `<br>The env servers take at most ${cap.envs} sessions at once together (${esc(cap.envsTxt)}, each server's MAX_CONCURRENT_ENVS).` : `<br>The env server takes at most ${cap.envs} sessions at once (MAX_CONCURRENT_ENVS).`) : ""}${pin}${nro ? `<br><span class="muted">Click to list the ${nro} rollout${nro === 1 ? "" : "s"} alive here.</span>` : ""}`;
   return card(L.busy, `${alive} sandbox${alive === 1 ? "" : "es"} alive`, body);
 }
 function sbLaneLegend() {
   const L = SB_LANE(), cap = sbCap();
   return `<span class="sep">sandboxes:</span><span><i style="background:${L.busy}"></i>busy (a call running)</span><span><i style="background:${L.idle}"></i>idle</span><span><i style="background:${hatchCss(L.starting)}"></i>starting</span>${cap.envs || cap.starts ? `<span><i style="background:${hatchCss(L.waiting)}"></i>waiting for a start slot</span>` : ""}<span><i style="background:${L.stopping}"></i>stopping</span>`
-    + `<div class="tl-note" style="border-left-color:var(--ph-agent)"><b>Sandboxes lane.</b> How many sandboxes are alive, stacked by state: busy while the env server runs a call in them (setup, the agent run, grading), idle while up with no call, starting from the moment one is asked for until it is up, stopping until it is gone. ${cap.envs ? `The dashed line is the env server's MAX_CONCURRENT_ENVS = ${cap.envs}; grey hatching is sandboxes asked for and waiting for a start slot.` : cap.starts ? `The env server allows ${cap.starts} sandbox starts at once; grey hatching is sandboxes waiting for a start slot.` : "No cap was set on the env server, so there is no line and nothing to wait for."} Click the lane to list the rollouts alive at that moment in the drilldown's Sandboxes section. A rollout shown here from its sandbox view (Show on the timeline) draws its phases and its agent loop along the bottom of the lane: magenta model calls, blue tool commands, grey hatching the agent's own time.</div>`;
+    + `<div class="tl-note" style="border-left-color:var(--ph-agent)"><b>Sandboxes lane.</b> How many sandboxes are alive, stacked by state: busy while the env server runs a call in them (setup, the agent run, grading), idle while up with no call, starting from the moment one is asked for until it is up, stopping until it is gone. ${cap.envs ? `The dashed line is ${cap.several ? `the sum of the env servers' MAX_CONCURRENT_ENVS, ${esc(cap.envsTxt)}` : `the env server's MAX_CONCURRENT_ENVS = ${cap.envs}`}; grey hatching is sandboxes asked for and waiting for a start slot.` : cap.starts ? `The env server${cap.several ? "s allow" : " allows"} ${esc(cap.startsTxt)} sandbox starts at once; grey hatching is sandboxes waiting for a start slot.` : "No cap was set on the env server, so there is no line and nothing to wait for."} Click the lane to list the rollouts alive at that moment in the drilldown's Sandboxes section. A rollout shown here from its sandbox view (Show on the timeline) draws its phases and its agent loop along the bottom of the lane: magenta model calls, blue tool commands, grey hatching the agent's own time.</div>`;
 }
 // a slow sandbox start or agent install: the median of r.ph over the rollouts that have the phase, above 3 s, and the
 // env server's loop lag when it is high; measured facts only (the builder's slow_phases says the same from the
@@ -1162,7 +1170,7 @@ function sbLaneLegend() {
 function sbSlowStart(html = true) {
   const X = R.sbx, med = (k) => { const v = X.ros.map((r) => r.ph[k]).filter((x) => x > 0); return v.length ? quant(v, 0.5) : null; };
   const start = med("start"), setup = med("setup"), doc = "(docs/SANDBOX.md, Making sandboxes start fast)", out = [];
-  const lag = srvLagLine(), tail = (lag ? "; " + (html ? lag : lag.replace(/ \(<button[^]*$/, " (OpenEnv env server lane)")) : "") + " " + doc;
+  const lag = srvLagLine(html), tail = (lag ? "; " + lag : "") + " " + doc;
   if (start > 3) out.push(`Sandbox start takes ${fmtS(start)} (median)${tail}`);
   if (setup > 3) out.push(`Agent install takes ${fmtS(setup)} (median)${tail}`);
   return out;
@@ -1184,11 +1192,12 @@ function prepSrv() {
   R.srv = (R.envsrv?.servers || []).filter((s) => s && typeof s === "object").map((s, i) => ({
     i, key: "envsrv_" + i, lag: nums(s.lag, 2), cpu: nums(s.cpu, 3), span_s: n(s.span_s) || 0, lag_n: n(s.lag_n) || 0, lag_s: n(s.lag_s) || 0,
     lag_max_s: n(s.lag_max_s), cpu_share: n(s.cpu_share), trials: n(s.trials) || 0, sandboxes: n(s.sandboxes) || 0, model_calls: n(s.model_calls) || 0,
-    name: typeof s.name === "string" ? s.name : "",
+    name: typeof s.name === "string" ? s.name : "", host: n(s.host), pid: n(s.pid), dmax: nums(s.lag, 2).reduce((m, x) => Math.max(m, x[1]), 0),
+    caps: { envs: n(s.caps?.MAX_CONCURRENT_ENVS), starts: n(s.caps?.OPENENV_HARBOR_MAX_SANDBOX_STARTS) },
     stacks: s.stacks && typeof s.stacks === "object" ? { how: s.stacks.how, why: s.stacks.why, samples: n(s.stacks.samples), busy: n(s.stacks.busy), window: nums([s.stacks.window], 2)[0] || [0, 0] } : null,
   }));
   // the summary row of several servers: every server's stalls, each tagged with its server, and no CPU line
-  R.srvAll = { key: null, cpu: [], lag: R.srv.flatMap((s) => s.lag.map(([t, d]) => [t, d, s.i])).sort((a, b) => a[0] - b[0]) };
+  R.srvAll = { key: null, cpu: [], lag: R.srv.flatMap((s) => s.lag.map(([t, d]) => [t, d, s.i])).sort((a, b) => a[0] - b[0]), dmax: Math.max(0, ...R.srv.map((s) => s.dmax)) };
   R.srvOpen = false;
 }
 // One Harbor/OpenEnv env server per `agprof exec --out` process: `lag` [[t, s]] the stalls of its event loop (the loop
@@ -1198,9 +1207,10 @@ const SRV_HIGH_SHARE = 0.02, SRV_HIGH_MAX = 0.5, SRV_IDLE = "event loop idle (wa
 const srvName = (s) => (R.srv.length > 1 ? `OpenEnv env server ${s.i}` : "OpenEnv env server");   // s.i: a number (prepSrv)
 const srvHigh = (s) => s.lag_s >= SRV_HIGH_SHARE * Math.max(1e-9, s.span_s) || (s.lag_max_s || 0) >= SRV_HIGH_MAX;
 // the measured lag line the slow findings carry (the builder's lag_line says the same for `agprof check`)
-function srvLagLine() {
+// html: the pointer to the lane is a button that opens the server's section
+function srvLagLine(html = true) {
   const hi = R.srv.filter(srvHigh); if (!hi.length) return "";
-  return hi.map((s) => `the OpenEnv env server${R.srv.length > 1 ? " " + s.i : ""} event loop was blocked ${fmtS(s.lag_s)} in total over ${fmtI(s.lag_n)} stalls (${pct(s.lag_s / Math.max(1e-9, s.span_s))} of its ${fmtS(s.span_s)}), max ${fmtS(s.lag_max_s)}`).join("; ") + ` (<button class="lnk srv-go" data-srv="${esc(hi[0].key)}">OpenEnv env server lane</button>)`;
+  return hi.map((s) => `the OpenEnv env server${R.srv.length > 1 ? " " + s.i : ""} event loop was blocked ${fmtS(s.lag_s)} in total over ${fmtI(s.lag_n)} stalls (${pct(s.lag_s / Math.max(1e-9, s.span_s))} of its ${fmtS(s.span_s)}), max ${fmtS(s.lag_max_s)}`).join("; ") + (html ? ` (<button class="lnk srv-go" data-srv="${esc(hi[0].key)}">OpenEnv env server lane</button>)` : " (OpenEnv env server lane)");
 }
 // stalls and loop-thread CPU of one server between a and b
 function srvIn(s, a, b) {
@@ -1226,32 +1236,45 @@ function srvNav(s) {
 function srvNavWire(p) {
   const tab = DRILL.tab, b = $(".srv-back", p); if (!b) return;
   b.onclick = () => { SRVV.cur = null; DRILL.tab = "all"; renderDrill(); };
-  $$(".srv-prev, .srv-next", p).forEach((x) => (x.onclick = () => { SRVV.cur = +x.dataset.i; DRILL.tab = R.flames?.["envsrv_" + SRVV.cur] || !tab.startsWith("cpu:") ? (tab.startsWith("cpu:") ? "cpu:envsrv_" + SRVV.cur : tab) : "loop"; renderDrill(); }));
+  // the same tab on the next server (renderDrill falls back to its first tab when that server has no CPU stacks)
+  $$(".srv-prev, .srv-next", p).forEach((x) => (x.onclick = () => { SRVV.cur = +x.dataset.i; DRILL.tab = tab.startsWith("cpu:") ? "cpu:envsrv_" + SRVV.cur : tab; renderDrill(); }));
 }
-const SRV_COLS = [["i", "server", (s) => s.i], ["trials", "sessions", (s) => s.trials], ["sandboxes", "sandboxes", (s) => s.sandboxes], ["model_calls", "model calls", (s) => s.model_calls], ["busy", "loop busy", (s) => s.stacks?.busy], ["cpu_share", "loop thread CPU", (s) => s.cpu_share], ["lag_s", "blocked, total", (s) => s.lag_s], ["lag_max_s", "longest stall", (s) => s.lag_max_s], ["lag_n", "stalls", (s) => s.lag_n]];
+const SRV_COLS = [["i", "server", (s) => s.i], ["cap", "sandbox cap", (s) => s.caps.envs], ["trials", "sessions", (s) => s.trials], ["sandboxes", "sandboxes", (s) => s.sandboxes], ["model_calls", "model calls", (s) => s.model_calls], ["busy", "loop busy", (s) => s.stacks?.busy], ["cpu_share", "loop thread CPU", (s) => s.cpu_share], ["lag_s", "blocked, total", (s) => s.lag_s], ["lag_max_s", "longest stall", (s) => s.lag_max_s], ["lag_n", "stalls", (s) => s.lag_n]];
 function srvList() {
-  const f = (SRV_COLS.find((c) => c[0] === SRVV.sort) || SRV_COLS[6])[2], d = SRVV.desc ? -1 : 1;
+  const f = (SRV_COLS.find((c) => c[0] === SRVV.sort) || SRV_COLS[7])[2], d = SRVV.desc ? -1 : 1;
   return R.srv.slice().sort((a, b) => ((f(a) ?? -1) - (f(b) ?? -1)) * d || a.i - b.i);
 }
 function paneSrvTable(p) {
-  const fmt = { i: (s) => `<b>OpenEnv env server ${s.i}</b> <span class="small mono">${esc(s.name)}</span>`, trials: (s) => fmtI(s.trials), sandboxes: (s) => fmtI(s.sandboxes), model_calls: (s) => (s.model_calls ? fmtI(s.model_calls) : "–"),
+  // the host as an index (host names stay out of bundles), with the pid; older captures have no host
+  const fmt = { i: (s) => `<b>OpenEnv env server ${s.i}</b> <span class="small mono">${s.host != null ? `host ${s.host} · pid ${fmtI(s.pid)}` : esc(s.name)}</span>`,
+    cap: (s) => (s.caps.envs != null ? fmtI(s.caps.envs) : "–") + (s.caps.starts != null ? ` <span class="faint">${fmtI(s.caps.starts)} starts</span>` : ""), trials: (s) => fmtI(s.trials), sandboxes: (s) => fmtI(s.sandboxes), model_calls: (s) => (s.model_calls ? fmtI(s.model_calls) : "–"),
     busy: (s) => (s.stacks?.busy != null ? pct(s.stacks.busy) : "–"), cpu_share: (s) => pct(s.cpu_share), lag_s: (s) => `${fmtS(s.lag_s)} <span class="faint">${pct(s.lag_s / Math.max(1e-9, s.span_s))}</span>`, lag_max_s: (s) => fmtS(s.lag_max_s ?? 0), lag_n: (s) => fmtI(s.lag_n) };
   const th = ([k, l]) => `<th class="${k === "i" ? "" : "n"}" aria-sort="${SRVV.sort === k ? (SRVV.desc ? "descending" : "ascending") : "none"}"><button class="srv-sort" data-s="${k}">${l}${SRVV.sort === k ? (SRVV.desc ? " ↓" : " ↑") : ""}</button></th>`;
-  p.innerHTML = `<p class="small">One row per env server under <code>agprof exec --out</code>: the sessions (trials) and sandboxes it ran, the model calls through its capture proxy, its event loop's busy share in its own py-spy samples, the CPU of its loop thread, and its loop's stalls (a 100 ms heartbeat woken 50 ms or more late). Click a header to sort, a row to open the server.</p>
+  p.innerHTML = `<p class="small">One row per env server under <code>agprof exec --out</code>: its host (numbered in this capture) and pid, its MAX_CONCURRENT_ENVS (and start slots when set), the sessions (trials) and sandboxes it ran, the model calls through its capture proxy, its event loop's busy share in its own py-spy samples, the CPU of its loop thread, and its loop's stalls (a 100 ms heartbeat woken 50 ms or more late). Click a header to sort, a row to open the server.</p>
   <table class="ttab srv-tab"><thead><tr>${SRV_COLS.map(th).join("")}</tr></thead><tbody>${srvList().map((s) => `<tr data-srv="${s.i}" tabindex="0">${SRV_COLS.map(([k]) => `<td class="${k === "i" ? "" : "n"}">${fmt[k](s)}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
   $$(".srv-sort", p).forEach((b) => (b.onclick = () => { if (SRVV.sort === b.dataset.s) SRVV.desc = !SRVV.desc; else { SRVV.sort = b.dataset.s; SRVV.desc = b.dataset.s !== "i"; } paneSrvTable(p); }));
   $$("tr[data-srv]", p).forEach((tr) => { tr.onclick = () => srvOpen(+tr.dataset.srv); tr.onkeydown = (e) => { if (e.key === "Enter") srvOpen(+tr.dataset.srv); }; });
 }
 function drawSrvLane(ctx, X, r, v0, v1, clipL, w) {
   const s = r.srv, c = cssv("--c-wait");
-  // stalls: a heat strip, darker the longer the loop was blocked (1 s and more is full), as the rollout worker's lane
+  // the first index whose key is >= x, in an array sorted by that key
+  const first = (a, x, key) => { let lo = 0, hi = a.length; while (lo < hi) { const m = (lo + hi) >> 1; if (key(a[m]) < x) lo = m + 1; else hi = m; } return lo; };
+  // stalls: a heat strip, darker the longer the loop was blocked (1 s and more is full), as the rollout worker's lane.
+  // Only the stalls in view (sorted by start: from v0 less the longest stall), and a stall under a pixel wide keeps only
+  // the longest one of its pixel column
   ctx.fillStyle = c;
-  for (const [t, d] of s.lag) { if (t + d < v0 || t > v1) continue; ctx.globalAlpha = clamp(d / 1, 0.06, 1); ctx.fillRect(X(t), r.y, Math.max(0.6, X(t + d) - X(t)), r.h); }
+  const col = new Float32Array(Math.ceil(w) + 1);
+  for (let k = first(s.lag, v0 - s.dmax, (x) => x[0]); k < s.lag.length && s.lag[k][0] <= v1; k++) {
+    const [t, d] = s.lag[k]; if (t + d < v0) continue;
+    const a = X(t), b = X(t + d);
+    if (b - a >= 1) { ctx.globalAlpha = clamp(d, 0.06, 1); ctx.fillRect(a, r.y, b - a, r.h); } else { const x = Math.floor(a); if (x >= 0 && x < col.length) col[x] = Math.max(col[x], d); }
+  }
+  for (let x = 0; x < col.length; x++) if (col[x]) { ctx.globalAlpha = clamp(col[x], 0.06, 1); ctx.fillRect(x, r.y, 1, r.h); }
   ctx.globalAlpha = 1;
-  // the loop thread's CPU share, a line from the bottom (0) to the top (one full core)
+  // the loop thread's CPU share, a line from the bottom (0) to the top (one full core); one sample a second, in order
   if (s.cpu.length) {
     ctx.strokeStyle = cssv("--ink"); ctx.globalAlpha = 0.7; ctx.lineWidth = 1.2; ctx.beginPath(); let on = false;
-    for (const [t0, t1, sh] of s.cpu) { if (t1 < v0 || t0 > v1) { on = false; continue; } const y = r.y + r.h - sh * (r.h - 2) - 1; if (!on) { ctx.moveTo(X(t0), y); on = true; } else ctx.lineTo(X(t0), y); ctx.lineTo(X(t1), y); }
+    for (let k = first(s.cpu, v0, (x) => x[1]); k < s.cpu.length && s.cpu[k][0] <= v1; k++) { const [t0, t1, sh] = s.cpu[k]; const y = r.y + r.h - sh * (r.h - 2) - 1; if (!on) { ctx.moveTo(X(t0), y); on = true; } else ctx.lineTo(X(t0), y); ctx.lineTo(X(t1), y); }
     ctx.stroke(); ctx.globalAlpha = 1;
   }
 }

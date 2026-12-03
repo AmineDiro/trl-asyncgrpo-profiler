@@ -16,9 +16,10 @@ const fmtS = (s) => {
   if (s < 0) return "−" + fmtS(-s);   // a time before the run's start (an env server sampled before the trainer began)
   if (s < 0.001) return (s * 1e6).toFixed(0) + " µs";
   if (s < 1) return (s * 1000).toFixed(s < 0.01 ? 1 : 0) + " ms";
-  if (s < 60) return s.toFixed(s < 10 ? 2 : 1) + " s";
-  const m = Math.floor(s / 60);
-  if (m < 60) return m + "m " + Math.round(s - m * 60) + "s";
+  if (s < 59.95) return s.toFixed(s < 9.995 ? 2 : 1) + " s";
+  // whole seconds first, so 119.7 s is "2m 0s", not "1m 60s"
+  const r = Math.round(s), m = Math.floor(r / 60);
+  if (m < 60) return m + "m " + (r - m * 60) + "s";
   return Math.floor(m / 60) + "h " + (m % 60) + "m";
 };
 const pct = (x, d = 0) => (x == null || !isFinite(x) ? "–" : (100 * x).toFixed(d) + "%");
