@@ -429,7 +429,27 @@ class Inside:
             self.stk.update({k: v for k, v in r.items() if v is not None and k not in ("k", "t")})
             if why:  # the first reason stacks went off is the one that counts
                 self.stk["why"] = why
-        parent = [owner(c.get("ppid"), c["t0"], skip=i) for i, c in enumerate(cmds)]
+        spid = self.stk.get("pid") if self.stk.get("how") == "inside" else None
+        if spid is not None:  # the inside stacks sampler's processes (its sleeps, subshells, py-spy) go into its own row, as the poller's do
+
+            def sampler(p):
+                pid, t = p.get("pid"), p["t0"] if p.get("t0") is not None else p["t1"]
+                for _ in range(32):
+                    if pid == spid:
+                        return True
+                    q = proc_at(pid, t)
+                    if q is None or q.get("ppid") in (None, pid):
+                        return False
+                    pid = q["ppid"]
+                return False
+
+            own = [p for p in procs if p.get("pid") != spid and sampler(p)]
+            me = next((p for p in procs if p.get("pid") == spid), None)
+            if me is not None:
+                me = dict(me, u=_num(me.get("u"), *(p.get("u") for p in own)), s=_num(me.get("s"), *(p.get("s") for p in own)))
+            drop = {id(p) for p in own}
+            procs = [me if me is not None and p.get("pid") == spid else p for p in procs if id(p) not in drop]
+        parent =[owner(c.get("ppid"), c["t0"], skip=i) for i, c in enumerate(cmds)]
         depth = [0] * len(cmds)
         for i in range(len(cmds)):
             d, j = 0, parent[i]

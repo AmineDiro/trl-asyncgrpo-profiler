@@ -176,6 +176,30 @@ def test_processes_beyond_64_are_folded(tmp_path):
     assert folded > 0 and "git" in [c for g, c in zip(f["sb"], f["comm"]) if g == 2]
 
 
+def test_inside_stacks_sampler_processes_go_into_its_own_row(tmp_path):
+    """On an HF sandbox py-spy runs in the box, so the poller sees the sampler, its per-process subshells, py-spy and a
+    `sleep 1` a second: they are the profiler's, not the agent's, and fold into the sampler's row like the poller's."""
+    def sampler(path):
+        recs = [json.loads(line) for line in open(path)]
+        on = next(r for r in recs if r["k"] == "sbstk" and r["sb"] == 3 and r.get("on"))
+        on["pid"] = 70
+        box = [r for r in recs if r["k"] == "iproc" and r["sb"] == 3]
+        t0, t1 = min(r["t0"] for r in box), max(r["t1"] for r in box)  # the box's own clock
+        row = lambda pid, ppid, comm, a, b, u: {"k": "iproc", "sb": 3, "pid": pid, "ppid": ppid, "comm": comm, "t0": a, "t1": b,  # noqa: E731
+                                                "t1_hi": b + 0.5, "u": u, "s": 0.0, "rss": 1 << 20}
+        recs += [row(70, 1, "sh", t0, t1, 0.1), row(71, 70, "sh", t0 + 1, t1 - 1, 0.0), row(72, 71, "py-spy", t0 + 1, t0 + 6, 0.2)]
+        recs += [row(80 + i, 70, "sleep", t0 + i, t0 + i + 1, 0.0) for i in range(5)]
+        open(path, "w").write("\n".join(json.dumps(r) for r in recs) + "\n")
+
+    base, _ = built(tmp_path / "base")
+    e, _ = built(tmp_path / "sampler", edit=sampler)
+    P = e["extra/sbprocs.json"]
+    mine = {pid: (comm, u) for g, pid, comm, u in zip(P["sb"], P["pid"], P["comm"], P["u"]) if g == 3}
+    assert mine[70] == ("sh", 0.3)  # its own row, with the CPU of what it ran
+    assert not {71, 72, 80, 81, 82, 83, 84} & set(mine) and "py-spy" not in P["folded"]["comm"]
+    assert len(P["sb"]) == len(base["extra/sbprocs.json"]["sb"]) + 1  # nothing else dropped
+
+
 def test_ext_only_capture_builds_with_the_inside(tmp_path):
     """An env server profiled on its own (no trainer, no TRL): every trial gets a rollout row, the inside views build."""
     e, manifest = built(tmp_path, ext_only=True)

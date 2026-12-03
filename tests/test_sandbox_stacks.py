@@ -108,6 +108,7 @@ def test_inside_py_spy_through_upload_and_exec(log, tmp_path, monkeypatch):
     chunks = check_chunks(log, "sb")
     on = [r for r in records(log) if r["k"] == "sbstk" and "on" in r][0]
     assert on["how"] == "inside"
+    assert isinstance(on["pid"], int) and 1 < on["pid"] < 1000  # the sampler's box pid: the builder folds its processes
     assert not list((tmp_path / "kit" / "stk").glob("c.*"))  # every chunk file was pulled and removed in the box
 
 

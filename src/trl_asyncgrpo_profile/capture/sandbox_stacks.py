@@ -20,9 +20,9 @@ it. Who runs py-spy depends on where the box is:
     await sandbox_stacks.stop(env, box)                # in the stop wrapper, before the kit's final pull
 
 Records (the env server's log): `sbstk` (`sb`, `on`, `how`: `host`, `host-nsenter`, `inside`; `why` when off, `rate`,
-`chunk_s`; again at stop with `chunks`, `samples`), `istk` per chunk (`sb`, `pid` and `anc`: box pids of the process
-and its ancestors, `t0`, `t1`, `clk`: `host` or `sb` for the box's own clock, `n` samples, `file` relative to the log's
-directory, under `stacks/`). Nothing here raises; a failure turns stacks off for that sandbox with a one-phrase `why`.
+`chunk_s`, `pid`: the inside sampler's box pid; again at stop with `chunks`, `samples`), `istk` per chunk (`sb`, `pid`
+and `anc`: box pids of the process and its ancestors, `t0`, `t1`, `clk`: `host` or `sb` for the box's own clock, `n`
+samples, `file` relative to the log's directory, under `stacks/`). Nothing here raises; a failure turns stacks off for that sandbox with a one-phrase `why`.
 
 What py-spy records: function names and file names (shortened to module paths or base names, its default) with line
 numbers. No local variables (that needs `dump --locals`), no arguments, no command lines, no environment.
@@ -446,6 +446,7 @@ class Inside:
         self.lock = asyncio.Lock()
         self.task = None
         self.done = False
+        self.pid = None  # the sampler's box pid: the builder folds its processes (sleeps, subshells, py-spy) into its row
 
     async def begin(self, binary):
         S = shlex.quote(self.S)
@@ -454,12 +455,14 @@ class Inside:
             return "could not write the sampler"
         await type(self.env).upload_file(self.env, binary, f"{self.S}/py-spy")
         cmd = (f"chmod 755 {S}/py-spy && {S}/py-spy --version >/dev/null 2>&1 || {{ echo nobin; exit 0; }}; "
-               f"setsid sh {S}/stk.sh run {self.rate} {int(round(self.chunk_s))} {MAX_PROCS} </dev/null >/dev/null 2>&1 & echo ok")  # fmt: skip
+               f"setsid sh {S}/stk.sh run {self.rate} {int(round(self.chunk_s))} {MAX_PROCS} </dev/null >/dev/null 2>&1 & echo ok $!")  # fmt: skip
         out = await _box_exec(self.env, cmd, EXEC_S, user="root")
         if "nobin" in (out.stdout or ""):
             return "py-spy does not run in the sandbox"
         if "ok" not in (out.stdout or ""):
             return "could not start the sampler"
+        m = re.search(r"^ok (\d{1,10})$", out.stdout or "", re.M)
+        self.pid = int(m.group(1)) if m else None
         self.task = contextvars.Context().run(asyncio.ensure_future, self._puller())  # belongs to no trial
         return None
 
@@ -530,7 +533,7 @@ async def start(env, box, info):
     if log is None:
         return
     rate, chunk_s = _settings()
-    how, why = None, None
+    how, why, pid = None, None, None
     try:
         binary = pyspy_binary()
         backend = _backend(env)
@@ -545,7 +548,7 @@ async def start(env, box, info):
                 run = Inside(env, box, info["d"], rate, chunk_s, log)
                 why = await asyncio.wait_for(run.begin(binary), START_S)
                 if why is None:
-                    how = "inside"
+                    how, pid = "inside", run.pid
                     _RUNS[_key(box)] = run
         else:
             how, pids = _host_mode((info or {}).get("pidns"))
@@ -565,7 +568,7 @@ async def start(env, box, info):
         how, why = None, "upload or start timed out"
     except Exception as e:  # noqa: BLE001
         how, why = None, f"start failed: {type(e).__name__}"
-    _rec("sbstk", sb=box.sb, t=time.time(), on=how is not None, how=how, why=why, rate=rate, chunk_s=chunk_s)
+    _rec("sbstk", sb=box.sb, t=time.time(), on=how is not None, how=how, why=why, rate=rate, chunk_s=chunk_s, pid=pid)
 
 
 async def stop(env, box):
