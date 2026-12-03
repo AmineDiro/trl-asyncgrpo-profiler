@@ -9,6 +9,7 @@ pulled from the rollout queue, and the logged metrics of each step (rank 0).
 
 import os
 import queue
+import sys
 import time
 
 import torch
@@ -187,27 +188,27 @@ def attach(trainer, log, cfg, status, undo):
         trainer.rollout_queue = QueueProxy(real_queue, trainer, log)
         undo.append(lambda: setattr(trainer, "rollout_queue", real_queue))
 
-    from trl.trainer import async_grpo_trainer as agt
+    agt = sys.modules.get("trl.trainer.async_grpo_trainer")  # not imported: not an AsyncGRPOTrainer, no rollout collator
+    if agt is not None:
+        collator_cls = agt.DataCollatorForRollout
+        orig_collate = collator_cls.torch_call
 
-    collator_cls = agt.DataCollatorForRollout
-    orig_collate = collator_cls.torch_call
+        def torch_call(self, examples):
+            t0 = time.time()
+            out = orig_collate(self, examples)
 
-    def torch_call(self, examples):
-        t0 = time.time()
-        out = orig_collate(self, examples)
+            def record():
+                (rows,) = examples
+                log.span(
+                    "collate", t0, time.time(), step=next_step(),
+                    samples=sum(len(r.samples) for r in rows), row_tokens=[len(r.tokens) for r in rows],
+                )  # fmt: skip
 
-        def record():
-            (rows,) = examples
-            log.span(
-                "collate", t0, time.time(), step=next_step(),
-                samples=sum(len(r.samples) for r in rows), row_tokens=[len(r.tokens) for r in rows],
-            )  # fmt: skip
+            guard(record)
+            return out
 
-        guard(record)
-        return out
-
-    collator_cls.torch_call = torch_call
-    undo.append(lambda: setattr(collator_cls, "torch_call", orig_collate))
+        collator_cls.torch_call = torch_call
+        undo.append(lambda: setattr(collator_cls, "torch_call", orig_collate))
 
     # -- compute -------------------------------------------------------------------------------------------------------
     if status["forward"] == "ok":

@@ -47,7 +47,7 @@ def _capture_meta(trainer, cfg, name, vllm_url, status, notes, meta):
     import torch
     import transformers
 
-    import trl
+    trl = sys.modules.get("trl")  # None for a plain transformers Trainer
 
     args = trainer.args
     defaults = {
@@ -56,11 +56,12 @@ def _capture_meta(trainer, cfg, name, vllm_url, status, notes, meta):
         if f.default is not dataclasses.MISSING or f.default_factory is not dataclasses.MISSING
     }
     non_default = {k: v for k, v in args.to_dict().items() if k in defaults and defaults[k] != v and k != "output_dir"}
-    versions = {"trl": os.environ.get("AGPROF_TRL_VERSION") or trl.__version__, "torch": torch.__version__,
+    versions = {"trl": os.environ.get("AGPROF_TRL_VERSION") or getattr(trl, "__version__", None), "torch": torch.__version__,
                 "cuda": torch.version.cuda, "transformers": transformers.__version__}  # fmt: skip
-    sha_file = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(trl.__file__))), "TRL_SHA")
-    if "AGPROF_TRL_VERSION" not in os.environ and os.path.exists(sha_file):
-        versions["trl"] = open(sha_file).read().strip()
+    if trl is not None:
+        sha_file = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(trl.__file__))), "TRL_SHA")
+        if "AGPROF_TRL_VERSION" not in os.environ and os.path.exists(sha_file):
+            versions["trl"] = open(sha_file).read().strip()
     try:
         from importlib.metadata import version
 
@@ -104,6 +105,7 @@ def _capture_meta(trainer, cfg, name, vllm_url, status, notes, meta):
 
 DEFAULT_TOOL_FRAMES = ["_execute_tool_calls"]
 _ENTERED = [0]  # profile() calls in this process: the second run of one script gets a run id of its own
+_ACTIVE = [0]  # profile() blocks open in this process: `agprof exec --out` does not profile a train() inside one
 
 
 def _process_id(pid):
@@ -211,9 +213,11 @@ def profile(trainer, out, *, vllm_url=None, pyspy=None, kernels=None, cuda_sync=
                 pass
         log.close()
         raise
+    _ACTIVE[0] += 1
     try:
         yield cfg
     finally:
+        _ACTIVE[0] -= 1
         for fn in reversed(undo):
             try:
                 fn()
