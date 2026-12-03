@@ -209,7 +209,7 @@ function toolOverview(p) {
   if (R.tl.anyWait) longestWaits($("#tool-waits", p), view);
   slowestRollouts(p);
 }
-function toolSbxBtn(p) { const b = $("#tool-sbx", p); if (b) b.onclick = () => sbxShow("all"); }
+function toolSbxBtn(p) { const b = $("#tool-sbx", p); if (b) b.onclick = () => { Object.assign(SBV, { at: null, lvl: null, page: 0 }); sbxShow("all"); }; }
 // Task time: every task of every rollout counted for the rollout's whole wall time (four agents in a 60 s rollout are
 // 240 task-seconds). Shares only: a sum of task-seconds over a run is not a duration anyone waited.
 function taskTimeHtml() {

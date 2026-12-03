@@ -103,7 +103,7 @@ function renderStory(S) {
 }
 // jump the map, timeline and drilldown to what a finding talks about
 function goTo(g) {
-  if (g.sbx) { sbxShow("all"); return; }
+  if (g.sbx) { Object.assign(SBV, { at: null, lvl: null, page: 0 }); sbxShow("all"); return; }   // the whole list, no filter left from before
   if (g.layer) setLayer(g.layer);
   if (g.steps) {
     const ss = R.steps.filter((s) => s.step >= g.steps[0] && s.step <= g.steps[1]);

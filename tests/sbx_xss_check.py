@@ -97,6 +97,8 @@ try:
             ("every rollout turn by turn, every turn in the side panel, with every step's hover card", """(() => { for (const r of R.sbx.ros) { if (r.id == null) continue; sbxOpen(r.id);
                 sbxTurns(); for (let q = 0; q < (SBV.blocks || []).length; q++) sbxTurnSet(q);
                 for (const b of SBV.blocks || []) for (const ln of b.lines) document.querySelector('#tip').innerHTML = ln.kind === 'own' ? sbOwnTip(ln) : sbTrackTip(ln.it); } })()"""),
+            ("every rollout's waterfall at phone width", """(() => { for (const r of R.sbx.ros) { if (r.id == null) continue; sbxOpen(r.id);
+                document.querySelector('#sbw').style.width = '380px'; sbxWaterfall(); } })()"""),
             ("the pinned rollout's strip on the sandboxes lane and its tip", """(() => { for (const r of R.sbx.ros) { if (r.id == null) continue; TOOLS.pin = { tq: r.base, t0: r.t0, t1: r.end, ro: r.id };
                 drawLanes(); for (const it of (sbTrack(r) || { seq: [] }).seq) document.querySelector('#tip').innerHTML = sandboxLaneTip((c, t, b) => t + b, (it.t0 + it.t1) / 2); } })()"""),
         ]

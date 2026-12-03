@@ -455,7 +455,7 @@ class Inside:
                 me = dict(me0, u=_num(me0.get("u"), *(p.get("u") for p in own)), s=_num(me0.get("s"), *(p.get("s") for p in own)))
             drop = {id(p) for p in own}
             procs = [me if p is me0 else p for p in procs if id(p) not in drop]
-        parent =[owner(c.get("ppid"), c["t0"], skip=i) for i, c in enumerate(cmds)]
+        parent = [owner(c.get("ppid"), c["t0"], skip=i) for i, c in enumerate(cmds)]
         depth = [0] * len(cmds)
         for i in range(len(cmds)):
             d, j = 0, parent[i]
@@ -489,8 +489,10 @@ class Inside:
                     name = max(sub, key=lambda s: (s.get("t1") or s["t0"]) - s["t0"])["name"]
             names.append(name or "?")
         # the agent: the process that started the most commands (its tool calls). The agent-run exec's own bash also
-        # sources the hook, so the whole agent run is usually one command too, one level above the tool calls.
-        tops = collections.Counter(c.get("ppid") for c in cmds)
+        # sources the hook, so the whole agent run is usually one command too, one level above the tool calls. Only
+        # commands under another command count, or the Python hook's (it runs in the agent only): a command at the top
+        # from the bash hook is a host exec's own bash, started by the box's exec server, which is never the agent.
+        tops = collections.Counter(c.get("ppid") for c, p in zip(cmds, parent) if p is not None or c.get("src") == "py")
         self.agent_pid = tops.most_common(1)[0][0] if tops else None
         ap = [p for p in by_pid.get(self.agent_pid, ())] if self.agent_pid is not None else []
         self.agent_cpu = _num(*(v for p in ap for v in (p.get("u"), p.get("s")))) if ap else None

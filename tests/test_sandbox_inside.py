@@ -322,3 +322,44 @@ def test_agent_process_without_a_last_sighting_still_holds_its_tool_calls():
     tools = [c for c in I.cmds if c["src"] == "py"]
     assert [c["name"] for c in tools] == ["uname", "ls", "wc", "cat"]
     assert all(c["parent"] == run and c["depth"] == 1 for c in tools) and I.cmds[run]["run"]
+
+
+def test_sandbox_calls_past_the_trainers_end_are_kept(tmp_path):
+    """The trainer stops after three steps (the run's end at 31.9 s) while trial 3's sandbox still runs: its rollout,
+    phases and inside records reach past that end, and so do its host calls, the agent run, verifier and stop included."""
+    raw = str(tmp_path / "cap")
+    sbx_fixture.write(raw)
+    tr = os.path.join(raw, "trainer_r0.jsonl")
+    with open(tr) as f:
+        lines = [line for line in f if json.loads(line).get("step", 0) < 3]
+    with open(tr, "w") as f:
+        f.writelines(lines)
+    path, manifest, _ = bundle.build_bundle(raw, str(tmp_path / "cap.agprof"))
+    e = entries(path)
+    S, Tl = e["extra/sandboxes.json"], e["extra/tools.json"]
+    attr = lambda j: Tl["attrs"][Tl["attr"][j] - 1] if Tl["attr"][j] else {}  # noqa: E731
+    calls = [(Tl["names"][Tl["name"][j]], Tl["t0"][j]) for j in range(len(Tl["tq"])) if attr(j).get("sb") == 3]
+    names = [n for n, _ in calls]
+    assert "exec mini-swe-agent" in names and "exec bash" in names and names[-1] == "stop"
+    assert max(t for _, t in calls) > 31.9 and calls[-1][1] < S["t_down1"][S["sb"].index(3)]
+
+
+def test_no_agent_without_an_agent_run(tmp_path):
+    """A box whose agent run was never recorded (no command holds the agent): the host's execs are its only commands, all
+    started by the box's exec server. That server is not the agent, and no command is the agent run."""
+    def no_run(path):
+        recs = [json.loads(line) for line in open(path)]
+        t0 = min(r["t0"] for r in recs if r["k"] == "icmd" and r["sb"] == 2)
+        recs = [r for r in recs if not (r["k"] == "icmd" and r["sb"] == 2)]
+        recs.append({"k": "iproc", "sb": 2, "pid": 15, "ppid": 1, "comm": "python3", "t0": t0 - 3, "t1": t0 + 9, "t1_hi": t0 + 9.5, "u": 0.5, "s": 0.1, "rss": 1 << 25})
+        recs += [{"k": "icmd", "sb": 2, "src": "sh", "pid": 900, "ppid": 15, "t0": t0 - 0.5, "t1": t0 - 0.49, "t1_hi": t0 - 0.1, "rc": None, "u": 0.0, "s": 0.0, "name": "mkdir"},
+                 {"k": "icmd", "sb": 2, "src": "sh", "pid": 901, "ppid": 15, "t0": t0, "t1": None, "noend": True, "rc": None, "u": None, "s": None, "name": "mini-swe-agent"}]  # fmt: skip
+        open(path, "w").write("\n".join(json.dumps(r) for r in recs) + "\n")
+
+    e, _ = built(tmp_path, edit=no_run)
+    C, P = e["extra/sbcmds.json"], e["extra/sbprocs.json"]
+    assert sorted(n for g, n in zip(C["sb"], C["name"]) if g == 2) == ["mini-swe-agent", "mkdir"]
+    assert not any(r for g, r in zip(C["sb"], C["run"]) if g == 2)
+    assert not any(a for g, a in zip(P["sb"], P["agent"]) if g == 2)
+    # the other boxes still find their agent: the process that started the tool calls under the agent run
+    assert [c for g, c, a in zip(P["sb"], P["comm"], P["agent"]) if g == 0 and a] == ["python3"]

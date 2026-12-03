@@ -3,13 +3,17 @@ sandboxes lane on the timeline (and that a click on it lists the rollouts alive 
 Sandboxes section: All rollouts (summary, the phase bar, every rollout as a row, the long/open/failed commands, the
 collapsed details) and One rollout (the waterfall: phases, commands, processes, exit codes, folding, zoom; the detail
 panel and its flame); every way into the section (the lane, Tools -> Slowest rollouts, Tools -> One rollout, a
-long/open/failed command) and "Show on the timeline" back out; takes screenshots in light and dark.
+long/open/failed command) and "Show on the timeline" back out; takes screenshots in light and dark. On every rollout:
+the phases and the time outside them add up to its wall and every view gives the same numbers, a recorded stop has its
+stop call, the agent run has its waterfall row and its track, and an agent process sits in the agent run's command.
+Then the pager, the keyboard, and the waterfall at phone width.
 
-    python sbx_view_check.py <shots_dir> <bundle> [--ro N] [--min-cmds N] [--calls start,stop,...]
+    python sbx_view_check.py <shots_dir> <bundle> [--ro N] [--min-cmds N] [--calls start,stop,...] [--quick]
 
 --ro: the rollout to open (default: the one with the most commands inside); --min-cmds: command rows One rollout must
 have (0 for a bundle with no inside records); --calls: names the Tools -> Calls table must list; --stacks: the rollout
-has stacks: check its flame, the flame of its `python3` tool call (a click on that command's row) and the stacks note.
+has stacks: check its flame, the flame of its `python3` tool call (a click on that command's row) and the stacks note;
+--quick: only the checks on every rollout, the pager, the keyboard and phone width (a real capture's bundle).
 """
 import argparse, os, socket, subprocess, sys, time, zlib
 from pathlib import Path
@@ -18,7 +22,7 @@ from playwright.sync_api import sync_playwright
 ap = argparse.ArgumentParser()
 ap.add_argument("shots"); ap.add_argument("bundle")
 ap.add_argument("--ro", type=int); ap.add_argument("--min-cmds", type=int, default=1); ap.add_argument("--calls", default="")
-ap.add_argument("--stacks", action="store_true")
+ap.add_argument("--stacks", action="store_true"); ap.add_argument("--quick", action="store_true")
 ap.add_argument("--cmd-frame", default="fib (solve.py", help="with --stacks: a frame every stack of the python3 tool call holds")
 ap.add_argument("--stacks-off", type=int, default=1, help="with --stacks: 1 when a sandbox's stacks went off (ptrace denied)")
 ap.add_argument("--cap", type=int, default=0, help="the MAX_CONCURRENT_ENVS the lane must draw (0: none, no dashed line)")
@@ -34,6 +38,68 @@ errors = []
 def need(ok, what):
     print(("ok   " if ok else "FAIL ") + what)
     if not ok: errors.append(what)
+
+# every rollout, from the bundle and the views' own functions; each list names up to 5 rollouts that break a rule
+EVERY = """(() => { const X = R.sbx, S = X.S, C = X.C, P = X.P, bad = {}, add = (k, id) => { if ((bad[k] ||= []).length < 5) bad[k].push(id); };
+  for (const r of X.ros) {
+    const ext = X.ext.get(r.g) || {}, run = C ? (X.all.get(r.g) || []).find((c) => C.run[c]) : null, T = sbTrack(r), segs = sbPhaseSegs(r, T);
+    // a sandbox whose stop the sandboxes table has keeps its host calls, the stop included (none cut at the trainer's end)
+    if (S.t_down1[r.i] != null && !ext.teardown) add('stop call missing', r.id);
+    // the phases and the time outside them add up to the wall; the headline's cut gives the same numbers
+    if (Math.abs(Object.values(r.ph).reduce((a, v) => a + v, 0) - r.wall) > 0.005) add('phases do not add up to the wall', r.id);
+    const by = {}; for (const s of segs) { const k = SB_GAP[s.k] && s.k !== 'wait' ? 'out' : s.k; by[k] = (by[k] || 0) + s.v; }
+    if (Object.keys(r.ph).some((k) => Math.abs((by[k] || 0) - r.ph[k]) > 1e-9)) add('headline differs from the list', r.id);
+    if (segs.some((s) => s.k === 'post') && !ext.teardown) add('"after the sandbox stopped" with no stop', r.id);
+    if (run != null && !T) add('agent run with no track', r.id);
+    // the waterfall: the agent run has its row, a phase row's wall is the list's number
+    const rows = [], walk = (xs) => { for (const x of xs) { rows.push(x); walk(x.children); } }; walk(sbRows(r));
+    if (run != null && !rows.some((x) => x.kind === 'cmd' && x.sel.c === run)) add('agent run with no waterfall row', r.id);
+    if (rows.some((x) => x.kind === 'phase' && Math.abs(x.dur - r.ph[x.ph] - (x.ph === 'start' ? r.ph.wait : 0)) > 1e-9)) add('waterfall phase differs from the list', r.id);
+    // an agent process sits in the agent run's command (never the box's exec server, with no agent run)
+    if (P) for (let p = 0; p < P.sb.length; p++) if (P.sb[p] === r.g && P.agent[p] && !(P.cmd[p] != null && C.run[P.cmd[p]])) add('agent process outside an agent run', r.id);
+  }
+  return { n: X.ros.length, bad }; })()"""
+
+def every_rollout(page):
+    res = page.evaluate(EVERY)
+    for k, ids in res["bad"].items():
+        need(False, f"{k}: rollouts {ids}")
+    need(not res["bad"], f"every rollout ({res['n']}): phases add up to the wall in every view, stops kept, agent runs drawn, agents inside their run")
+
+def pager_keys_phone(page, b):
+    # the pager: 50 a page; next page, open a rollout, back lands on its page (a list shorter than two pages is
+    # repeated in place to get one)
+    pg = page.evaluate("""(() => { const X = R.sbx, base = X.ros.slice(); let nid = 1e6;
+      while (X.ros.length <= SB_PAGE) for (const r of base) { const q = { ...r, id: nid++ }; X.ros.push(q); X.byRo.set(q.id, q); }
+      Object.assign(SBV, { sort: 'id', desc: false, lvl: null, at: null, page: 0 }); sbxShow('all', false);
+      const rows = () => [...document.querySelectorAll('#d-pane tr[data-ro]')], res = { n: X.ros.length, rows0: rows().length };
+      document.querySelector('.sbx-pg[data-p="1"]').click(); const r = rows()[3], id = +r.dataset.ro;
+      res.page1 = SBV.page; r.focus(); r.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      res.opened = [SBV.cur && SBV.cur.id, id, DRILL.tab]; document.querySelector('.sbx-back').click();
+      res.back = [SBV.page, rows().some((x) => +x.dataset.ro === id)];
+      const sb = document.querySelector('#d-pane th .sbx-sort[data-s="wall"]'); res.sortBtn = !!sb && sb.tagName === 'BUTTON'; sb.click(); res.sorted = [SBV.sort, SBV.page];
+      return res; })()""")
+    print("pager", pg)
+    need(pg["rows0"] == 50 and pg["page1"] == 1, f"All rollouts shows 50 a page ({pg['rows0']} rows of {pg['n']})")
+    need(pg["opened"][0] == pg["opened"][1] and pg["opened"][2] == "ro", f"Enter on a focused row opens its rollout ({pg['opened']})")
+    need(pg["back"] == [1, True], f"back from a rollout opened on page 2 lands on page 2, with its row ({pg['back']})")
+    need(pg["sortBtn"] and pg["sorted"] == ["wall", 0], f"sort headers are buttons; sorting goes back to the first page ({pg['sorted']})")
+    # the waterfall: a focused row takes Enter
+    kb = page.evaluate("""(() => { sbxOpen(R.sbx.ros[0].id); const g = [...document.querySelectorAll('#sbw g.wr[tabindex]')][1]; if (!g) return null;
+      g.focus(); g.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      return [SBV.sel && SBV.sel.id, +g.dataset.r, document.activeElement && document.activeElement.closest('#sbw') != null]; })()""")
+    need(kb is not None and kb[0] == kb[1] and kb[2], f"a waterfall row takes the focus and Enter selects it ({kb})")
+    page.reload(); page.wait_for_function("(window.AGPROF_SHOWN || 0) >= 1", timeout=60000)
+    # phone width: the waterfall's bars start on screen, and filters left from the lane are cleared by "Show the sandboxes"
+    ph = b.new_page(viewport={"width": 390, "height": 900}, device_scale_factor=2)
+    ph.goto(page.url); ph.wait_for_function("(window.AGPROF_SHOWN || 0) >= 1", timeout=60000); ph.wait_for_timeout(400)
+    w = ph.evaluate("""(() => { sbxOpen(R.sbx.ros[0].id); const s = document.querySelector('#sbw svg'), box = document.querySelector('#sbw');
+      return { svg: +s.getAttribute('width'), box: box.clientWidth, x0: SBV.geo.X0, scroll: document.documentElement.scrollWidth - innerWidth }; })()""")
+    need(w["svg"] <= w["box"] + 1 and w["x0"] < w["svg"] / 2, f"at 390 px the waterfall fits its box and its bars start on screen ({w})")
+    ph.locator("#sbw").screenshot(path=str(out / "waterfall-390.png"))
+    ph.close()
+    f = page.evaluate("""(() => { SBV.at = 1e9; SBV.lvl = 'x'; goTo({ sbx: true }); return [SBV.at, SBV.lvl, document.querySelectorAll('#d-pane tr[data-ro]').length > 0]; })()""")
+    need(f == [None, None, True], f"a finding's 'Show the sandboxes' clears the list's filters ({f})")
 try:
     with sync_playwright() as p:
         b = p.chromium.launch(executable_path=str(next(Path.home().glob(".cache/ms-playwright/chromium_headless_shell-1187/*/headless_shell"))))
@@ -49,6 +115,12 @@ try:
                 break
             page.wait_for_timeout(600)
             sfx = "" if scheme == "light" else "-dark"
+            if scheme == "light" and page.evaluate("!!(R.sbx && R.sbx.ros.length)"):
+                every_rollout(page)
+                if args.quick:
+                    pager_keys_phone(page, b)
+            if args.quick:
+                page.close(); break
             info = page.evaluate("""() => ({trainers: R.trainers.length, sandboxes: R.sbx ? R.sbx.S.sb.length : 0, rollouts: R.sbx ? R.sbx.ros.length : 0,
                 cmds: R.sbx && R.sbx.C ? R.sbx.C.sb.length : 0, lane: TL.rows.some((r) => r.kind === 'sandboxes'), sel: selNode, tab: DRILL.tab,
                 lede: document.querySelector('#lede').innerText.slice(0, 200)})""")
@@ -119,7 +191,8 @@ try:
             for want in ("Sandboxes", "capture level") + (("Where sandbox time goes", "All rollouts") if info["rollouts"] else ()):
                 need(want in txt, f"the Sandboxes section shows {want!r}")
             nrow = page.locator("#d-pane tr[data-ro]").count()
-            need(nrow == min(200, info["rollouts"]), f"All rollouts has one row per rollout ({nrow} of {info['rollouts']})")
+            need(nrow == min(50, info["rollouts"]), f"All rollouts has one row per rollout, 50 a page ({nrow} of {info['rollouts']})")
+            need("outside" in page.locator("#d-pane table.sbx-ro thead").inner_text(), "All rollouts has an outside column")
             if info["cmds"]:
                 need("Long, open and failed commands" in txt, "the Sandboxes section lists the long, open and failed commands")
             if info["rollouts"]:
@@ -168,7 +241,10 @@ try:
                     need(tk["nCmd"] == tk["top"], f"the track has one segment per top-level command ({tk['nCmd']} of {tk['top']})")
                 need(tk["segs"] == tk["seq"], f"every track item is drawn ({tk['segs']} of {tk['seq']})")
                 # ---- turn by turn: a row per turn on one time axis, in time order, every segment at its real start
-                tl = page.evaluate("""(() => { const T = SBV.track, G = SBV.tgx, rows = [...document.querySelectorAll('#sbtl g.tlr')];
+                tl = page.evaluate("""(() => { const T = SBV.track, rows = [...document.querySelectorAll('#sbtl g.tlr')];
+                  // the chart's axis, from its first and last rows' spans
+                  const sp = (g) => g.querySelector('rect.tspan'), a = rows[0], z = rows[rows.length - 1], xa = +sp(a).getAttribute('x'), xz = +sp(z).getAttribute('x') + +sp(z).getAttribute('width');
+                  const G = { x: (t) => xa + ((t - +a.dataset.t0) / (+z.dataset.t1 - +a.dataset.t0)) * (xz - xa) };
                   const part = (k) => { const e = document.querySelector(`#sbturns .tl-tot [data-part="${k}"]`); return e ? +e.dataset.s : null; };
                   const segs = [...document.querySelectorAll('#sbtl rect.seg')], off = segs.map((r) => Math.abs(+r.getAttribute('x') - G.x(T.seq[+r.dataset.i].t0)));
                   const inRow = rows.map((g) => [...g.querySelectorAll('rect.seg')].map((r) => T.seq[+r.dataset.i]));
@@ -182,9 +258,9 @@ try:
                 print("turns", {k: v for k, v in tl.items() if k not in ("labels",)}, tl["labels"][:4])
                 labels = tl["labels"]; turns = [l for l in labels if l.startswith("Turn ")]
                 need(turns == [f"Turn {k}" for k in range(1, tk["gen"] + 1)], f"turn by turn has a row per model call, turns 1..{tk['gen']} in order ({turns[:6]})")
-                need(labels.count("Agent start-up") <= 1 and labels.count("Agent wrap-up") <= 1 and (labels[0] in ("Agent start-up", "Turn 1")) and ("Agent wrap-up" not in labels or labels[-1] == "Agent wrap-up"), f"start-up is the first row and wrap-up the last ({labels[:2]}…{labels[-1:]})")
+                need(labels.count("Agent start-up") <= 1 and labels.count("Agent wrap-up") <= 1 and (labels[0] in ("Agent start-up", "Turn 1")) and all(w not in labels or labels[-1] == w for w in ("Agent wrap-up", "No end recorded")), f"start-up is the first row and wrap-up the last ({labels[:2]}…{labels[-1:]})")
                 need(all(a <= b + 1e-9 for a, b in zip(tl["t0"], tl["t0"][1:])) and all(a <= b + 0.05 for a, b in zip(tl["x0"], tl["x0"][1:])), "the rows are in time order and step down the axis")
-                need(tl["nSeg"] == tl["seq"] and tl["maxOff"] < 0.1, f"every step is drawn once, each at its real start on the axis ({tl['nSeg']} of {tl['seq']}, off by at most {tl['maxOff']:.3f} px)")
+                need(tl["nSeg"] == tl["seq"] and tl["maxOff"] < 0.25, f"every step is drawn once, each at its real start on the axis ({tl['nSeg']} of {tl['seq']}, off by at most {tl['maxOff']:.3f} px)")
                 need(tl["inside"] and tl["modelFirst"], "a turn's model call and commands sit inside its row, the model call first")
                 need(abs(tl["span"] - tl["win"]) < 1e-6, f"the rows cut the agent run end to end: {tl['span']:.6f} of {tl['win']:.6f}")
                 need(abs(tl["own"] - tl["totOwn"]) < 1e-6, f"the own-time segments add up to the agent's own time ({tl['own']:.6f} vs {tl['totOwn']:.6f})")

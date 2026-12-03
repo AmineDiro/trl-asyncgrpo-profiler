@@ -245,7 +245,9 @@ def build_tools(rollout, req_done, T0, END, ts):
     rollout: records of rollout.jsonl. req_done: request id -> its `req` record. ts: absolute sample times of the series.
     Returns (tools, rollouts, series, summary); tools is None when no tool record exists.
     """
-    recs = sorted((r for r in rollout if r["k"] == "tool" and r["t1"] >= T0 and r["tq"] <= END), key=lambda r: r["tq"])
+    # a sandbox's host calls are kept past END, as its rollout, its phases and its inside records are
+    recs = sorted((r for r in rollout if r["k"] == "tool" and r["t1"] >= T0 and (r["tq"] <= END or (r.get("a") or {}).get("src") == "sandbox")),
+                  key=lambda r: r["tq"])  # fmt: skip
     ro_recs = [r for r in rollout if r["k"] == "rollout" and r["t1"] >= T0 and r["t0"] <= END]
     # A limit exists only when the user declared one (set_tool_limit) or the capture found one that calls went
     # through (a semaphore's value, an executor's max_workers). Nothing is inferred from how many calls ran at once.

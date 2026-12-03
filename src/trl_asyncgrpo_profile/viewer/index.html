@@ -358,7 +358,8 @@ h1 { font-size: clamp(24px, 3vw, 34px); }
 .sbx-agent { margin: 6px 0 0; }
 .sbx-scroll { overflow-x: auto; max-width: 100%; }
 .sbx-ro { min-width: 980px; } .sbx-ro td, .sbx-ro th { padding: 4px 6px; vertical-align: middle; } .sbx-ro th.n, .sbx-ro td.n { text-align: right; font-family: var(--font-mono); white-space: nowrap; }
-.sbx-ro tbody tr { cursor: pointer; } .sbx-ro tbody tr:hover td { background: var(--soft); }
+.sbx-ro tbody tr { cursor: pointer; } .sbx-ro tbody tr:hover td { background: var(--soft); } .sbx-ro tbody tr:focus-visible { outline: 2px solid var(--fresh); outline-offset: -2px; }
+.sbx-sort { all: unset; cursor: pointer; } .sbx-sort:focus-visible { outline: 2px solid var(--fresh); outline-offset: 2px; }
 .sbx-ro td.hi { background: var(--slow-bg); } .sbx-ro tbody tr:hover td.hi { background: color-mix(in srgb, var(--slow-bg) 80%, var(--ink) 8%); }
 .sbx-ro th.axis, .sbx-ro td.pb { width: 40%; min-width: 300px; position: relative; }
 .pax { position: relative; height: 16px; font: 10.5px var(--font-mono); color: var(--muted); } .pax span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
@@ -370,8 +371,8 @@ td.pb .p50 { position: absolute; top: 2px; bottom: 2px; border-left: 1px dashed 
 .sbx-cmds { min-width: 640px; }
 .sbx-det { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 8px; } .sbx-det summary { cursor: pointer; font-weight: 600; font-size: 14px; }
 .sbx-nav { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; } .sbx-nav .grow { flex: 1; }
-.sbx-rohead { display: grid; gap: 6px; margin: 4px 0; } .sbx-rohead .pbar { height: 18px; } .sbx-rohead .pbar em { line-height: 18px; font-size: 11px; }
 .sbx-zoom { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 6px; } .sbx-zoom button { padding: 4px 10px; }
+#sbw g.wr { outline: none; } #sbw g.wr:focus-visible .rbg { stroke: var(--fresh); stroke-width: 2; }
 .wfwrap { position: relative; overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
 .wf { display: block; user-select: none; touch-action: pan-y; }
 .wf text { font: 12px var(--font-sans); fill: var(--ink); } .wf .m { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }

@@ -128,8 +128,7 @@ function drawLanes() {
     } else if (r.kind === "cause") {
       for (const [a, b, k] of R.causeSeg) { if (b < v0 || a > v1) continue; ctx.fillStyle = cssv(CAUSES[k].c); ctx.fillRect(X(a), r.y + 2, Math.max(0.6, X(b) - X(a)), r.h - 4); }
     } else if (r.kind === "trainer") drawTrainerLane(ctx, X, r, v0, v1, clipL, w);
-    else if (false) {
-    } else if (r.kind === "vllm") {
+    else if (r.kind === "vllm") {
       const arr = R.series.vllm?.[r.id.slice(5)]?.running;
       if (arr) drawArea(ctx, X, arr, r, v0, v1, stageColor("generating"));
       for (const s of R.lanes[r.id] || []) if (s.name === "paused" && s.t1 >= v0 && s.t0 <= v1) { ctx.fillStyle = stageColor("paused"); ctx.fillRect(X(s.t0), r.y, Math.max(0.8, X(s.t1) - X(s.t0)), r.h); }
