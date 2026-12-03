@@ -564,8 +564,15 @@ def _wrap_exec(env, box, meth, orig):
                     kw["env"] = _with_kit_env(kw.get("env"), extra)
         except Exception:
             _err()
-        with scope:
-            return await _timed(box, name, box.phase, orig, a, kw)
+        agent = agent_phase.get() and box.role == "env"
+        if agent:  # the processes this exec starts are the agent's: the ones stacks sample
+            sandbox_stacks.agent(env, box, True)
+        try:
+            with scope:
+                return await _timed(box, name, box.phase, orig, a, kw)
+        finally:
+            if agent:
+                sandbox_stacks.agent(env, box, False)
 
     return functools.update_wrapper(exec, orig)
 

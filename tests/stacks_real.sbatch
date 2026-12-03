@@ -1,6 +1,7 @@
 #!/bin/bash
 # Host py-spy through capture/sandbox_stacks.py on real boxes: a rootless Podman container (default runtime, crun) and
-# an Apptainer box (--fakeroot --containall --pid, as Harbor starts them), each running an agent-like Python process.
+# an Apptainer box (--fakeroot --containall --pid, as Harbor starts them), each starting an agent-like Python process 8 s
+# in, after the agent window opened (stacks sample only processes an agent-phase exec started).
 #   sbatch -p <cpu partition> -c 8 --mem=20G tests/stacks_real.sbatch
 #   RUNTIMES: which of `podman apptainer` to run (default both)
 #   SIF: an image with python3 (default: the termgrade base image); APPTAINER_ENV: script that puts apptainer on PATH
@@ -46,7 +47,7 @@ if [[ " $RUNTIMES " == *" podman "* ]]; then
 echo "=== podman $(podman --version) $(date -u +%T)"
 $POD pull -q docker.io/library/python:3.12-slim >/dev/null 2>&1 || echo "pull failed"
 $PY tests/stacks_real.py $OUT/podman --name podman \
-    --run "$POD run --rm --name agp -v $SCR/vol:/agprof docker.io/library/python:3.12-slim python3 /agprof/agent.py" \
+    --run "$POD run --rm --name agp -v $SCR/vol:/agprof docker.io/library/python:3.12-slim sh -c 'sleep 8; python3 /agprof/agent.py'" \
     --ns "$POD exec agp readlink /proc/self/ns/pid" || rc=1
 fi
 if [[ " $RUNTIMES " == *" apptainer "* ]]; then
@@ -57,8 +58,8 @@ SIF=${SIF:-/fsx/amine_dirhoussi/stable-bench-src/container-tools/images/termgrad
 cp $SIF $SCR/img.sif
 apptainer --version
 $PY tests/stacks_real.py $OUT/apptainer --name apptainer \
-    --run "apptainer exec --writable-tmpfs --fakeroot --containall --pid --no-mount home,tmp -B $SCR/vol:/agprof $SCR/img.sif python3 /agprof/agent.py" \
-    --ns "p=\$(pgrep -n -f '^[^ ]*python3 /agprof/agent.py') && nsenter -U -m -p --preserve-credentials -t \$p readlink /proc/self/ns/pid" || rc=1
+    --run "apptainer exec --writable-tmpfs --fakeroot --containall --pid --no-mount home,tmp -B $SCR/vol:/agprof $SCR/img.sif sh -c 'sleep 8; python3 /agprof/agent.py'" \
+    --ns "p=\$(pgrep -n -x -f 'sleep 8') && nsenter -U -m -p --preserve-credentials -t \$p readlink /proc/self/ns/pid" || rc=1
 fi
 echo "real rc=$rc"
 exit $rc

@@ -162,6 +162,8 @@ function sbxAll(el) {
   h += `<div class="sbx-head"><span class="small">${n} rollout${n === 1 ? "" : "s"} in ${S.sb.length} sandbox${S.sb.length === 1 ? "" : "es"} (${esc(backends)}) · rollout wall p50 <b class="mono">${fmtS(p50)}</b> · p90 <b class="mono">${fmtS(p90)}</b> · ${fmtI(nModel)} model calls${nCmd != null ? ` · ${fmtI(nCmd)} commands inside the boxes${nFail ? `, <b class="fl">${fmtI(nFail)} exit ≠ 0</b>` : ""}` : ""}</span></div>`;
   h += `<div class="chips sbx-chips"><span class="small">capture level</span>${Object.entries(lv).map(([l, c]) => `<button class="sbx-lvlb" data-l="${esc(l)}" aria-pressed="${SBV.lvl === l}">${lvlChip(l, c)}</button>`).join("")}`
     + `${alive ? `<span class="chip warn">${alive} left running at the end</span>` : ""}${lost ? `<span class="chip warn">${lost} with inside records cut or lost</span>` : ""}${opens ? `<span class="chip warn">${opens} command${opens === 1 ? "" : "s"} with no end recorded</span>` : ""}${sbxCapNote()}</div>`;
+  const stkWarn = R.meta?.summary?.sandbox?.stacks_cost?.warn;
+  if (stkWarn) h += `<p class="small sbx-cov"><span class="chip warn">stacks cost</span> ${esc(stkWarn[0].toUpperCase() + stkWarn.slice(1))}. Sample fewer sandboxes (AGPROF_SANDBOX_STACKS=N) or at a lower rate (AGPROF_SANDBOX_STACKS_RATE) when these timings matter.</p>`;
   h += sbxWhere(ros);
   // ---- all rollouts
   const list = sbxList(), pages = Math.max(1, Math.ceil(list.length / SB_PAGE));
