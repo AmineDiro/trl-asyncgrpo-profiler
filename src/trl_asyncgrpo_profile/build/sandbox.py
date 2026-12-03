@@ -198,7 +198,8 @@ class Model:
         self.limits = []
         # env servers, in file order: (file name, {"lag": [...], "lcpu": [...], "srvstk": [...], "t": stamps on the host clock})
         self.servers = [(name, {**{k: [r for r in recs if r["k"] == k] for k in ("lag", "lcpu", "srvstk")},
-                                "t": [r[k] for r in recs if r["k"] not in INNER for k in ("t", "t0", "t1") if isinstance(r.get(k), (int, float))]})
+                                "t": [r[k] for r in recs if r["k"] not in INNER for k in ("t", "t0", "t1") if isinstance(r.get(k), (int, float))],
+                                "n": collections.Counter(r["k"] for r in recs)})
                         for name, recs in files[1:] if name.startswith("envsrv-")]  # fmt: skip
         local, stops, kits = {}, [], []
         inner = collections.defaultdict(lambda: {k: [] for k in INNER})
@@ -361,8 +362,8 @@ def lag_line(servers):
     if not hi:
         return None
     one = len(servers) == 1
-    return "; ".join(f"the env server{'' if one else ' ' + str(s['i'])} event loop was blocked {s['lag_s']:.1f} s in total over {s['lag_n']} stalls "
-                     f"({s['lag_s'] / max(1e-9, s['span_s']):.0%} of its {s['span_s']:.0f} s), max {s['lag_max_s']:.2f} s" for s in hi) + " (env server lane)"
+    return "; ".join(f"the OpenEnv env server{'' if one else ' ' + str(s['i'])} event loop was blocked {s['lag_s']:.1f} s in total over {s['lag_n']} stalls "
+                     f"({s['lag_s'] / max(1e-9, s['span_s']):.0%} of its {s['span_s']:.0f} s), max {s['lag_max_s']:.2f} s" for s in hi) + " (OpenEnv env server lane)"
 
 
 def slow_phases(cols, servers=None):
@@ -430,7 +431,8 @@ def loop_flame(path):
 def build_envsrv(m, T0, END):
     """The env servers: ({"servers": [...]} for `extra/envsrv.json`, {flame key: flame}, {flame key: status}), or
     (None, {}, {}) when no env server log is in the capture. Per server: its loop's stalls `lag` [[t, s]], the loop
-    thread's CPU `cpu` [[t0, t1, share]], and the numbers the viewer and the findings quote."""
+    thread's CPU `cpu` [[t0, t1, share]], the trials (sessions), sandboxes and model calls (through its capture proxy) it
+    recorded, and the numbers the viewer and the findings quote."""
     servers, flames, status = [], {}, {}
     for i, (name, R) in enumerate(m.servers):
         lag = sorted((r["t0"], r["t1"]) for r in R["lag"] if isinstance(r.get("t0"), (int, float)) and isinstance(r.get("t1"), (int, float))
@@ -446,7 +448,7 @@ def build_envsrv(m, T0, END):
                "span_s": round(span[1] - span[0], 3) if span else 0.0, "lag_n": len(lag), "lag_s": round(sum(durs), 3),
                "lag_max_s": round(max(durs), 3) if durs else None,
                "cpu_share": round(sum(c for _, _, c in cpu) / sum(b - a for a, b, _ in cpu), 3) if cpu else None,
-               "stacks": None}  # fmt: skip
+               "trials": R["n"]["trial"], "sandboxes": R["n"]["sbx0"], "model_calls": R["n"]["preq"], "stacks": None}  # fmt: skip
         done = next((r for r in reversed(R["srvstk"]) if "t1" in r or r.get("on") is False), None)
         if done is not None and done.get("file"):
             d = os.path.join(m.raw, "ext")
@@ -1022,7 +1024,7 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
             series["start_cap"] = [m.caps["OPENENV_HARBOR_MAX_SANDBOX_STARTS"]] * len(ts)
 
     envsrv, srv_flames, srv_status = build_envsrv(m, T0, END)
-    srv_summ = [{k: s[k] for k in ("i", "span_s", "lag_n", "lag_s", "lag_max_s", "cpu_share", "stacks")} for s in (envsrv or {}).get("servers", ())]
+    srv_summ = [{k: s[k] for k in ("i", "span_s", "lag_n", "lag_s", "lag_max_s", "cpu_share", "trials", "sandboxes", "model_calls", "stacks")} for s in (envsrv or {}).get("servers", ())]
     levels = collections.Counter(cols["level"])
     n_in = [n for n in cols["n_cmd"] if n is not None]
     summ = {

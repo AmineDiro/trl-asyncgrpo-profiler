@@ -15,7 +15,9 @@ Harbor trials of mini-swe-agent, model calls through the capture proxy, tool cal
   a second at a time (40 %, 90 % from T + 12 to T + 15), and its own py-spy run (T + 20 to T + 50 at 100 Hz) with
   1,000 samples of the loop's thread, 300 of them idle in the selector, and 1,000 of a pool thread the builder drops
 
-    python tests/sbx_fixture.py OUT [--ext-only]      (--ext-only: just the env server's file, no trainer, no TRL)
+    python tests/sbx_fixture.py OUT [--ext-only] [--servers N]
+    (--ext-only: just the env server's file, no trainer, no TRL; --servers N: N - 1 more env servers, with their loop's
+    stalls and CPU only)
 """
 
 import json
@@ -236,7 +238,7 @@ def server_loop():
     return recs, text
 
 
-def write(path, ext_only=False):
+def write(path, ext_only=False, servers=1):
     """Write the capture into `path` (a new directory); return the expected facts the tests check."""
     os.makedirs(os.path.join(path, "ext"), exist_ok=True)
     srv = [{"k": "pid", "pid": 100, "ppid": 1}, {"k": "sbsrv", "t": T, "caps": {"MAX_CONCURRENT_ENVS": 4}, "stacks_every": 3}]
@@ -267,6 +269,11 @@ def write(path, ext_only=False):
     srv += sorted(pre + loop, key=lambda r: r.get("t", r.get("t0", r.get("tq", r.get("t_down1", 0)))) or 0)
     with open(os.path.join(path, "ext", "envsrv-100.jsonl"), "w") as f:
         f.write("\n".join(json.dumps(r) for r in srv) + "\n")
+    for k in range(1, servers):  # another server: 20 stalls of 0.1 s * k, its loop thread at 0.2
+        other = [{"k": "pid", "pid": 100 + k, "ppid": 1}, *({"k": "lag", "t0": T + 1 + 3 * i, "t1": T + 1.1 + 3 * i + 0.1 * (k - 1)} for i in range(20)),
+                 *({"k": "lcpu", "t0": T + i, "t1": T + i + 1, "cpu": 0.2} for i in range(60))]  # fmt: skip
+        with open(os.path.join(path, "ext", f"envsrv-{100 + k}.jsonl"), "w") as f:
+            f.write("\n".join(json.dumps(r) for r in other) + "\n")
     if ext_only:
         return {"trials": trials}
     # the rollout child: five TRL rollouts, one per trial 0-4; rollout 4 lost its result (transport failure)
@@ -298,5 +305,5 @@ def write(path, ext_only=False):
 
 
 if __name__ == "__main__":
-    write(sys.argv[1], ext_only="--ext-only" in sys.argv)
+    write(sys.argv[1], ext_only="--ext-only" in sys.argv, servers=int(sys.argv[sys.argv.index("--servers") + 1]) if "--servers" in sys.argv else 1)
     print("wrote", sys.argv[1])

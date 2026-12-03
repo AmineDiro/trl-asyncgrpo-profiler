@@ -174,8 +174,9 @@ def _start_ticks(pid):
 
 
 def _uptime():
-    """Seconds since boot, the clock of /proc/uptime and of a process's start ticks (no file read)."""
-    return time.clock_gettime(time.CLOCK_BOOTTIME)
+    """Seconds since boot as /proc/uptime gives them, truncated to 10 ms (without the file read): a process's start
+    ticks are truncated the same way, so one started right after an agent window opens is not taken for older."""
+    return int(time.clock_gettime(time.CLOCK_BOOTTIME) * 100) / 100
 
 
 NS_MAX_AGE_S = 0.5  # one walk of /proc serves every box's sampler for this long

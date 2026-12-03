@@ -165,11 +165,16 @@ function renderDrill(force) {
   } else if (id === "sandboxes" && R.sbx) {
     title = "Sandboxes"; desc = "One sandbox per rollout, started by the env server: each rollout's phases (start, agent install, agent run, verifier, stop), the commands the agent ran inside, the processes, and CPU stacks of the Python processes in sampled sandboxes.";
     sbxTabsFor(T);
-  } else if (id.startsWith("envsrv_") && R.srv.find((s) => s.key === id)) {
-    const s = R.srv.find((x) => x.key === id);
-    title = srvName(s); desc = "The Harbor/OpenEnv server that runs every sandbox: their start, commands, file copies and stop, and the proxy for the agents' model calls, on one asyncio event loop in one thread. While that loop is blocked, every sandbox call waits.";
-    T("loop", "Event loop", (p) => paneSrvLoop(p, s));
-    for (const k of flameKeys(id)) T("cpu:" + k, "CPU stacks", (p) => paneCpu(p, k));
+  } else if (id === "envsrv" && R.srv.length) {
+    // several servers: a table of them first, then one server's view with previous / next and back to the table
+    const s = R.srv.length === 1 ? R.srv[0] : R.srv[SRVV.cur] || null;
+    title = s ? srvName(s) : `OpenEnv env servers (${R.srv.length})`;
+    desc = "The Harbor/OpenEnv server that runs every sandbox: their start, commands, file copies and stop, and the proxy for the agents' model calls, on one asyncio event loop in one thread. While that loop is blocked, every sandbox call waits.";
+    if (!s) T("all", "All env servers", paneSrvTable);
+    else {
+      T("loop", "Event loop", (p) => { p.innerHTML = srvNav(s); const q = document.createElement("div"); p.appendChild(q); paneSrvLoop(q, s); srvNavWire(p); });
+      if (R.flames?.[s.key]) T("cpu:" + s.key, "CPU stacks", (p) => { p.innerHTML = srvNav(s); const q = document.createElement("div"); p.appendChild(q); paneCpu(q, s.key); srvNavWire(p); });
+    }
   } else if (id === "queue") {
     title = "Rollout queue"; desc = "Multiprocessing queue between the rollout child and trainer rank 0. Depth near zero while the trainer waits means generation is the limit.";
     T("q", "Depth and staleness", paneQueue);
@@ -180,9 +185,9 @@ function renderDrill(force) {
   $("#d-eyebrow").textContent = `drilldown · window ${fmtS(S.w0)} → ${fmtS(S.w1)}`;
   $("#d-title").textContent = title; $("#d-desc").textContent = desc;
   // component picker: the only way to change component while the system map is collapsed
-  const comps = [...R.trainers.map((t) => [t, `Trainer rank ${t.slice(9)}`]), ["rollout", "Rollout worker"], ...(R.sbx ? [["sandboxes", "Sandboxes"]] : []), ...R.srv.map((s) => [s.key, srvName(s)]), ["queue", "Rollout queue"], ...R.vllms.map((v) => [v, `vLLM ${v.slice(5)}`]), ["sync", "Weight sync"], ...(R.kernels ? [["__gpu", "GPU kernels"]] : []), ["system", "Whole system"]];
+  const comps = [...R.trainers.map((t) => [t, `Trainer rank ${t.slice(9)}`]), ["rollout", "Rollout worker"], ...(R.sbx ? [["sandboxes", "Sandboxes"]] : []), ...(R.srv.length ? [["envsrv", R.srv.length > 1 ? `OpenEnv env servers (${R.srv.length})` : "OpenEnv env server"]] : []), ["queue", "Rollout queue"], ...R.vllms.map((v) => [v, `vLLM ${v.slice(5)}`]), ["sync", "Weight sync"], ...(R.kernels ? [["__gpu", "GPU kernels"]] : []), ["system", "Whole system"]];
   $("#d-pick").innerHTML = comps.map(([k, l]) => `<button data-n="${k}" aria-pressed="${k === "__gpu" ? id === "trainer_r0" && DRILL.tab === "gpu" : k === id && !(k === "trainer_r0" && DRILL.tab === "gpu" && R.kernels)}">${l}</button>`).join("");
-  $$("#d-pick button").forEach((b) => (b.onclick = () => { if (b.dataset.n !== "__gpu") return select(b.dataset.n); select("trainer_r0"); DRILL.tab = "gpu"; renderDrill(); }));
+  $$("#d-pick button").forEach((b) => (b.onclick = () => { if (b.dataset.n === "envsrv") SRVV.cur = null; if (b.dataset.n !== "__gpu") return select(b.dataset.n); select("trainer_r0"); DRILL.tab = "gpu"; renderDrill(); }));
   if (!DRILL.tab || !tabs.find((t) => t.k === DRILL.tab)) DRILL.tab = tabs[0].k;
   $("#d-tabs").innerHTML = tabs.map((t) => `<button role="tab" data-k="${t.k}" aria-selected="${t.k === DRILL.tab}">${t.label}</button>`).join("");
   $$("#d-tabs button").forEach((b) => (b.onclick = () => { DRILL.tab = b.dataset.k; renderDrill(); }));

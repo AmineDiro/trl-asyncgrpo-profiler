@@ -14,9 +14,10 @@ Then the pager, the keyboard, and the waterfall at phone width.
 have (0 for a bundle with no inside records); --calls: names the Tools -> Calls table must list; --stacks: the rollout
 has stacks: check its flame, the flame of its `python3` tool call (a click on that command's row) and the stacks note;
 --quick: only the checks on every rollout, the pager, the keyboard and phone width (a real capture's bundle);
---envsrv N: the bundle has N env servers with loop stalls: their lanes ("env server event loop"), the hover on a stall,
-a click into the Env server section (its numbers, the longest stalls, back to the timeline), the line in Sandboxes ->
-All rollouts; --envsrv-stacks: the server sampled itself, so the section has its CPU stacks (flame, self time, idle).
+--envsrv N: the bundle has N env servers with loop stalls: their lane ("OpenEnv env server event loop"; several: one
+summary row that opens into one row per server), the hover on a stall, a click into a server's view (its numbers, the
+longest stalls, back to the timeline), with several the table of servers (sort, previous / next round, back to the
+table), the line in Sandboxes -> All rollouts; --envsrv-stacks: the first server sampled itself (flame, self time, idle).
 """
 import argparse, os, socket, subprocess, sys, time, zlib
 from pathlib import Path
@@ -107,24 +108,43 @@ def pager_keys_phone(page, b):
     f = page.evaluate("""(() => { SBV.at = 1e9; SBV.lvl = 'x'; goTo({ sbx: true }); return [SBV.at, SBV.lvl, document.querySelectorAll('#d-pane tr[data-ro]').length > 0]; })()""")
     need(f == [None, None, True], f"a finding's 'Show the sandboxes' clears the list's filters ({f})")
 def envsrv_check(page, sfx):
-    """The env server's lane, its hover and click, its drilldown section and the line in Sandboxes -> All rollouts."""
+    """The env servers' lane (one row; several servers: a summary row that opens into one row per server), its hover
+    and click, the drilldown's one OpenEnv entry (a table of servers when there are several; previous / next and back
+    to the table), each server's view, and the line in Sandboxes -> All rollouts."""
+    n = args.envsrv
     rows = page.evaluate("TL.rows.filter((r) => r.kind === 'envsrv').map((r) => r.label)")
-    want = ["env server event loop"] if args.envsrv == 1 else [f"env server {i} event loop" for i in range(args.envsrv)]
-    need(rows == want, f"the timeline has one event-loop lane per env server ({rows})")
+    want = ["OpenEnv env server event loop"] if n == 1 else [f"▸ OpenEnv env server event loop ({n} servers)"]
+    need(rows == want, f"the timeline has {'one row' if n == 1 else 'one summary row, collapsed'} for the env servers ({rows})")
+    need(page.evaluate("TL.rows.some((r) => r.label === 'TRL rollout worker event loop') || !R.series.queue?.loop_lag_s") and page.evaluate("!TL.rows.some((r) => r.label === 'event loop lag')"),
+         "the rollout worker's loop lane is named 'TRL rollout worker event loop'")
     t, d = page.evaluate("(() => { const s = R.srv[0], l = s.lag.slice().sort((a, b) => b[1] - a[1])[0]; return l; })()")
     page.evaluate(f"setView({t} - 20, {t + d} + 20, true)"); page.wait_for_timeout(400)
-    page.locator("#lanes").scroll_into_view_if_needed(); box = page.locator("#lanes").bounding_box()
-    y = page.evaluate("(() => { const r = TL.rows.find((r) => r.kind === 'envsrv'); return r.y + r.h / 2; })()")
-    x = page.evaluate(f"TL.lab + (({t + d / 2} - VIEW[0]) / (VIEW[1] - VIEW[0])) * (TL.w - TL.lab - 8)")
-    page.mouse.move(box["x"] + x, box["y"] + y); page.wait_for_timeout(300)
+
+    def at(kind_or_label):
+        page.locator("#lanes").scroll_into_view_if_needed(); box = page.locator("#lanes").bounding_box()
+        y = page.evaluate(f"(() => {{ const r = TL.rows.find((r) => r.kind === 'envsrv' && (r.label === {kind_or_label!r} || {kind_or_label!r} === '*')); return r.y + r.h / 2; }})()")
+        x = page.evaluate(f"TL.lab + (({t + d / 2} - VIEW[0]) / (VIEW[1] - VIEW[0])) * (TL.w - TL.lab - 8)")
+        return box["x"] + x, box["y"] + y
+
+    x, y = at("*")
+    page.mouse.move(x, y); page.wait_for_timeout(300)
     tip = page.locator("#tip").inner_text()
-    need(tip.split("\n")[1].startswith("blocked"), f"hovering the longest stall says how long the loop was blocked ({tip[:120]!r})")
+    need("blocked" in tip.split("\n")[1], f"hovering the longest stall says the loop was blocked ({tip[:120]!r})")
     page.locator("#tlcard").screenshot(path=str(out / f"envsrv-lane{sfx}.png"))
-    page.locator("#lanes").scroll_into_view_if_needed(); box = page.locator("#lanes").bounding_box()  # the screenshot scrolls
-    page.mouse.click(box["x"] + x, box["y"] + y); page.wait_for_timeout(600)
-    st = page.evaluate("({sel: selNode, title: document.querySelector('#d-title').innerText, tabs: [...document.querySelectorAll('#d-tabs button')].map((b) => b.innerText), pick: document.querySelector('#d-pick button[data-n=\"envsrv_0\"]')?.getAttribute('aria-pressed'), pane: document.querySelector('#d-pane').innerText, stalls: document.querySelectorAll('#d-pane .srv-at').length})")
-    need(st["sel"] == "envsrv_0" and st["title"].startswith("Env server") and st["pick"] == "true", f"a click on the lane opens the Env server section, marked in the picker ({st['sel']}, {st['title']!r})")
-    need(st["tabs"] == (["Event loop", "CPU stacks"] if args.envsrv_stacks else ["Event loop"]), f"the section's tabs ({st['tabs']})")
+    if n > 1:
+        x, y = at("*"); page.mouse.click(x, y); page.wait_for_timeout(400)
+        rows = page.evaluate("TL.rows.filter((r) => r.kind === 'envsrv').map((r) => r.label)")
+        need(rows == [f"▾ OpenEnv env server event loop ({n} servers)"] + [f"OpenEnv env server {i}" for i in range(n)], f"a click on the summary row shows one row per server ({rows})")
+        page.locator("#tlcard").screenshot(path=str(out / f"envsrv-lanes-open{sfx}.png"))
+        x, y = at("OpenEnv env server 0")
+    else:
+        x, y = at("*")
+    page.mouse.click(x, y); page.wait_for_timeout(600)
+    st = page.evaluate("({sel: selNode, cur: SRVV.cur, title: document.querySelector('#d-title').innerText, tabs: [...document.querySelectorAll('#d-tabs button')].map((b) => b.innerText), pick: [...document.querySelectorAll('#d-pick button')].filter((b) => /OpenEnv/.test(b.innerText)).map((b) => [b.innerText, b.getAttribute('aria-pressed')]), pane: document.querySelector('#d-pane').innerText, stalls: document.querySelectorAll('#d-pane .srv-at').length})")
+    pick = "OpenEnv env server" if n == 1 else f"OpenEnv env servers ({n})"
+    need(st["sel"] == "envsrv" and st["pick"] == [[pick, "true"]], f"the drilldown picker has one entry for the env servers, open ({st['pick']})")
+    need(st["title"] == ("OpenEnv env server" if n == 1 else "OpenEnv env server 0"), f"a click on a server's row opens that server's view ({st['title']!r})")
+    need(st["tabs"] == (["Event loop", "CPU stacks"] if args.envsrv_stacks else ["Event loop"]), f"the server view's tabs ({st['tabs']})")
     need("blocked" in st["pane"] and "In the window" in st["pane"] and st["stalls"] >= 1, f"Event loop gives the stalls in the whole capture and in the window, and the longest ones ({st['stalls']} listed)")
     page.locator("#drill").screenshot(path=str(out / f"envsrv-loop{sfx}.png"))
     page.locator("#d-pane .srv-at").first.click(); page.wait_for_timeout(500)
@@ -132,16 +152,34 @@ def envsrv_check(page, sfx):
     need(v[0] and v[1] < 120, f"'show on the timeline' zooms onto the longest stall ({v})")
     if args.envsrv_stacks:
         page.locator('#d-tabs button[data-k="cpu:envsrv_0"]').click(); page.wait_for_timeout(600)
-        c = page.evaluate("({canvas: !!document.querySelector('#d-pane canvas.flame'), rows: document.querySelectorAll('#d-pane .selftop tr').length - 1, text: document.querySelector('#d-pane').innerText.slice(0, 600)})")
+        c = page.evaluate("({canvas: !!document.querySelector('#d-pane canvas.flame'), rows: document.querySelectorAll('#d-pane .selftop tr').length - 1, text: document.querySelector('#d-pane').innerText.slice(0, 900)})")
         need(c["canvas"] and c["rows"] >= 1 and "event loop idle" in c["text"] and "thread only" in c["text"], f"CPU stacks: the loop thread's flame and self time, with its idle share ({c['rows']} self-time rows)")
         page.locator("#drill").screenshot(path=str(out / f"envsrv-stacks{sfx}.png"))
+    if n > 1:
+        page.locator('#d-pick button[data-n="envsrv"]').click(); page.wait_for_timeout(500)
+        tb = page.evaluate("({tab: DRILL.tab, rows: [...document.querySelectorAll('#d-pane tr[data-srv]')].map((r) => +r.dataset.srv)})")
+        need(tb["tab"] == "all" and sorted(tb["rows"]) == list(range(n)), f"the picker's entry opens the table, one row per server ({tb})")
+        page.locator("#drill").screenshot(path=str(out / f"envsrv-table{sfx}.png"))
+        page.locator('#d-pane .srv-sort[data-s="i"]').click(); page.wait_for_timeout(300)
+        order = page.evaluate("[...document.querySelectorAll('#d-pane tr[data-srv]')].map((r) => +r.dataset.srv)")
+        need(order == list(range(n)), f"a header sorts the table ({order})")
+        page.locator("#d-pane tr[data-srv]").first.click(); page.wait_for_timeout(400)
+        seen = [page.evaluate("SRVV.cur")]
+        for _ in range(n):
+            page.locator("#d-pane .srv-next").click(); page.wait_for_timeout(300); seen.append(page.evaluate("SRVV.cur"))
+        need(seen == list(range(n)) + [0], f"next › goes through every server in the table's order and round ({seen})")
+        page.locator("#d-pane .srv-prev").click(); page.wait_for_timeout(300)
+        need(page.evaluate("SRVV.cur") == n - 1, "‹ previous goes back round to the last server")
+        page.locator("#d-pane .srv-back").click(); page.wait_for_timeout(300)
+        back = page.evaluate("({cur: SRVV.cur, tab: DRILL.tab, rows: document.querySelectorAll('#d-pane tr[data-srv]').length})")
+        need(back == {"cur": None, "tab": "all", "rows": n}, f"← All env servers lands on the table ({back})")
     if page.evaluate("!!(R.sbx && R.sbx.ros.length)"):
         page.evaluate("sbxShow('all', false)"); page.wait_for_timeout(400)
         line = page.locator("#d-pane .sbx-srv").first
-        need(line.count() == 1 and "event loop" in line.inner_text() and "blocked" in line.inner_text(), "Sandboxes -> All rollouts has the env server's line")
+        need(page.locator("#d-pane .sbx-srv").count() == n and "event loop" in line.inner_text() and "blocked" in line.inner_text(), "Sandboxes -> All rollouts has a line per env server")
         line.screenshot(path=str(out / f"envsrv-sandboxes-line{sfx}.png"))
         line.locator(".srv-go").click(); page.wait_for_timeout(400)
-        need(page.evaluate("selNode") == "envsrv_0", "the line's 'open' goes to the Env server section")
+        need(page.evaluate("[selNode, SRVV.cur]") == ["envsrv", 0 if n > 1 else page.evaluate("SRVV.cur")], "the line's 'open' goes to that server's view")
         slow = page.evaluate("sbxShow('all', false), [...document.querySelectorAll('#d-pane .sbx-cov')].map((e) => e.innerText).filter((x) => x.startsWith('slow start'))")
         for s in slow:
             need(not any(w in s for w in ("apt", "pip", "Pre-bake", "usually")), f"the slow finding states measured facts only ({s[:160]!r})")

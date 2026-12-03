@@ -10,9 +10,15 @@ function tlRows() {
   if (R.trainers.length || R.series.queue) rows.push({ id: "rollout", label: "rollouts running", h: 72, kind: "rollout" });   // not for an env server profiled on its own
   if (R.tl && R.series.tools) rows.push({ id: "tools", label: R.tl.tw && R.tl.n ? "tool calls, task waits" : R.tl.tw ? "task waits" : "tool calls", h: 104, kind: "tools" });
   if (R.sbx) rows.push({ id: "sandboxes", label: "sandboxes", h: 70, kind: "sandboxes" });
-  for (const s of R.srv) rows.push({ id: s.key, label: R.srv.length > 1 ? `env server ${s.i} event loop` : "env server event loop", h: 26, kind: "envsrv", srv: s });
+  // one env server: its own row. Several: one summary row (every server's stalls drawn together), collapsed until
+  // clicked open, then one row per server; R.srvOpen keeps the choice for this run
+  if (R.srv.length === 1) rows.push({ id: R.srv[0].key, label: "OpenEnv env server event loop", h: 30, kind: "envsrv", srv: R.srv[0] });
+  else if (R.srv.length) {
+    rows.push({ id: "envsrv_all", label: `${R.srvOpen ? "▾" : "▸"} OpenEnv env server event loop (${R.srv.length} servers)`, h: 44, kind: "envsrv", srv: R.srvAll, group: true });
+    if (R.srvOpen) for (const s of R.srv) rows.push({ id: s.key, label: `OpenEnv env server ${s.i}`, h: 26, kind: "envsrv", srv: s });
+  }
   if (R.http_errors?.rows?.length) rows.push({ id: "httperr", label: "failed requests", h: 16, kind: "httperr" });
-  if (R.series.queue?.loop_lag_s?.some((v) => v > 0.05)) rows.push({ id: "looplag", label: "event loop lag", h: 26, kind: "heat", arr: R.series.queue.loop_lag_s, c: "--c-wait", max: 1 });
+  if (R.series.queue?.loop_lag_s?.some((v) => v > 0.05)) rows.push({ id: "looplag", label: "TRL rollout worker event loop", h: 30, kind: "heat", arr: R.series.queue.loop_lag_s, c: "--c-wait", max: 1 });
   if (R.series.queue?.depth) rows.push({ id: "queue", label: "queue depth", h: 40, kind: "series", arr: R.series.queue.depth, c: "--c-score" });
   const gpuRow = (g, key, lab, c, max) => R.series.gpu?.[g]?.[key] && rows.push({ id: `gpu${g}.${key}`, label: lab, h: 26, kind: "heat", arr: R.series.gpu[g][key], c, max });
   const gpus = Object.keys(R.series.gpu || {}).sort((a, b) => +a - +b);
@@ -29,6 +35,15 @@ function tlRows() {
   let y = 24;
   for (const r of rows) { r.y = y; y += r.h + 6; }
   TL.rows = rows; TL.h = y + 4;
+}
+// a lane's label in as many lines as it needs to fit `w` px (at 12 px when it takes more than one)
+function laneLabel(ctx, text, w) {
+  if (ctx.measureText(text).width <= w) return [text];
+  const font = ctx.font; ctx.font = `12px ${cssv("--font-sans")}`;
+  const out = [];
+  for (const word of text.split(" ")) { const cur = out.length ? out[out.length - 1] + " " + word : null; if (cur != null && ctx.measureText(cur).width <= w) out[out.length - 1] = cur; else out.push(word); }
+  ctx.font = font;
+  return out;
 }
 function setupCanvas(c, h) {
   const dpr = window.devicePixelRatio || 1;
@@ -117,7 +132,11 @@ function drawLanes() {
   const clipL = TL.lab;
   for (const r of TL.rows) {
     ctx.fillStyle = cssv("--muted"); ctx.font = `13px ${cssv("--font-sans")}`;
-    ctx.textBaseline = "middle"; ctx.fillText(r.label, 8, r.y + r.h / 2); ctx.textBaseline = "alphabetic";
+    ctx.textBaseline = "middle";
+    const lines = laneLabel(ctx, r.label, TL.lab - 12), fs = lines.length > 1 ? 12 : 13;
+    ctx.font = `${fs}px ${cssv("--font-sans")}`;
+    lines.forEach((l, k) => ctx.fillText(l, 8, r.y + r.h / 2 + (k - (lines.length - 1) / 2) * (fs + 2)));
+    ctx.textBaseline = "alphabetic";
     ctx.save(); ctx.beginPath(); ctx.rect(clipL, r.y, w - clipL - 8, r.h); ctx.clip();
     ctx.fillStyle = cssv("--soft"); ctx.fillRect(clipL, r.y, w - clipL - 8, r.h);
     if (r.id === "steps") {
@@ -298,7 +317,7 @@ function laneTip(hv) {
   }
   const v = r.arr?.[k];
   if (!tel || v == null) return card(cssv("--soft"), "no sample here", "");
-  const unit = r.id === "looplag" ? " s: the rollout worker's event loop was blocked this long (code that did not yield)" : r.id === "queue" ? " samples waiting for the trainer" : r.id === "acceptq" ? " connections waiting to be accepted" : r.id === "conns" ? " open connections" : /^health/.test(r.id) ? " s to answer /health" : /util$/.test(r.id) ? "% GPU utilization" : /^proc\./.test(r.id) ? "% of one core" : /mem_gb$/.test(r.id) ? " GB" : "";
+  const unit = r.id === "looplag" ? " s: the TRL rollout worker's event loop was blocked this long (code that did not yield)" : r.id === "queue" ? " samples waiting for the trainer" : r.id === "acceptq" ? " connections waiting to be accepted" : r.id === "conns" ? " open connections" : /^health/.test(r.id) ? " s to answer /health" : /util$/.test(r.id) ? "% GPU utilization" : /^proc\./.test(r.id) ? "% of one core" : /mem_gb$/.test(r.id) ? " GB" : "";
   return card(cssv(r.c), `${fmtN(v)}${unit}`, "");
 }
 // precomputed once: for every moment the trainer waits on data, what the rest of the system was doing

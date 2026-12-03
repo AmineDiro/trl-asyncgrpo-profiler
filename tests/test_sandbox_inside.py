@@ -371,8 +371,8 @@ def test_slow_start_and_install_get_a_finding(tmp_path):
     lag records the finding is the median alone; with every start call cut to 1 s, none."""
     _, manifest = built(tmp_path)
     slow = manifest["meta"]["summary"]["sandbox"]["slow"]
-    assert slow == ["Sandbox start takes 4.00 s (median); the env server event loop was blocked 4.4 s in total over 41 stalls (7% of its 60 s), "
-                    "max 1.20 s (env server lane) (docs/SANDBOX.md, Making sandboxes start fast)"]  # fmt: skip
+    assert slow == ["Sandbox start takes 4.00 s (median); the OpenEnv env server event loop was blocked 4.4 s in total over 41 stalls (7% of its 60 s), "
+                    "max 1.20 s (OpenEnv env server lane) (docs/SANDBOX.md, Making sandboxes start fast)"]  # fmt: skip
     path = str(tmp_path / "cap.agprof")
     assert f"SLOW {slow[0]}" in check_bundle(path)[1]
 
@@ -417,9 +417,21 @@ def test_env_server_loop_and_stacks(tmp_path, ext_only):
     assert stop == [500] and next(st for st in F["stacks"] if "SingularityEnvironment.stop" in st).endswith("select (selectors.py:415)")
     assert manifest["sections"]["flames"]["envsrv_0"]["rate_hz"] == 100
     assert manifest["capture"]["collectors"]["flames"]["envsrv_0"] == {"ok": True, "samples": 1000}
-    assert manifest["meta"]["summary"]["sandbox"]["envsrv"] == [{k: srv[k] for k in ("i", "span_s", "lag_n", "lag_s", "lag_max_s", "cpu_share", "stacks")}]
+    assert (srv["trials"], srv["sandboxes"], srv["model_calls"]) == (6, 6, manifest["meta"]["summary"]["sandbox"]["model_calls"])
+    assert manifest["meta"]["summary"]["sandbox"]["envsrv"] == [{k: srv[k] for k in ("i", "span_s", "lag_n", "lag_s", "lag_max_s", "cpu_share", "trials", "sandboxes", "model_calls", "stacks")}]
     notes = check_bundle(str(tmp_path / "cap.agprof"))[1]
     assert "env server 0: event loop blocked 4.4 s over 41 stalls, max 1.20 s; loop thread on CPU 42%; stacks: 1000 samples, loop busy 70%" in notes
+
+
+def test_several_env_servers_are_numbered_in_file_order(tmp_path):
+    """A second server (sbx_fixture --servers 2: its loop records only) is envsrv_1, with no sessions of its own."""
+    raw = str(tmp_path / "cap")
+    sbx_fixture.write(raw, servers=2)
+    path, manifest, _ = bundle.build_bundle(raw, str(tmp_path / "cap.agprof"))
+    S = entries(path)["extra/envsrv.json"]["servers"]
+    assert [(s["key"], s["name"], s["trials"], s["sandboxes"]) for s in S] == [("envsrv_0", "envsrv-100", 6, 6), ("envsrv_1", "envsrv-101", 0, 0)]
+    assert S[1]["lag_n"] == 20 and S[1]["stacks"] is None
+    assert len(manifest["meta"]["summary"]["sandbox"]["envsrv"]) == 2
 
 
 def test_env_server_without_stacks_says_why(tmp_path):
