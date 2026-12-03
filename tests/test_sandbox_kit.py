@@ -671,7 +671,7 @@ def test_end_to_end_scripted_agent(kit, tmp_path):
     sh_cmds = by_kind(records, "icmd", "sh")
     agent_sh = next(r for r in sh_cmds if r["name"] == "set")  # the agent exec itself, as Harbor sends it
     assert agent_sh["ppid"] == os.getpid() and agent_sh["t1_hi"] >= max(r["t1"] for r in py)
-    tools = sorted((r for r in sh_cmds if r is not agent_sh), key=lambda r: r["t0"])
+    tools = sorted((r for r in sh_cmds if r is not agent_sh), key=lambda r: (r["t0"], r["pid"]))  # bash < 5.0: 10 ms stamps
     assert [(r["name"], r["rc"]) for r in tools] == [("grep", None), ("false", None), ("sleep", None)]
     assert all(t["pid"] == p_["pid"] for t, p_ in zip(tools, py[4:7]))  # the same bash, seen by both hooks
     busy = py[3]
