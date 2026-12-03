@@ -337,6 +337,9 @@ function stateAt(t) {
   for (const r of R.reqs) if (r[0] <= t && (r[2] ?? Infinity) > t) { nAll++; if (r[3] != null) infl[r[3]] = (infl[r[3]] || 0) + 1; }
   if (R.noServer) infl = infl.map(() => nAll / R.vllms.length);
   out.inflight = infl;
+  // rollouts running: the worker's own count when it logged one (an agent in a sandbox calls vLLM through a proxy the
+  // worker never sees), else the requests it sent
+  out.rollouts = R.series.queue?.in_flight?.[k] ?? infl.reduce((a, b) => a + b, 0);
   out.gated = inSpan("rollout", "backpressure", t);
   out.depth = R.series.queue?.depth?.[k];
   return out;

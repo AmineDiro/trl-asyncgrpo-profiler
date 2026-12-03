@@ -148,6 +148,9 @@ try:
             x = page.evaluate(f"TL.lab + (({t_mid} - VIEW[0]) / (VIEW[1] - VIEW[0])) * (TL.w - TL.lab - 8)")
             page.mouse.move(box["x"] + x, box["y"] + y); page.wait_for_timeout(300)
             need("alive" in page.locator("#tip").inner_text(), "hovering the sandboxes lane says how many are alive")
+            q = page.evaluate(f"(() => {{ const a = R.series.queue?.in_flight; if (!a) return null; const k = idxAt({t_mid}); return [a[k], stateAt({t_mid}).rollouts]; }})()")
+            if q is not None and q[0] is not None:
+                need(q[0] == q[1], f"rollouts running in the hover is the worker's own count, not the requests it sent (worker {q[0]}, hover {q[1]})")
             if info["rollouts"]:
                 page.mouse.click(box["x"] + x, box["y"] + y); page.wait_for_timeout(600)
                 st = page.evaluate("({sel: selNode, tab: DRILL.tab, at: SBV.at, rows: document.querySelectorAll('#d-pane tr[data-ro]').length, tl: document.querySelector('#tlcard').offsetParent !== null})")

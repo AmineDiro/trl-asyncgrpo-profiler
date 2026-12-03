@@ -246,7 +246,7 @@ def index_row(run):
         "busy": round((by.get("forward", 0) + by.get("backward", 0) + by.get("optimizer", 0)) / dur, 4),
         "wait": round(by.get("wait_data", 0) / dur, 4), "pause_wait": round(by.get("sync_pause", 0) / dur, 4),
         "pause_max": round(max(pauses), 2) if pauses else None,
-        "stale_tok": round(stale / tok, 4) if tok else None, "tok_s": round(tok / dur),
+        "stale_tok": round(stale / tok, 4) if tok else None, "tok_s": round(tok / dur) if run["requests"] else None,  # agents in sandboxes call vLLM through a proxy the worker never sees
         "samples_min": round(sum(s.get("samples") or 0 for s in win) / dur * 60, 1),
     })  # fmt: skip
     return row

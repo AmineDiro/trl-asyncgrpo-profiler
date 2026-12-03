@@ -289,7 +289,7 @@ function laneTip(hv) {
   if (r.kind === "sandboxes") return sandboxLaneTip(card, t);
   if (r.kind === "httperr") return httpErrLaneTip(card, t);
   if (r.kind === "rollout") {
-    const st = stateAt(t), out = st.inflight.reduce((a, b) => a + b, 0), cap = slotCap(), free = Math.max(0, cap - out);
+    const st = stateAt(t), out = st.rollouts, cap = slotCap(), free = Math.max(0, cap - out);
     return st.gated ? card(stageColor("backpressure"), `${fmtN(out)} rollouts running, new ones on hold`, `Up to ${fmtN(cap)} may run at once, so ${fmtN(free)} more could start. The worker is not starting them: queued and running rollouts already cover <code>max_staleness</code> training steps. The running ones keep generating.`)
       : card(stageColor("generating"), `${fmtN(out)} of ${fmtN(cap)} rollouts running`, "The worker starts a new rollout whenever one finishes.");
   }
@@ -337,7 +337,7 @@ function readout() {
     const cs = (R.causeSeg || []).find((c) => c[0] <= t && c[1] >= t);
     if (cs) h += chip(cssv(CAUSES[cs[2]].c), `waiting because <b>${CAUSES[cs[2]].label}</b>`);
     R.vllms.forEach((v, i) => { const s = st[v]; h += chip(s.paused ? stageColor("paused") : stageColor("generating"), `vLLM ${v.slice(5)}: <b>${s.paused ? "paused" : "generating"}</b>${tel ? ` · ${fmtN(s.running ?? st.inflight[i])} running` : ""}`); });
-    const out = st.inflight.reduce((a, b) => a + b, 0), cap = slotCap();
+    const out = st.rollouts, cap = slotCap();
     h += chip(stageColor("generating"), `<b>${fmtN(out)}</b> of ${fmtN(cap)} rollouts running`);
     h += chip(st.gated ? stageColor("backpressure") : cssv("--c-score"), st.gated ? `new rollouts <b>on hold</b> (${fmtN(Math.max(0, cap - out))} more could run)` : `new rollouts <b>starting</b>`);
     if (tel) {

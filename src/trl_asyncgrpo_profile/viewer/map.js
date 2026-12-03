@@ -315,7 +315,7 @@ function drawReplay(t) {
   if (allPaused) for (const id of ["req", "ret"]) MAP.edges[id]?.g.classList.add("halt");
   const apiP = R.procIds.filter((p) => /^vllm_api_/.test(p));
   now("api", pausing ? "/pause queued" : tel && apiP.length ? apiP.map((p) => fmtN(R.series.proc[p].cpu_pct?.[k])).join(" / ") + "% CPU" : "serving", pausing ? cssv("--heat3") : "");
-  now("rollout", `${fmtN(st.inflight.reduce((a, b) => a + b, 0))} generating${st.gated ? " · new ones on hold" : ""}`, st.gated ? stageColor("backpressure") : "");
+  now("rollout", `${fmtN(st.rollouts)} generating${st.gated ? " · new ones on hold" : ""}`, st.gated ? stageColor("backpressure") : "");
   if (tel && st.depth != null) { now("queue", `${fmtN(st.depth)} queued`); MAP.nodes.queue.g.style.setProperty("--fill", clamp(st.depth / MAP.depthMax, 0, 1) * 100 + "%"); }
   if (pausing) MAP.edges.ctl?.g.classList.add("live");
   if (xfer) MAP.edges.nccl?.g.classList.add("live");
