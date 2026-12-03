@@ -1,8 +1,9 @@
 """Open a bundle with sandboxes in the real viewer (headless Chromium) and fail on any console error. Checks the
-sandboxes lane on the timeline (and that a click on it lists the rollouts alive there), the Sandboxes tab (summary, the
-phase bar, every rollout as a row, the long/open/failed commands, the collapsed details) and One rollout (the
-waterfall: phases, commands, processes, exit codes, folding, zoom; the detail panel and its flame); takes screenshots
-in light and dark.
+sandboxes lane on the timeline (and that a click on it lists the rollouts alive there in the drilldown), the drilldown's
+Sandboxes section: All rollouts (summary, the phase bar, every rollout as a row, the long/open/failed commands, the
+collapsed details) and One rollout (the waterfall: phases, commands, processes, exit codes, folding, zoom; the detail
+panel and its flame); every way into the section (the lane, Tools -> Slowest rollouts, Tools -> One rollout, a
+long/open/failed command) and "Show on the timeline" back out; takes screenshots in light and dark.
 
     python sbx_view_check.py <shots_dir> <bundle> [--ro N] [--min-cmds N] [--calls start,stop,...]
 
@@ -49,13 +50,15 @@ try:
             page.wait_for_timeout(600)
             sfx = "" if scheme == "light" else "-dark"
             info = page.evaluate("""() => ({trainers: R.trainers.length, sandboxes: R.sbx ? R.sbx.S.sb.length : 0, rollouts: R.sbx ? R.sbx.ros.length : 0,
-                cmds: R.sbx && R.sbx.C ? R.sbx.C.sb.length : 0, lane: TL.rows.some((r) => r.kind === 'sandboxes'), top: SBV.top,
+                cmds: R.sbx && R.sbx.C ? R.sbx.C.sb.length : 0, lane: TL.rows.some((r) => r.kind === 'sandboxes'), sel: selNode, tab: DRILL.tab,
                 lede: document.querySelector('#lede').innerText.slice(0, 200)})""")
             print(scheme, info)
-            need(page.locator("#toptabs").is_visible(), "the page has the top-level tabs")
-            need(info["top"] == ("run" if info["trainers"] else "sbx"), f"the Sandboxes tab opens first only without a trainer (open: {info['top']})")
-            # ---- the run tab: the timeline's sandboxes lane
-            page.click('#toptabs button[data-v="run"]'); page.wait_for_timeout(500)
+            need(page.locator("#toptabs").count() == 0 and page.locator("#sbxcard").count() == 0, "no top-level Sandboxes tab or card: the sandboxes are a drilldown section")
+            need(page.locator('#d-pick button[data-n="sandboxes"]').count() == 1, "the drilldown's component picker has Sandboxes")
+            want = ("trainer_r0", None) if info["trainers"] else ("sandboxes", "all")
+            need((info["sel"], info["tab"] if not info["trainers"] else None) == want, f"the drilldown opens on the trainer, or on Sandboxes without a trainer (open: {info['sel']} {info['tab']})")
+            need(page.locator("#tlcard").is_visible() and page.locator("#drill").is_visible(), "the timeline and the drilldown show together")
+            # ---- the timeline's sandboxes lane
             need(info["sandboxes"] > 0 and info["lane"], "the timeline has a sandboxes lane")
             cap = page.evaluate("sbCap().envs || 0")
             need(cap == args.cap, f"the sandboxes lane draws a cap only when one was set (expected {args.cap or 'none'}, drawn {cap or 'none'})")
@@ -71,11 +74,11 @@ try:
             need("alive" in page.locator("#tip").inner_text(), "hovering the sandboxes lane says how many are alive")
             if info["rollouts"]:
                 page.mouse.click(box["x"] + x, box["y"] + y); page.wait_for_timeout(600)
-                st = page.evaluate("({top: SBV.top, at: SBV.at, rows: document.querySelectorAll('#sbxcard tr[data-ro]').length})")
-                need(st["top"] == "sbx" and st["at"] is not None and st["rows"] >= 1, f"a click on the sandboxes lane lists the rollouts alive there ({st})")
+                st = page.evaluate("({sel: selNode, tab: DRILL.tab, at: SBV.at, rows: document.querySelectorAll('#d-pane tr[data-ro]').length, tl: document.querySelector('#tlcard').offsetParent !== null})")
+                need(st["sel"] == "sandboxes" and st["tab"] == "all" and st["at"] is not None and st["rows"] >= 1 and st["tl"], f"a click on the sandboxes lane lists the rollouts alive there in the drilldown, timeline still shown ({st})")
+                need(page.evaluate("document.querySelector('#d-pick button[data-n=\"sandboxes\"]').getAttribute('aria-pressed')") == "true", "the picker marks Sandboxes as the open section")
                 page.evaluate("SBV.at = null")
-            # ---- Tools: a pointer to the Sandboxes tab, no sandbox blocks of its own
-            page.click('#toptabs button[data-v="run"]'); page.wait_for_timeout(300)
+            # ---- Tools: a pointer to the Sandboxes section, no sandbox blocks of its own
             page.evaluate("select('rollout')"); page.wait_for_timeout(300)
             tabs = page.locator("#d-tabs button")
             idx = [i for i in range(tabs.count()) if tabs.nth(i).inner_text().strip() == "Tools"]
@@ -84,7 +87,23 @@ try:
             tabs.nth(idx[0]).click(); page.wait_for_timeout(400)
             page.click('#tool-sub button[data-k="overview"]'); page.wait_for_timeout(600)
             pane = page.locator("#tool-pane").inner_text()
-            need("Sandboxes" in pane and "Becoming ready" not in pane, "Tools -> Overview points to the Sandboxes tab instead of repeating it")
+            need("Sandboxes" in pane and "Becoming ready" not in pane, "Tools -> Overview points to the Sandboxes section instead of repeating it")
+            if info["rollouts"]:
+                slow = page.locator("#tool-slow .trow")
+                if slow.count():
+                    rid = int(slow.first.get_attribute("data-ro")); slow.first.click(); page.wait_for_timeout(500)
+                    st = page.evaluate("({sel: selNode, tab: DRILL.tab, cur: SBV.cur && SBV.cur.id, svg: !!document.querySelector('#d-pane #sbw svg')})")
+                    need(st == {"sel": "sandboxes", "tab": "ro", "cur": rid, "svg": True}, f"Tools -> Slowest rollouts opens the rollout in the drilldown's Sandboxes section ({st})")
+                else:
+                    need(False, "Tools -> Overview lists the slowest rollouts")
+                page.evaluate("select('rollout'); DRILL.tab = 'tools'; renderDrill(); TOOLS.sub = 'rollout'; TOOLS.ro = R.sbx.ros[R.sbx.ros.length - 1].id; renderDrill(true)"); page.wait_for_timeout(500)
+                btn = page.locator("#ro-sbx")
+                need(btn.count() == 1, "Tools -> One rollout of a sandbox rollout offers to open it in Sandboxes")
+                if btn.count():
+                    btn.click(); page.wait_for_timeout(500)
+                    st = page.evaluate("({sel: selNode, tab: DRILL.tab, cur: SBV.cur && SBV.cur.id, last: R.sbx.ros[R.sbx.ros.length - 1].id})")
+                    need(st["sel"] == "sandboxes" and st["tab"] == "ro" and st["cur"] == st["last"], f"Tools -> One rollout lands in the drilldown's One rollout ({st})")
+                page.evaluate("select('rollout'); DRILL.tab = 'tools'; renderDrill(); TOOLS.sub = 'overview'; renderDrill(true)"); page.wait_for_timeout(300)
             need(page.locator("#tool-pane details").count() >= 1, "Tools -> Overview folds the percentage breakdowns away on a sandbox run")
             if args.calls:
                 page.click('#tool-sub button[data-k="calls"]'); page.wait_for_timeout(500)
@@ -92,29 +111,37 @@ try:
                 text = " ".join(page.locator("#tool-pane tbody tr").all_inner_texts())
                 for want in args.calls.split(","):
                     need(want in text, f"Calls table lists {want!r}")
-            # ---- the Sandboxes tab
-            page.click('#toptabs button[data-v="sbx"]'); page.wait_for_timeout(500)
-            page.evaluate("SBV.sub = 'all'; SBV.lvl = null; SBV.at = null; sbxRender()"); page.wait_for_timeout(300)
-            card = page.locator("#sbxcard"); txt = card.inner_text()
+            # ---- the drilldown's Sandboxes section, All rollouts
+            page.click('#d-pick button[data-n="sandboxes"]'); page.wait_for_timeout(500)
+            page.evaluate("SBV.lvl = null; SBV.at = null; sbxShow('all', false)"); page.wait_for_timeout(300)
+            card = page.locator("#drill"); txt = card.inner_text()
+            need(page.locator("#d-title").inner_text() == "Sandboxes" and [t.strip() for t in page.locator("#d-tabs button").all_inner_texts()][:1] == ["All rollouts"], "the section has the drilldown's title and tabs")
             for want in ("Sandboxes", "capture level") + (("Where sandbox time goes", "All rollouts") if info["rollouts"] else ()):
-                need(want in txt, f"the Sandboxes tab shows {want!r}")
-            nrow = page.locator("#sbxcard tr[data-ro]").count()
+                need(want in txt, f"the Sandboxes section shows {want!r}")
+            nrow = page.locator("#d-pane tr[data-ro]").count()
             need(nrow == min(200, info["rollouts"]), f"All rollouts has one row per rollout ({nrow} of {info['rollouts']})")
             if info["cmds"]:
-                need("Long, open and failed commands" in txt, "the Sandboxes tab lists the long, open and failed commands")
+                need("Long, open and failed commands" in txt, "the Sandboxes section lists the long, open and failed commands")
             if info["rollouts"]:
-                page.click("#sbxcard details.sbx-det summary"); page.wait_for_timeout(200)
-                det = page.locator("#sbxcard details.sbx-det").inner_text()
+                page.click("#d-pane details.sbx-det summary"); page.wait_for_timeout(200)
+                det = page.locator("#d-pane details.sbx-det").inner_text()
                 for want in ("Becoming ready", "Host calls into the sandboxes") + (("Programs",) if info["cmds"] else ()):
                     need(want in det, f"the collapsed details hold {want!r}")
-                page.click("#sbxcard details.sbx-det summary"); page.wait_for_timeout(200)
-            need(page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1"), "the Sandboxes tab does not scroll sideways")
+                page.click("#d-pane details.sbx-det summary"); page.wait_for_timeout(200)
+            need(page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1"), "the Sandboxes section does not scroll sideways")
             card.screenshot(path=str(out / f"sandboxes{sfx}.png"))
+            # a long/open/failed command's row opens its rollout with the command selected
+            crow = page.locator("#d-pane .sbx-cmds tr[data-c]")
+            if info["cmds"] and crow.count():
+                c, r = int(crow.first.get_attribute("data-c")), int(crow.first.get_attribute("data-r")); crow.first.click(); page.wait_for_timeout(500)
+                st = page.evaluate("({sel: selNode, tab: DRILL.tab, cur: SBV.cur && SBV.cur.id, c: SBV.sel && SBV.sel.sel && SBV.sel.sel.c})")
+                need(st == {"sel": "sandboxes", "tab": "ro", "cur": r, "c": c}, f"a long/open/failed command opens its rollout in the drilldown with the command selected ({st})")
+                page.evaluate("sbxShow('all', false)"); page.wait_for_timeout(300)
             if not info["rollouts"]: page.close(); continue
             # ---- One rollout: the one asked for, else the one with the most commands inside
             ro = args.ro if args.ro is not None else page.evaluate("""() => { const C = R.sbx.C; if (!C) return R.sbx.ros[0].id;
                 const n = new Map(); C.ro.forEach((r) => n.set(r, (n.get(r) || 0) + 1)); return [...n.entries()].sort((a, b) => b[1] - a[1])[0][0]; }""")
-            page.locator(f'#sbxcard tr[data-ro="{ro}"]').click(); page.wait_for_timeout(600)
+            page.locator(f'#d-pane tr[data-ro="{ro}"]').click(); page.wait_for_timeout(600)
             rows = page.evaluate("""(() => { const a = SBV.allRows; return {id: SBV.cur && SBV.cur.id, svg: !!document.querySelector('#sbw svg'), life: a.filter((x) => x.kind === 'life').length,
                 phase: a.filter((x) => x.kind === 'phase').length, cmd: a.filter((x) => x.kind === 'cmd').length, proc: a.filter((x) => x.kind === 'proc').length,
                 failed: a.filter((x) => x.kind === 'cmd' && x.fail).length, model: a.filter((x) => x.kind === 'model').length, state: a.filter((x) => x.kind === 'state').length,
@@ -129,7 +156,8 @@ try:
                 need(any(t.startswith("exit ") for t in page.evaluate("[...document.querySelectorAll('#sbw svg text')].map((t) => t.textContent)")), "a failed command shows its exit code in the status column")
             ticks = page.evaluate("[...document.querySelectorAll('#sbw svg text')].map((t) => t.textContent)")
             need(any(t.startswith("+") and t.endswith(" s") for t in ticks), "the waterfall's axis is in +N s from the rollout's start")
-            page.evaluate("document.querySelector('#sbxcard').scrollIntoView({block:'start'})"); page.wait_for_timeout(200)
+            need(page.evaluate("selNode === 'sandboxes' && DRILL.tab === 'ro'"), "a rollout row opens One rollout in the drilldown")
+            page.evaluate("document.querySelector('#drill').scrollIntoView({block:'start'})"); page.wait_for_timeout(200)
             page.locator("#sbw").screenshot(path=str(out / f"waterfall{sfx}.png"))
             # hover a command (a failed one if any) and keep the hover card in the shot
             if rows["cmd"]:
@@ -187,6 +215,11 @@ try:
                         const js = (R.sbx.stk.get(SBV.cur.g) || []).filter((j) => K.cmd[j] != null && set.has(K.cmd[j])); return js.map((j) => K.stacks[K.stack[j]].map((f) => K.frames[f]).join(';')); })()""")
                     need(rows_ok and all(args.cmd_frame in x for x in rows_ok), f"the python3 command's flame holds the tool's frames only ({len(rows_ok)} rows)")
                     d.screenshot(path=str(out / f"stacks-command{sfx}.png"))
+            # "Show on the timeline": back to the timeline, the rollout pinned and in view, the drilldown left as it is
+            page.locator("#d-pane .sbx-tl").click(); page.wait_for_timeout(800)
+            st = page.evaluate("({pin: TOOLS.pin && TOOLS.pin.t0, t0: SBV.cur.t0, inView: VIEW[0] <= SBV.cur.t0 && SBV.cur.t1 <= VIEW[1] + 1e-6, top: document.querySelector('#tlcard').getBoundingClientRect().top, sel: selNode, tab: DRILL.tab, svg: !!document.querySelector('#d-pane #sbw svg')})")
+            need(st["pin"] == st["t0"] and st["inView"] and abs(st["top"]) < 5 and st["sel"] == "sandboxes" and st["tab"] == "ro" and st["svg"], f"Show on the timeline scrolls to the timeline with the rollout pinned, the drilldown kept ({st})")
+            page.locator("#tlcard").screenshot(path=str(out / f"timeline-rollout{sfx}.png"))
             if scheme == "light":  # a rollout on a sandbox with an aligned clock, and one with durations only
                 for clk in ("sb", "dur"):
                     other = page.evaluate(f"(() => {{ const S = R.sbx.S, i = S.clk.findIndex((c, i) => c === '{clk}' && R.sbx.byRo.has(S.ro[i]) && S.n_cmd[i]); return i < 0 ? null : S.ro[i]; }})()")

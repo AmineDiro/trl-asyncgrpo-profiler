@@ -80,9 +80,9 @@ try:
         page.wait_for_timeout(600)
         seen = lambda: page.evaluate("document.querySelectorAll('[data-xss]').length + (window.__xss || 0)")  # noqa: E731
         steps = [
-            ("the run tab and the run index", "sbxTop('run')"),
+            ("the run, its timeline and the run index", "select(R.trainers[0] || 'rollout')"),
             ("the Tools tab", "select('rollout'); DRILL.tab = 'tools'; renderDrill()"),
-            ("the Sandboxes tab", "sbxTop('sbx'); document.querySelectorAll('#sbxcard details').forEach((d) => (d.open = true))"),
+            ("the drilldown's Sandboxes section", "sbxShow('all'); document.querySelectorAll('#d-pane details').forEach((d) => (d.open = true))"),
             ("the lane tip", "document.querySelector('#tip').innerHTML = sandboxLaneTip((c, t, b) => t + b, R.sbx.ros[0]?.t0 ?? 1)"),
             ("every rollout, every row's detail and tip", """(() => { for (const r of R.sbx.ros) { if (r.id == null) continue; sbxOpen(r.id);
                 for (const row of SBV.allRows) { if (!row.sel) continue; SBV.sel = row; sbxWaterfall(); sbxDetail();

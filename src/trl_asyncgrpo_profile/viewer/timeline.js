@@ -39,7 +39,6 @@ function setupCanvas(c, h) {
   return [ctx, w, h];
 }
 function drawOverview() {
-  if (document.body.classList.contains("v-sbx")) return;   // the Sandboxes tab is open: the timeline is hidden, it is drawn when its tab opens
   const c = $("#overview");
   const [ctx, w, h] = setupCanvas(c, 76);
   const x = (t) => TL.lab + (t / R.T) * (w - TL.lab - 8);
@@ -103,7 +102,6 @@ function stepPartsText(s) {
 }
 function niceStep(x) { const p = Math.pow(10, Math.floor(Math.log10(x))); const m = x / p; return (m < 1.5 ? 1 : m < 3.5 ? 2 : m < 7.5 ? 5 : 10) * p; }
 function drawLanes() {
-  if (document.body.classList.contains("v-sbx")) return;   // the Sandboxes tab is open: the timeline is hidden, it is drawn when its tab opens
   tlRows();
   const c = $("#lanes");
   const [ctx, w, h] = setupCanvas(c, TL.h);

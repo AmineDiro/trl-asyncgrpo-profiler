@@ -156,9 +156,9 @@ function toolOverview(p) {
   // task-seconds of the rollouts in the window: their wall time times the tasks a rollout runs (1 unless it runs several)
   const tpr = R.tl.tw?.tasks && R.rollouts?.t0?.length ? Math.max(1, R.tl.tw.tasks / R.rollouts.t0.length) : 1, taskS = sh ? sh.wall * tpr : 0;
   let h = "";
-  // on a sandbox run every rollout second is a sandbox call: these shares say little there, the Sandboxes tab says it in seconds by phase
+  // on a sandbox run every rollout second is a sandbox call: these shares say little there, the drilldown's Sandboxes section says it in seconds by phase
   const fold = [];
-  if (R.sbx) h += `<p class="small" style="margin:6px 0">This run has sandboxes: their rollouts, phases, commands and stacks are in the <b>Sandboxes</b> tab. <button id="tool-sbx">Open Sandboxes</button></p>`;
+  if (R.sbx) h += `<p class="small" style="margin:6px 0">This run has sandboxes: their rollouts, phases, commands and stacks are in the drilldown's <b>Sandboxes</b> section. <button id="tool-sbx">Open Sandboxes</button></p>`;
   const at0 = h.length;
   if (sh) {
     const seg = [["generating (waiting for vLLM)", sh.gen, stageColor("generating"), false], [R.tl.limit ? "calls waiting for a slot" : "calls waiting", sh.wait, cssv("--c-wait"), true], ["calls running", sh.run, cssv("--c-score"), false], ["other (prompting, parsing, queueing)", sh.other, cssv("--c-other"), false]];
@@ -180,7 +180,7 @@ function toolOverview(p) {
       <div class="legend" style="border:0;padding:4px 0 0">${ph.map(([l, v, c]) => `<span><i style="background:${c}"></i>${l} <b>${pct(v, 1)}</b></span>`).join("")}</div>`;
     if (R.sbx) { fold.push(h.slice(at)); h = h.slice(0, at); }
   }
-  if (fold.length) h += `<details style="margin-top:8px"><summary class="small" style="cursor:pointer">Rollout time as shares of tool calls and generation (the tool-call view; on a sandbox run the Sandboxes tab splits it by phase)</summary>${fold.join("")}</details>`;
+  if (fold.length) h += `<details style="margin-top:8px"><summary class="small" style="cursor:pointer">Rollout time as shares of tool calls and generation (the tool-call view; on a sandbox run the Sandboxes section splits it by phase)</summary>${fold.join("")}</details>`;
   if (R.waits?.groups?.length) {
     h += `<h4 class="th">Waits on locks, semaphores and queues <span class="small">inside rollouts, 5 ms or longer, whole run: ${fmtN(R.waits.count)} waits, ${fmtS(R.waits.total_s)} in total</span></h4><table class="ttab"><thead><tr><th>Waited on</th><th>Created at</th><th>Permits</th><th>Waits</th><th>Total</th><th>p50</th><th>p90</th><th>Longest</th><th>Most waiters</th></tr></thead><tbody>${R.waits.groups.slice(0, 8).map((g) => `<tr><td>asyncio.${esc(g.what)}</td><td class="mono">${esc(String(g.site))}</td><td>${g.permits ?? "–"}</td><td>${fmtN(g.count)}</td><td class="mono">${fmtS(g.total_s)}</td><td class="mono">${fmtS(g.p50_s)}</td><td class="mono">${fmtS(g.p90_s)}</td><td class="mono">${fmtS(g.max_s)}</td><td>${fmtI(g.max_waiters)}</td></tr>`).join("")}</tbody></table>`;
   }
@@ -209,7 +209,7 @@ function toolOverview(p) {
   if (R.tl.anyWait) longestWaits($("#tool-waits", p), view);
   slowestRollouts(p);
 }
-function toolSbxBtn(p) { const b = $("#tool-sbx", p); if (b) b.onclick = () => { SBV.sub = "all"; sbxTop("sbx"); $("#sbxcard").scrollIntoView({ block: "start" }); }; }
+function toolSbxBtn(p) { const b = $("#tool-sbx", p); if (b) b.onclick = () => sbxShow("all"); }
 // Task time: every task of every rollout counted for the rollout's whole wall time (four agents in a 60 s rollout are
 // 240 task-seconds). Shares only: a sum of task-seconds over a run is not a duration anyone waited.
 function taskTimeHtml() {
@@ -380,7 +380,7 @@ function toolRollout(p) {
   const go = (id) => { if (Ro.id.includes(id)) { TOOLS.ro = id; toolRollout(p); } };
   const wirePick = () => { $("#ro-id", p).onchange = (e2) => go(+e2.target.value); $("#ro-prev", p).onclick = () => go(Ro.id[Math.max(0, k - 1)]); $("#ro-next", p).onclick = () => go(Ro.id[Math.min(Ro.id.length - 1, k + 1)]); };
   if (R.sbx?.byRo.has(Ro.id[k])) {
-    p.innerHTML = `${pick}<button id="ro-sbx">Open rollout ${Ro.id[k]} in Sandboxes</button></div><p class="small">Rollout ${Ro.id[k]} ran in a sandbox: its phases, model calls, commands and stacks are drawn on one axis in the Sandboxes tab.</p>`;
+    p.innerHTML = `${pick}<button id="ro-sbx">Open rollout ${Ro.id[k]} in Sandboxes</button></div><p class="small">Rollout ${Ro.id[k]} ran in a sandbox: its phases, model calls, commands and stacks are drawn on one axis in the drilldown's Sandboxes section.</p>`;
     wirePick(); $("#ro-sbx", p).onclick = () => sbxOpen(Ro.id[k]);
     return;
   }

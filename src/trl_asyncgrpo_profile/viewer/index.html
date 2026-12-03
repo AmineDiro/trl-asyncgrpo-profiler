@@ -333,18 +333,14 @@ h1 { font-size: clamp(24px, 3vw, 34px); }
 #rank button { font-size: 12.5px; padding: 4px 9px; }
 @media (max-width: 1150px) { .stage { grid-template-columns: minmax(0, 1fr); } .story-scroll { position: static; } }
 
-/* sandboxes: top-level tab, the rollouts list, one rollout's waterfall, the detail panel */
-#toptabs { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 0 8px; }
-#toptabs button { font-size: 14px; font-weight: 600; padding: 10px 14px; }
-body.v-sbx #budcard, body.v-sbx #stage, body.v-sbx #tlcard, body.v-sbx #drill, body.v-sbx #aboutcard { display: none !important; }
-body:not(.v-sbx) #sbxcard { display: none !important; }
-.sbx { gap: 6px; grid-template-columns: minmax(0, 1fr); } .sbx > * { min-width: 0; }
+/* sandboxes, a drilldown section: the rollouts list, one rollout's waterfall, the detail panel */
+.sbx { display: grid; gap: 6px; grid-template-columns: minmax(0, 1fr); } .sbx > * { min-width: 0; }
 .sbx .fl, .sbx b.fl { color: var(--fail); }
 .sbx .faint { color: var(--muted); opacity: .75; }
 .sbx .nowrap, .nowrap { white-space: nowrap; }
 .sbx-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; }
-.sbx-head h2 { margin: 0; font-size: 20px; font-weight: 600; }
-.sbx-h { margin: 14px 0 4px; font-size: 15px; } .sbx-h .small { font-weight: 400; margin-left: 6px; }
+.sbx-head h3 { margin: 0; font-size: 15px; font-weight: 600; } .sbx-head h3 .mono { font-weight: 500; }
+.sbx-h { margin: 14px 0 4px; font-size: 14px; font-weight: 600; } .sbx-h .small { font-weight: 400; margin-left: 6px; }
 .sbx-chips { align-items: center; }
 .sbx-lvlb { padding: 2px 8px; border-radius: 6px; font: 500 12px var(--font-mono); }
 .sbx-lvl { font: 500 12px var(--font-mono); color: var(--muted); white-space: nowrap; } .sbx-lvl b { color: var(--ink); }
@@ -426,12 +422,10 @@ dl.kv dt { color: var(--muted); } dl.kv dd { margin: 0; font-family: var(--font-
     <div style="overflow-x:auto"><table id="runs"></table></div>
   </section>
 
-  <nav class="tabs" id="toptabs" role="tablist" hidden></nav>
   <div id="loading">Loading run…</div>
   <div id="capnote" hidden></div>
   <div id="dropzone" hidden><div>Drop .agprof files to open them<br><span>read in your browser, not uploaded</span></div></div>
 
-  <section class="card" id="sbxcard"></section>
   <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
     <pattern id="sbh-own" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="2.2" height="6" style="fill:var(--k-own)"/></pattern>
     <pattern id="sbh-wait" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="1.6" height="6" style="fill:var(--muted)"/></pattern>

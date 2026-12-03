@@ -107,7 +107,7 @@ function wallColor(n) {
 }
 
 // ---------------------------------------------------------------- drilldown
-const DRILL = { tab: null };
+const DRILL = { tab: null, drawn: null };
 function select(id) {
   selNode = id;
   for (const k in MAP.nodes) MAP.nodes[k].g.classList.toggle("sel", k === id);
@@ -127,7 +127,9 @@ function flameKeys(node) {
   if (node.startsWith("vllm_")) return Object.keys(F).filter((k) => k.startsWith("vllm") && k.endsWith("_" + node.slice(5)));
   return [];
 }
-function renderDrill() {
+// force: redraw the Sandboxes section even when it already shows this tab (it does not depend on the window, so a pan
+// of the timeline leaves it as it is)
+function renderDrill(force) {
   if (!selNode || !STATS) return;
   const S = STATS, id = selNode;
   $("#drill").hidden = false;
@@ -153,12 +155,15 @@ function renderDrill() {
     for (const k of flameKeys(id)) T("cpu:" + k, `CPU: ${k.replace(/_\d+$/, "").replace("vllm_", "")}`, (p) => paneCpu(p, k));
     T("res", "Resources", (p) => paneResources(p, id));
   } else if (id === "rollout") {
-    title = "Rollout worker"; desc = R.trainers.length || R.vllms.length || R.lanes.rollout ? "Spawned child process running an asyncio loop: sends prompts to vLLM, gathers groups, computes rewards and advantages, drops stale samples, pushes to the queue." : "No trainer, rollout worker or vLLM in this capture (an env server profiled on its own): its rollouts, model calls and sandboxes are under Tools.";
+    title = "Rollout worker"; desc = R.trainers.length || R.vllms.length || R.lanes.rollout ? "Spawned child process running an asyncio loop: sends prompts to vLLM, gathers groups, computes rewards and advantages, drops stale samples, pushes to the queue." : `No trainer, rollout worker or vLLM in this capture (an env server profiled on its own): its rollouts and model calls are under Tools${R.sbx ? ", its sandboxes under Sandboxes" : ""}.`;
     T("req", "Requests", (p) => paneRequests(p, null));
     if (R.tl) T("tools", "Tools", paneTools);
     T("wall", "Wall-time flame", (p) => paneWall(p, id));
     for (const k of flameKeys(id)) T("cpu:" + k, /native/.test(k) ? "CPU stacks (native frames)" : "CPU stacks", (p) => paneCpu(p, k));
     T("res", "Resources", (p) => paneResources(p, id));
+  } else if (id === "sandboxes" && R.sbx) {
+    title = "Sandboxes"; desc = "One sandbox per rollout, started by the env server: each rollout's phases (start, agent install, agent run, verifier, stop), the commands the agent ran inside, the processes, and CPU stacks of the Python processes in sampled sandboxes.";
+    sbxTabsFor(T);
   } else if (id === "queue") {
     title = "Rollout queue"; desc = "Multiprocessing queue between the rollout child and trainer rank 0. Depth near zero while the trainer waits means generation is the limit.";
     T("q", "Depth and staleness", paneQueue);
@@ -169,14 +174,17 @@ function renderDrill() {
   $("#d-eyebrow").textContent = `drilldown · window ${fmtS(S.w0)} → ${fmtS(S.w1)}`;
   $("#d-title").textContent = title; $("#d-desc").textContent = desc;
   // component picker: the only way to change component while the system map is collapsed
-  const comps = [...R.trainers.map((t) => [t, `Trainer rank ${t.slice(9)}`]), ["rollout", "Rollout worker"], ["queue", "Rollout queue"], ...R.vllms.map((v) => [v, `vLLM ${v.slice(5)}`]), ["sync", "Weight sync"], ...(R.kernels ? [["__gpu", "GPU kernels"]] : []), ["system", "Whole system"]];
+  const comps = [...R.trainers.map((t) => [t, `Trainer rank ${t.slice(9)}`]), ["rollout", "Rollout worker"], ...(R.sbx ? [["sandboxes", "Sandboxes"]] : []), ["queue", "Rollout queue"], ...R.vllms.map((v) => [v, `vLLM ${v.slice(5)}`]), ["sync", "Weight sync"], ...(R.kernels ? [["__gpu", "GPU kernels"]] : []), ["system", "Whole system"]];
   $("#d-pick").innerHTML = comps.map(([k, l]) => `<button data-n="${k}" aria-pressed="${k === "__gpu" ? id === "trainer_r0" && DRILL.tab === "gpu" : k === id && !(k === "trainer_r0" && DRILL.tab === "gpu" && R.kernels)}">${l}</button>`).join("");
   $$("#d-pick button").forEach((b) => (b.onclick = () => { if (b.dataset.n !== "__gpu") return select(b.dataset.n); select("trainer_r0"); DRILL.tab = "gpu"; renderDrill(); }));
   if (!DRILL.tab || !tabs.find((t) => t.k === DRILL.tab)) DRILL.tab = tabs[0].k;
   $("#d-tabs").innerHTML = tabs.map((t) => `<button role="tab" data-k="${t.k}" aria-selected="${t.k === DRILL.tab}">${t.label}</button>`).join("");
   $$("#d-tabs button").forEach((b) => (b.onclick = () => { DRILL.tab = b.dataset.k; renderDrill(); }));
-  const pane = $("#d-pane"); pane.innerHTML = "";
+  const pane = $("#d-pane"), key = id === "sandboxes" ? "sandboxes:" + DRILL.tab : null;
+  if (key && !force && DRILL.drawn === key && pane.firstChild) return;
+  pane.innerHTML = "";
   tabs.find((t) => t.k === DRILL.tab).fn(pane);
+  DRILL.drawn = key;
 }
 function paneWall(p, id) {
   p.innerHTML = `<div class="crumbs"></div><canvas class="flame"></canvas><p class="small">Width = wall time in the window. Red blocks are time spent blocked on another component. Click to zoom, click the top bar to zoom out.</p>`;

@@ -11,7 +11,7 @@ const SB_PH_LABEL = { start: "start", setup: "agent install", agent: "agent run"
 const LEVEL_TXT = { full: "everything", "no-cgroup": "commands and processes, no per-sandbox CPU and memory counters (no cgroup of its own)", durations: "commands and processes with true lengths; where they sit in time is a guess",
   host: "host-side calls only: the in-box kit was not installed", open: "still running when the capture ended", partial: "inside records cut", lost: "inside records lost" };
 const LEVEL_ICON = { full: "●", "no-cgroup": "◐", durations: "◌", partial: "◔", lost: "○", host: "▫", open: "◑" };
-const SBV_DEFAULT = () => ({ top: "run", sub: "all", sort: "wall", desc: true, lvl: null, at: null, all: false, cur: null, rows: null, sel: null, range: null, showSrv: false, fpath: null, pend: null });
+const SBV_DEFAULT = () => ({ sub: "all", sort: "wall", desc: true, lvl: null, at: null, all: false, cur: null, rows: null, sel: null, range: null, showSrv: false, fpath: null, pend: null });
 let SBV = SBV_DEFAULT();
 
 function prepSandbox() {
@@ -89,37 +89,38 @@ function sbStkNote(i) {
 const lvlChip = (l, n) => `<span class="sbx-lvl" data-tip="level ${esc(l)}: ${esc(LEVEL_TXT[l] || l)}">${LEVEL_ICON[l] || "·"} ${esc(l)}${n != null ? ` <b>${n}</b>` : ""}</span>`;
 const sbProcsFolded = (g) => { const F = R.sbx.P?.folded; if (!F?.sb) return 0; let n = 0; for (let i = 0; i < F.sb.length; i++) if (F.sb[i] === g) n += F.count[i]; return n; };
 
-// ---------------------------------------------------------------- top-level tabs: the run, and the sandboxes
-function sbxTabs() {
-  const nav = $("#toptabs");
-  if (!R.sbx) { nav.hidden = true; document.body.classList.remove("v-sbx"); return; }
-  nav.hidden = false;
-  nav.innerHTML = `<button role="tab" data-v="run">${R.trainers.length ? "Training" : "Timeline"}</button><button role="tab" data-v="sbx">Sandboxes <span class="small mono">${R.sbx.ros.length}</span></button>`;
-  $$("button", nav).forEach((b) => (b.onclick = () => sbxTop(b.dataset.v)));
-  sbxTop(R.trainers.length ? "run" : "sbx");
-}
-function sbxTop(v) {
-  SBV.top = v;
-  document.body.classList.toggle("v-sbx", v === "sbx");
-  $$("#toptabs button").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.v === v)));
+// ---------------------------------------------------------------- the drilldown's Sandboxes section: every rollout, or one
+const sbxEl = () => $("#d-pane");
+// open the Sandboxes section of the drilldown on "all" (every rollout) or "ro" (one rollout), and scroll to it
+function sbxShow(sub, scroll = true) {
+  SBV.sub = sub; selNode = "sandboxes"; DRILL.tab = sub;
+  for (const k in MAP.nodes) MAP.nodes[k].g.classList.remove("sel");
   hideTip();
-  if (v === "sbx") sbxRender();
-  else if (STATS) { drawOverview(); drawLanes(); renderDrill(); }
+  renderDrill(true);
+  if (scroll) $("#drill").scrollIntoView({ block: "start" });
 }
 // open one rollout's view (from the list, the commands list, the timeline, the Tools tab)
 function sbxOpen(id, cmd) {
   const r = R.sbx?.byRo.get(id); if (!r) return false;
-  SBV.sub = "ro"; SBV.cur = r; SBV.rows = null; SBV.sel = null; SBV.range = null; SBV.fpath = null; SBV.pend = cmd ?? null;
-  sbxTop("sbx");
-  $("#sbxcard").scrollIntoView({ block: "start" });
+  SBV.cur = r; SBV.rows = null; SBV.sel = null; SBV.range = null; SBV.fpath = null; SBV.pend = cmd ?? null;
+  sbxShow("ro");
   return true;
 }
 // from the timeline's sandboxes lane: the rollouts alive at t
-function sbxAlive(t) { SBV.sub = "all"; SBV.at = t; SBV.all = false; sbxTop("sbx"); $("#sbxcard").scrollIntoView({ block: "start" }); }
+function sbxAlive(t) { SBV.at = t; SBV.all = false; sbxShow("all"); }
 function sbxRender() {
-  if (!R.sbx) return;
+  if (!R.sbx || selNode !== "sandboxes") return;
   SBV.w = innerWidth;   // a resize that keeps the width (a taller window) does not redraw
-  if (SBV.sub === "ro" && SBV.cur) sbxRollout($("#sbxcard")); else sbxAll($("#sbxcard"));
+  if (SBV.sub === "ro" && SBV.cur) sbxRollout(sbxEl()); else sbxAll(sbxEl());
+}
+// the drilldown's tabs for the section: the list of rollouts, and one rollout (the slowest in the list's order when
+// none was opened yet)
+function sbxTabsFor(T) {
+  T("all", "All rollouts", (p) => { SBV.sub = "all"; SBV.w = innerWidth; sbxAll(p); });
+  T("ro", SBV.cur ? `Rollout ${SBV.cur.id}` : "One rollout", (p) => {
+    if (!SBV.cur) { const l = sbxList(); if (!l.length) { p.innerHTML = `<p class="small">No rollout is joined to a sandbox in this capture.</p>`; return; } SBV.cur = l[0]; SBV.rows = null; SBV.sel = null; SBV.range = null; SBV.fpath = null; }
+    SBV.sub = "ro"; SBV.w = innerWidth; sbxRollout(p);
+  });
 }
 
 // ---------------------------------------------------------------- the entry view: every rollout, by phase
@@ -133,13 +134,13 @@ function sbxList() {
 }
 function sbxAll(el) {
   const X = R.sbx, S = X.S, ros = X.ros, n = ros.length;
-  if (!n) { el.innerHTML = `<div class="pane"><p class="small">No rollout is joined to a sandbox in this capture: ${S.sb.length} sandboxes without a rollout. The timeline's sandboxes lane shows them.</p></div>`; return; }
+  if (!n) { el.innerHTML = `<div class="sbx"><p class="small">No rollout is joined to a sandbox in this capture: ${S.sb.length} sandboxes without a rollout. The timeline's sandboxes lane shows them.</p></div>`; return; }
   const walls = ros.map((r) => r.wall), p50 = quant(walls, 0.5), p90 = quant(walls, 0.9);
   const lv = countBy(S.level), nCmd = X.C ? X.C.sb.length : null, nFail = X.C ? X.C.rc.filter((x) => x != null && x !== 0).length : null, nModel = ros.reduce((a, r) => a + r.nModel, 0);
   const alive = S.alive_at_end.filter(Boolean).length, lost = S.level.filter((l) => l === "lost" || l === "partial").length, backends = Object.keys(countBy(S.backend.map((b) => b || "?"))).join(", ");
   const opens = X.C ? X.C.t1.filter((t) => t == null).length : 0;
-  let h = `<div class="pane sbx">`;
-  h += `<div class="sbx-head"><h2>Sandboxes</h2><span class="small">${n} rollout${n === 1 ? "" : "s"} in ${S.sb.length} sandbox${S.sb.length === 1 ? "" : "es"} (${esc(backends)}) · rollout wall p50 <b class="mono">${fmtS(p50)}</b> · p90 <b class="mono">${fmtS(p90)}</b> · ${fmtI(nModel)} model calls${nCmd != null ? ` · ${fmtI(nCmd)} commands inside${nFail ? `, <b class="fl">${fmtI(nFail)} exit ≠ 0</b>` : ""}` : ""}</span></div>`;
+  let h = `<div class="sbx">`;
+  h += `<div class="sbx-head"><span class="small">${n} rollout${n === 1 ? "" : "s"} in ${S.sb.length} sandbox${S.sb.length === 1 ? "" : "es"} (${esc(backends)}) · rollout wall p50 <b class="mono">${fmtS(p50)}</b> · p90 <b class="mono">${fmtS(p90)}</b> · ${fmtI(nModel)} model calls${nCmd != null ? ` · ${fmtI(nCmd)} commands inside${nFail ? `, <b class="fl">${fmtI(nFail)} exit ≠ 0</b>` : ""}` : ""}</span></div>`;
   h += `<div class="chips sbx-chips"><span class="small">capture level</span>${Object.entries(lv).map(([l, c]) => `<button class="sbx-lvlb" data-l="${esc(l)}" aria-pressed="${SBV.lvl === l}">${lvlChip(l, c)}</button>`).join("")}`
     + `${alive ? `<span class="chip warn">${alive} left running at the end</span>` : ""}${lost ? `<span class="chip warn">${lost} with inside records cut or lost</span>` : ""}${opens ? `<span class="chip warn">${opens} command${opens === 1 ? "" : "s"} with no end recorded</span>` : ""}${sbxCapNote()}</div>`;
   h += sbxWhere(ros);
@@ -390,20 +391,20 @@ function sbxRollout(el) {
   }
   const list = sbxList(), pos = list.findIndex((x) => x.id === r.id);
   const nCmd = r.nCmd, ro = R.rollouts;
-  el.innerHTML = `<div class="pane sbx">
+  el.innerHTML = `<div class="sbx">
     <div class="sbx-nav"><button class="sbx-back">← All rollouts</button><span class="seg"><button class="sbx-prev" ${pos > 0 ? "" : "disabled"} title="the rollout before this one in the list's order">‹ previous</button><button class="sbx-next" ${pos >= 0 && pos < list.length - 1 ? "" : "disabled"} title="the rollout after this one in the list's order">next ›</button></span>${pos >= 0 ? `<span class="small">${pos + 1} of ${list.length} in the list, sorted by ${SBV.sort}</span>` : ""}<span class="grow"></span><button class="sbx-tl">Show on the timeline</button></div>
-    <div class="sbx-head"><h2>Rollout ${r.id} <span class="mono">· ${fmtS(r.wall)}</span></h2>${lvlChip(r.level)}<span class="small">trial ${esc(r.trial || "?")} · sandbox ${r.g} (${esc(S.backend[i] || "?")}) · ${r.nModel} model call${r.nModel === 1 ? "" : "s"} · ${nCmd ?? 0} command${nCmd === 1 ? "" : "s"}${r.nFail ? `, <b class="fl">${r.nFail} exit ≠ 0</b>` : ""}${r.nOpen ? `, ${r.nOpen} with no end` : ""} · starts ${fmtS(r.t0)} into the run${ro.join?.[r.k] === "time" ? " · joined to its trial by time" : ""}${S.clk[i] === "dur" ? ` · <b>positions inside are approximate</b> (durations only)` : ""}</span></div>
+    <div class="sbx-head"><h3>Rollout ${r.id} <span class="mono">· ${fmtS(r.wall)}</span></h3>${lvlChip(r.level)}<span class="small">trial ${esc(r.trial || "?")} · sandbox ${r.g} (${esc(S.backend[i] || "?")}) · ${r.nModel} model call${r.nModel === 1 ? "" : "s"} · ${nCmd ?? 0} command${nCmd === 1 ? "" : "s"}${r.nFail ? `, <b class="fl">${r.nFail} exit ≠ 0</b>` : ""}${r.nOpen ? `, ${r.nOpen} with no end` : ""} · starts ${fmtS(r.t0)} into the run${ro.join?.[r.k] === "time" ? " · joined to its trial by time" : ""}${S.clk[i] === "dur" ? ` · <b>positions inside are approximate</b> (durations only)` : ""}</span></div>
     <div class="sbx-rohead">${sbxPhaseBar(r, r.end - r.base)}<div class="small">${SB_PH.filter((p) => r.ph[p] > 0.0005).map((p) => `<i class="kd" style="background:var(--ph-${p})"></i>${SB_PH_LABEL[p]} <b class="mono">${fmtS(r.ph[p])}</b>`).join(" · ")}${r.ph.wait > 0.01 ? ` · <i class="kd hw"></i>waiting for a start slot <b class="mono">${fmtS(r.ph.wait)}</b>` : ""}${r.sp ? `<br>agent run: <i class="kd" style="background:var(--k-model)"></i>model calls <b class="mono">${fmtS(r.sp.window - r.sp.between)}</b>${r.sp.tools != null ? ` · <i class="kd" style="background:var(--k-cmd)"></i>commands <b class="mono">${fmtS(r.sp.tools)}</b> · <i class="kd hw-own"></i>agent's own CPU <b class="mono">≈${fmtS(r.sp.agent_cpu)}</b>` : ""}` : ""}</div></div>
     <div class="sbx-zoom"><span class="seg"><button data-z="all" aria-pressed="${!SBV.range}">Whole rollout</button>${X.ext.get(r.g)?.agent ? `<button data-z="agent">Agent run</button>` : ""}</span><span class="small">${SBV.range ? `showing +${fmtS(SBV.range[0] - r.base)} → +${fmtS(SBV.range[1] - r.base)} · ` : ""}drag across the time track to zoom in, double-click it to reset · click a row for its details and CPU stacks, its ▸ to fold</span></div>
     <div class="wfwrap" id="sbw"></div>
     <div class="legend sbx-leg" id="sbw-leg"></div>
     <section id="sbd" class="sbx-detail"></section>
     <div id="sbturns"></div></div>`;
-  $(".sbx-back", el).onclick = () => { SBV.sub = "all"; sbxRender(); };
+  $(".sbx-back", el).onclick = () => sbxShow("all", false);
   const go = (q) => { if (list[q]) sbxOpen(list[q].id); };
   $(".sbx-prev", el).onclick = () => go(pos - 1);
   $(".sbx-next", el).onclick = () => go(pos + 1);
-  $(".sbx-tl", el).onclick = () => { sbxTop("run"); TOOLS.pin = { tq: r.base, t0: r.t0, t1: r.end }; const pad = Math.max(2, (r.end - r.base) * 0.3); setView(r.base - pad, r.end + pad, true); $("#tlcard").scrollIntoView({ block: "start" }); };
+  $(".sbx-tl", el).onclick = () => { TOOLS.pin = { tq: r.base, t0: r.t0, t1: r.end }; const pad = Math.max(2, (r.end - r.base) * 0.3); setView(r.base - pad, r.end + pad, true); $("#tlcard").scrollIntoView({ block: "start" }); };
   $$(".sbx-zoom button", el).forEach((b) => (b.onclick = () => { const e = X.ext.get(r.g)?.agent; SBV.range = b.dataset.z === "agent" && e ? [e[0] - (e[1] - e[0]) * 0.02, e[1] + (e[1] - e[0]) * 0.02] : null; sbxRollout(el); }));
   tipify(el);
   sbxWaterfall();
@@ -539,10 +540,10 @@ function sbxWireWaterfall(box) {
     const d = drag; drag = null; selD.hidden = true;
     if (Math.abs(d.b - d.a) > 4) {
       const t = (px) => G.va + ((px - G.X0) / (G.RW - G.X0)) * (G.vb - G.va), a = t(Math.min(d.a, d.b)), b = t(Math.max(d.a, d.b));
-      SBV.range = [a, Math.max(b, a + 0.001)]; swallow = true; sbxRollout($("#sbxcard"));
+      SBV.range = [a, Math.max(b, a + 0.001)]; swallow = true; sbxRollout(sbxEl());
     }
   };
-  svg.ondblclick = (e) => { if (pxOf(e) >= G.X0 && SBV.range) { SBV.range = null; sbxRollout($("#sbxcard")); } };
+  svg.ondblclick = (e) => { if (pxOf(e) >= G.X0 && SBV.range) { SBV.range = null; sbxRollout(sbxEl()); } };
   svg.onclick = (e) => {
     if (swallow) { swallow = false; return; }
     const f = e.target.closest?.("[data-fold]");
@@ -774,7 +775,7 @@ function sandboxLaneTip(card, t) {
 function sbLaneLegend() {
   const L = SB_LANE(), cap = sbCap();
   return `<span class="sep">sandboxes:</span><span><i style="background:${L.busy}"></i>busy (a call running)</span><span><i style="background:${L.idle}"></i>idle</span><span><i style="background:${hatchCss(L.starting)}"></i>starting</span>${cap.envs || cap.starts ? `<span><i style="background:${hatchCss(L.waiting)}"></i>waiting for a start slot</span>` : ""}<span><i style="background:${L.stopping}"></i>stopping</span>`
-    + `<div class="tl-note" style="border-left-color:var(--ph-agent)"><b>Sandboxes lane.</b> How many sandboxes are alive, stacked by state: busy while the env server runs a call in them (setup, the agent run, grading), idle while up with no call, starting from the moment one is asked for until it is up, stopping until it is gone. ${cap.envs ? `The dashed line is the env server's MAX_CONCURRENT_ENVS = ${cap.envs}; grey hatching is sandboxes asked for and waiting for a start slot.` : cap.starts ? `The env server allows ${cap.starts} sandbox starts at once; grey hatching is sandboxes waiting for a start slot.` : "No cap was set on the env server, so there is no line and nothing to wait for."} Click the lane to list the rollouts alive at that moment in the Sandboxes tab.</div>`;
+    + `<div class="tl-note" style="border-left-color:var(--ph-agent)"><b>Sandboxes lane.</b> How many sandboxes are alive, stacked by state: busy while the env server runs a call in them (setup, the agent run, grading), idle while up with no call, starting from the moment one is asked for until it is up, stopping until it is gone. ${cap.envs ? `The dashed line is the env server's MAX_CONCURRENT_ENVS = ${cap.envs}; grey hatching is sandboxes asked for and waiting for a start slot.` : cap.starts ? `The env server allows ${cap.starts} sandbox starts at once; grey hatching is sandboxes waiting for a start slot.` : "No cap was set on the env server, so there is no line and nothing to wait for."} Click the lane to list the rollouts alive at that moment in the drilldown's Sandboxes section.</div>`;
 }
 // a phase-ranked bottleneck line for a sandbox run (every rollout's time is a sandbox call, so "running tools" says nothing)
 function sbFinding() {

@@ -17,12 +17,12 @@ Then `agprof build profiles/my-run` as usual (a directory with only the server's
 ```bash
 agprof sandbox profiles/my-run          # the trials, then the first one: phases, every call with wall and exit code, model calls, commands inside
 agprof sandbox profiles/my-run 1a2b     # one trial, by hash prefix or number
-agprof view profiles/my-run.agprof      # Rollout worker -> Tools: Overview and One rollout; the timeline's "sandboxes" lane
+agprof view profiles/my-run.agprof      # Drilldown -> Sandboxes: All rollouts and one rollout; the timeline's "sandboxes" lane
 ```
 
 ## What the viewer shows
 
-Everything below sits under **Rollout worker → Tools**, plus one lane on the timeline. A capture with no trainer (an env server profiled on its own) opens straight on that tab. Nothing is drawn for data that was not captured: a sandbox without the in-box kit has no command rows, not empty ones, and its note says why.
+Everything below sits in the drilldown's **Sandboxes** section (next to Trainer, Rollout worker and vLLM in its component picker), with two tabs, **All rollouts** and **One rollout**, plus one lane on the timeline. Clicking the sandboxes lane, a row of Tools → Slowest rollouts, Tools → One rollout's "Open rollout N in Sandboxes", or a row of the long, open and failed commands opens that section; a rollout's "Show on the timeline" goes back to the timeline with the rollout pinned. A capture with no trainer (an env server profiled on its own) opens with the drilldown on that section. Nothing is drawn for data that was not captured: a sandbox without the in-box kit has no command rows, not empty ones, and its note says why.
 
 **One rollout.** The rollout's lanes as before (its model calls are the generation lane), then, per sandbox it used:
 

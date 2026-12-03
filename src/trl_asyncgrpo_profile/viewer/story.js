@@ -72,7 +72,7 @@ function budgetGo(k) {
 function renderVerdict(S) {
   if (!R.trainers.length) {
     const n = R.sbx?.S.sb.length || 0;
-    $("#lede").innerHTML = `No trainer in this capture: an env server profiled on its own${n ? `, with <b>${n}</b> sandbox${n === 1 ? "" : "es"}` : ""}. Its rollouts, sandboxes, commands and model calls are in the <b>Sandboxes</b> tab.`;
+    $("#lede").innerHTML = `No trainer in this capture: an env server profiled on its own${n ? `, with <b>${n}</b> sandbox${n === 1 ? "" : "es"}` : ""}. Its rollouts, sandboxes, commands and model calls are in the drilldown's <b>Sandboxes</b> section below.`;
     return;
   }
   const t = R.trainers[0], N = S.nodes[t], pw = (N.b.sync_pause || 0) / S.dur, tok = S.req.tok || 1, lost = 1 - (S.req.fateTok[0] || 0) / tok;
@@ -103,7 +103,7 @@ function renderStory(S) {
 }
 // jump the map, timeline and drilldown to what a finding talks about
 function goTo(g) {
-  if (g.sbx) { SBV.sub = "all"; sbxTop("sbx"); $("#sbxcard").scrollIntoView({ behavior: "smooth", block: "start" }); return; }
+  if (g.sbx) { sbxShow("all"); return; }
   if (g.layer) setLayer(g.layer);
   if (g.steps) {
     const ss = R.steps.filter((s) => s.step >= g.steps[0] && s.step <= g.steps[1]);
@@ -183,8 +183,7 @@ async function forget(name) {
 }
 function showEmpty() {
   CURRENT = null;
-  for (const id of ["runscard", "budcard", "stage", "tlcard", "aboutcard", "toptabs"]) $("#" + id).hidden = true;
-  document.body.classList.remove("v-sbx");
+  for (const id of ["runscard", "budcard", "stage", "tlcard", "drill", "aboutcard"]) $("#" + id).hidden = true;
   $("#capnote").hidden = true;
   $("#loading").hidden = false;
   $("#loading").innerHTML = "No run yet. Drop a <code>.agprof</code> file anywhere on this page, or use <b>Add .agprof</b> above.";
@@ -240,7 +239,7 @@ async function showRun(file) {
   const run = structuredClone(RUNCACHE.get(file));
   if (seq !== LOADSEQ) return;   // another run was clicked meanwhile
   const t1 = performance.now();
-  playing = false; playT = null; selNode = null; STATS = null; DRILL.tab = null; BUD.zoom = null; MW.clear();
+  playing = false; playT = null; selNode = null; STATS = null; DRILL.tab = null; DRILL.drawn = null; BUD.zoom = null; MW.clear();
   TL.pin = null; TL.hover = null; TL.drag = null;
   prep(run);
   R.causeSeg = buildCauseSeg();
@@ -257,9 +256,10 @@ async function showRun(file) {
   $("#winlabel").textContent = `map shows ${fmtS(a)} → ${fmtS(b)} (${fmtS(b - a)})`;
   refresh();
   select(R.trainers[0] || "rollout");
-  if (!R.trainers.length && R.tl) { DRILL.tab = "tools"; renderDrill(); }   // no trainer: open where the sandboxes are
+  // no trainer (an env server profiled on its own): the drilldown opens on its sandboxes, else on its tool calls
+  if (!R.trainers.length && R.sbx) sbxShow("all", false);
+  else if (!R.trainers.length && R.tl) { DRILL.tab = "tools"; renderDrill(); }
   renderCapture(run.meta.capture_status, run.meta.load_problems);
-  sbxTabs();   // with sandboxes: a Sandboxes tab next to the run, opened first when there is no trainer
   CURRENT = file;
   window.__timing = { file, load_ms: Math.round(t1 - t0), render_ms: Math.round(performance.now() - t1), marks: AG.timing.marks.slice() };
   window.AGPROF_SHOWN = (window.AGPROF_SHOWN || 0) + 1;
