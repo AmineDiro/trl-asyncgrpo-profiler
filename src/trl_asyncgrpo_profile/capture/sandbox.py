@@ -291,7 +291,7 @@ def _open_server_log(st):
         v = os.environ.get(var, "")
         if v.isdigit():
             caps[var] = int(v)
-    log.rec("sbsrv", t=time.time(), caps=caps)
+    log.rec("sbsrv", t=time.time(), caps=caps, stacks_every=sandbox_stacks.every())
 
     def counts():
         while T._LOG is log and not log._closed:

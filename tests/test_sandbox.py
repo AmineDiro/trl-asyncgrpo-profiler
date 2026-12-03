@@ -236,7 +236,7 @@ def test_env_server_under_agprof_exec(tmp_path):
     into OUT/ext/; the capture (ext/ only, no trainer) builds into a bundle whose tool table has the phase rows, whose
     rollout has the model calls as requests; `agprof sandbox OUT` prints the trial's timeline."""
     out = tmp_path / "out"
-    env = {**os.environ, "PYTHONPATH": SRC}
+    env = {k: v for k, v in os.environ.items() if k != "AGPROF_SANDBOX_STACKS"} | {"PYTHONPATH": SRC}
     cmd = [sys.executable, "-m", "trl_asyncgrpo_profile.cli", "exec", "--out", str(out), "--", sys.executable, "sbx_driver.py", str(tmp_path)]
     p = subprocess.run(cmd, cwd=HERE, env=env, capture_output=True, text=True, timeout=300)
     assert p.returncode == 0, p.stderr[-3000:]
@@ -256,6 +256,7 @@ def test_env_server_under_agprof_exec(tmp_path):
     assert sb["level"] == ["no-cgroup"] and sb["backend"] == ["local-box"]  # the in-box kit is in, the box has no cgroup of its own
     summ = manifest["meta"]["summary"]["sandbox"]
     assert summ["trials"] == 1 and summ["model_calls"] == 2 and summ["model_calls_unattributed"] == 0
+    assert summ["stacks_every"] == 0 and summ["stacks"] is None  # AGPROF_SANDBOX_STACKS unset: off, and the bundle says so
     assert manifest["capture"]["build_problems"] == {}
     p = subprocess.run([sys.executable, "-m", "trl_asyncgrpo_profile.cli", "sandbox", str(out)], env=env, capture_output=True, text=True)
     print(p.stdout)

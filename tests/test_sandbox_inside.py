@@ -245,6 +245,25 @@ def test_stacks_interned_and_tied_to_their_commands(tmp_path):
     assert not any("/" in f.split(" (")[0] or f.startswith("/") for f in K["frames"])
 
 
+def test_a_sandbox_left_out_of_one_in_n_says_so(tmp_path):
+    """The env server ran with AGPROF_SANDBOX_STACKS=3 (the fixture's `sbsrv`): the bundle carries N, and the text view
+    says why a sandbox that was not sampled has no stacks."""
+    e, manifest = built(tmp_path)
+    assert manifest["meta"]["summary"]["sandbox"]["stacks_every"] == 3
+    S = e["extra/sandboxes.json"]
+    assert [S["stk"][S["sb"].index(g)] for g in (0, 1, 2)] == [True, False, None]
+    for g, why in ((2, True), (0, False), (1, False)):  # 2 was not sampled; 0 was; 1 was asked for and went off
+        out, ok = timeline_text(str(tmp_path / "cap"), sbx_fixture._h(g, "a"))
+        assert ok and ("no stacks: this run sampled 1 sandbox in 3 (AGPROF_SANDBOX_STACKS=3)" in out) == why, out
+
+    def unset(path):
+        text = open(path).read().replace(', "stacks_every": 3', "")
+        open(path, "w").write(text)
+
+    _, manifest = built(tmp_path / "old", edit=unset)  # a capture from before the server recorded N
+    assert manifest["meta"]["summary"]["sandbox"]["stacks_every"] is None
+
+
 def test_an_agent_with_no_stacks_is_named_in_the_note(tmp_path):
     """A Node agent (pi): py-spy samples its Python tools but never the agent itself. The sandbox says so; a Python
     agent with no sample is said to be not sampled, not to be other than Python."""

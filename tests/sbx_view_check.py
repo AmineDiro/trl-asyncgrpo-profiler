@@ -215,6 +215,20 @@ try:
                         const js = (R.sbx.stk.get(SBV.cur.g) || []).filter((j) => K.cmd[j] != null && set.has(K.cmd[j])); return js.map((j) => K.stacks[K.stack[j]].map((f) => K.frames[f]).join(';')); })()""")
                     need(rows_ok and all(args.cmd_frame in x for x in rows_ok), f"the python3 command's flame holds the tool's frames only ({len(rows_ok)} rows)")
                     d.screenshot(path=str(out / f"stacks-command{sfx}.png"))
+                # a sandbox left out of 1 in N says so and how to change it (the fixture's server ran with N = 3)
+                other = page.evaluate("(() => { const S = R.sbx.S, i = S.stk.findIndex((x, i) => x == null && R.sbx.byRo.has(S.ro[i])); return i < 0 ? null : S.ro[i]; })()")
+                need(other is not None, "a rollout's sandbox was not sampled")
+                if other is not None:
+                    page.evaluate(f"sbxOpen({other}); SBV.sel = SBV.allRows[0]; sbxWaterfall(); sbxDetail()"); page.wait_for_timeout(400)
+                    txt = d.inner_text()
+                    need("No CPU stacks for this sandbox: this run sampled 1 sandbox in 3 (AGPROF_SANDBOX_STACKS=3). Set AGPROF_SANDBOX_STACKS=1 to sample every sandbox." in txt, f"an unsampled sandbox gives the run's N and how to sample every sandbox: {txt[-200:]!r}")
+                    d.screenshot(path=str(out / f"stacks-none{sfx}.png"))
+                # One rollout opened from its tab with none chosen: the first rollout in the list's order that has stacks
+                st = page.evaluate("""(() => { Object.assign(SBV, {sort: 'id', desc: true, lvl: null, at: null, cur: null}); const first = sbxList()[0]; sbxShow('ro', false);
+                    const S = R.sbx.S, has = (r) => !!(S.stk[r.i] && S.stk_n[r.i]); const r = { first: has(first), cur: SBV.cur && has(SBV.cur), want: sbxList().find(has).id, got: SBV.cur && SBV.cur.id };
+                    SBV.sort = 'wall'; return r; })()""")
+                need(not st["first"] and st["cur"] and st["got"] == st["want"], f"One rollout defaults to the first rollout with stacks, not the first in the list ({st})")
+                page.evaluate(f"sbxOpen({ro})"); page.wait_for_timeout(400)
             # "Show on the timeline": back to the timeline, the rollout pinned and in view, the drilldown left as it is
             page.locator("#d-pane .sbx-tl").click(); page.wait_for_timeout(800)
             st = page.evaluate("({pin: TOOLS.pin && TOOLS.pin.t0, t0: SBV.cur.t0, inView: VIEW[0] <= SBV.cur.t0 && SBV.cur.t1 <= VIEW[1] + 1e-6, top: document.querySelector('#tlcard').getBoundingClientRect().top, sel: selNode, tab: DRILL.tab, svg: !!document.querySelector('#d-pane #sbw svg')})")

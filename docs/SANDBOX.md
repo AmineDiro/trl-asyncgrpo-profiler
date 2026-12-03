@@ -104,7 +104,7 @@ No subtraction mixes clocks: a command's wall time is the difference of two stam
 | `trial` | a trial starts | `trial`, `task` (hashes), `agent`, `keys` (hashes of the agent's env and kwarg strings, at any depth: pi's seam nests the session key in a kwarg dict), `ro` (the TRL rollout when the trial runs in the rollout child) |
 | `preq` | a model call through the capture proxy | `cap` (session hash), `t0`, `t1`, `p`, `c`, `st` (HTTP status or error type); one per attempt |
 | `ext` | a TRL rollout's `wait_for_completion` | `ro`, `trial`, `cap`, `ok`, `err` (`transport` when the server call failed and no trial is known), `t0`, `t1` |
-| `sbsrv` | the env server's log opens | `caps`: `MAX_CONCURRENT_ENVS`, `OPENENV_HARBOR_MAX_SANDBOX_STARTS` when set |
+| `sbsrv` | the env server's log opens | `caps`: `MAX_CONCURRENT_ENVS`, `OPENENV_HARBOR_MAX_SANDBOX_STARTS` when set; `stacks_every`: `AGPROF_SANDBOX_STACKS` (0 when off) |
 
 Inside a sandbox (the in-box kit, read back by the puller; every time is on the sandbox's own clock, CPU in seconds, RSS in bytes):
 
@@ -134,7 +134,7 @@ Times are seconds since the run's start (`meta.t0_unix`), on the host clock. A v
 - `extra/rollouts.json` gains `sb`, `sb_s` (seconds by phase), `trial`, `join` (`trial`, `same process`, `time`, or null) and `agent_split`: inside the agent-run exec, `window`, `between` (no model call in flight), `calls`, and with inside records `tools`, `agent_cpu`, `other`, `n_tools` (`approx: true` on a durations-only sandbox, where tool time is the sum of the calls' lengths).
 - Model calls become the rollout's requests (its generation lane).
 - Series `sandbox/{starting,idle,busy,stopping,waiting}` on the telemetry grid when there is one; `sandbox/cap` and `sandbox/start_cap` only when the env server had `MAX_CONCURRENT_ENVS` or `OPENENV_HARBOR_MAX_SANDBOX_STARTS` set. The viewer's lane counts from the table instead, so it needs no telemetry.
-- `meta.summary.sandbox`: trials, sandboxes, joins (`rollouts_joined_by_time`, `trials_without_rollout`), model calls, levels, clocks, `commands`, `commands_failed`, `processes`, ready p50/p90/max, `alive_at_end`, caps.
+- `meta.summary.sandbox`: trials, sandboxes, joins (`rollouts_joined_by_time`, `trials_without_rollout`), model calls, levels, clocks, `commands`, `commands_failed`, `processes`, ready p50/p90/max, `alive_at_end`, caps, `stacks` (sampled sandboxes and samples), `stacks_every` (`AGPROF_SANDBOX_STACKS`: 1 sandbox in N, 0 off, null when the capture predates it).
 
 ## Hook points
 

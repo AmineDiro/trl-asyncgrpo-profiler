@@ -86,6 +86,15 @@ function sbStkNote(i) {
   if (!on || !S.stk_n[i]) return `stacks off: ${esc(S.stk_why[i] || "no samples came back")}`;
   return `stacks: ${fmtI(S.stk_n[i])} samples at ${S.stk_rate[i]} Hz${S.stk_why[i] ? ` (then off: ${esc(S.stk_why[i])})` : ""}${S.stk_skip?.[i] ? `; the agent (${esc(S.stk_skip[i])}) is not a Python process: no stacks of it` : S.stk_miss?.[i] ? "; the agent process was not sampled" : ""}`;
 }
+// why a sandbox has no stacks record (stk null), and how to get its stacks next time
+function sbStkNone(i) {
+  const S = R.sbx.S, n = R.meta?.summary?.sandbox?.stacks_every, set = "Set AGPROF_SANDBOX_STACKS=1 to sample every sandbox.";
+  if (S.role[i] && S.role[i] !== "env") return "No CPU stacks for this sandbox: only agent sandboxes are sampled, never a verifier box.";
+  if (n === 0) return `No CPU stacks for this sandbox: sandbox stacks were off in this run (AGPROF_SANDBOX_STACKS unset). ${set}`;
+  if (n === 1) return "No CPU stacks for this sandbox: this run sampled every sandbox (AGPROF_SANDBOX_STACKS=1), but this one left no stacks record.";
+  if (n > 1) return `No CPU stacks for this sandbox: this run sampled 1 sandbox in ${n} (AGPROF_SANDBOX_STACKS=${n}). ${set}`;
+  return `No CPU stacks for this sandbox: this run sampled some sandboxes or none (AGPROF_SANDBOX_STACKS=N samples 1 in N). ${set}`;
+}
 const lvlChip = (l, n) => `<span class="sbx-lvl" data-tip="level ${esc(l)}: ${esc(LEVEL_TXT[l] || l)}">${LEVEL_ICON[l] || "·"} ${esc(l)}${n != null ? ` <b>${n}</b>` : ""}</span>`;
 const sbProcsFolded = (g) => { const F = R.sbx.P?.folded; if (!F?.sb) return 0; let n = 0; for (let i = 0; i < F.sb.length; i++) if (F.sb[i] === g) n += F.count[i]; return n; };
 
@@ -113,12 +122,12 @@ function sbxRender() {
   SBV.w = innerWidth;   // a resize that keeps the width (a taller window) does not redraw
   if (SBV.sub === "ro" && SBV.cur) sbxRollout(sbxEl()); else sbxAll(sbxEl());
 }
-// the drilldown's tabs for the section: the list of rollouts, and one rollout (the slowest in the list's order when
-// none was opened yet)
+// the drilldown's tabs for the section: the list of rollouts, and one rollout (when none was opened yet, the first in the
+// list's order with CPU stacks, else the first)
 function sbxTabsFor(T) {
   T("all", "All rollouts", (p) => { SBV.sub = "all"; SBV.w = innerWidth; sbxAll(p); });
   T("ro", SBV.cur ? `Rollout ${SBV.cur.id}` : "One rollout", (p) => {
-    if (!SBV.cur) { const l = sbxList(); if (!l.length) { p.innerHTML = `<p class="small">No rollout is joined to a sandbox in this capture.</p>`; return; } SBV.cur = l[0]; SBV.rows = null; SBV.sel = null; SBV.range = null; SBV.fpath = null; }
+    if (!SBV.cur) { const l = sbxList(); if (!l.length) { p.innerHTML = `<p class="small">No rollout is joined to a sandbox in this capture.</p>`; return; } SBV.cur = l.find((r) => R.sbx.S.stk?.[r.i] && R.sbx.S.stk_n[r.i]) || l[0]; SBV.rows = null; SBV.sel = null; SBV.range = null; SBV.fpath = null; }
     SBV.sub = "ro"; SBV.w = innerWidth; sbxRollout(p);
   });
 }
@@ -621,7 +630,7 @@ function sbxDetail() {
   }
   const stk = S.stk?.[i];
   let fl = "";
-  if (stk == null) fl = `<p class="small">CPU stacks were not asked for in this sandbox.</p>`;
+  if (stk == null) fl = `<p class="small">${sbStkNone(i)}</p>`;
   else if (!stk || !S.stk_n[i]) fl = `<p class="small">CPU stacks off in this sandbox: ${esc(S.stk_why[i] || "no samples came back")}.</p>`;
   else fl = `<div id="sbflame"></div>`;
   el.innerHTML = `<div class="sbx-dh"><h3>${esc(title)}</h3>${row.fail ? `<span class="chip fl">exit ${row.rc ?? "failed"}</span>` : ""}${row.t0 != null && row.t1 != null ? `<span class="small mono">${rel(row.tq ?? row.t0)} → ${rel(row.t1)}</span>` : ""}</div>

@@ -212,7 +212,7 @@ TOOL_STACKS = [("<module> (solve.py:14);fib (solve.py:6);fib (solve.py:6);fib (s
 def write(path, ext_only=False):
     """Write the capture into `path` (a new directory); return the expected facts the tests check."""
     os.makedirs(os.path.join(path, "ext"), exist_ok=True)
-    srv = [{"k": "pid", "pid": 100, "ppid": 1}, {"k": "sbsrv", "t": T, "caps": {"MAX_CONCURRENT_ENVS": 4}}]
+    srv = [{"k": "pid", "pid": 100, "ppid": 1}, {"k": "sbsrv", "t": T, "caps": {"MAX_CONCURRENT_ENVS": 4}, "stacks_every": 3}]
     trials = [_h(i, "a") for i in range(6)]
     caps = [_h(i, "c") for i in range(6)]
     fail_tools = [("ls", 0.02, 0), ("bash", 0.03, 3), ("python3", 2.1, 0), ("bash", 3.05, 0), ("grep", 0.05, 0)]

@@ -188,6 +188,7 @@ class Model:
         self.trials = {}  # trial hash -> trial record (+ "file")
         self.tevs = collections.defaultdict(list)  # trial hash -> [(t, ev)]
         self.exts, self.preqs, self.caps, self.status = [], [], {}, {}
+        self.stacks_every = None  # AGPROF_SANDBOX_STACKS: N samples one agent sandbox in N, 0 off; None in older captures
         self.tools = []  # (file index, record): every tool record of ext files, and sandbox ones of the rollout child
         self.limits = []
         local, stops, kits = {}, [], []
@@ -213,6 +214,7 @@ class Model:
                     self.preqs.append(r)
                 elif k == "sbsrv":
                     self.caps.update(r.get("caps") or {})
+                    self.stacks_every = r.get("stacks_every", self.stacks_every)
                 elif k == "auto" and r.get("sandbox"):
                     self.status[name] = r["sandbox"]
                 elif k == "tool" and (fi > 0 or (r.get("a") or {}).get("src") == "sandbox"):
@@ -855,6 +857,7 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
         "hooks": m.status or None,
         "stacks": ({"sandboxes": sum(1 for x in stk_info["stk"] if x), "samples": sum(n for n in stk_info["stk_n"] if n)}
                    if any(x is not None for x in stk_info["stk"]) else None),
+        "stacks_every": m.stacks_every,
     }  # fmt: skip
 
     def annotate(rollouts):
@@ -925,7 +928,9 @@ def timeline_text(raw, which=None):
                      + ("" if not I.stk else f", stacks off: {I.stk.get('why')}" if not I.stk.get("on")
                         else f", stacks: {sum(c.get('n') or 0 for c in I.chunks)} samples in {len(I.chunks)} chunks at {I.stk.get('rate')} Hz"
                         + (f" (the agent, {I.stk_skip}, is not a Python process: no stacks of it)" if I.stk_skip else "")
-                        + (" (the agent process was not sampled)" if I.stk_miss else "")))
+                        + (" (the agent process was not sampled)" if I.stk_miss else ""))
+                     + (f", no stacks: this run sampled 1 sandbox in {m.stacks_every} (AGPROF_SANDBOX_STACKS={m.stacks_every})"
+                        if not I.stk and b.get("role") == "env" and (m.stacks_every or 0) > 1 else ""))
     rows = []
     for t, ev in m.tevs.get(th, ()):
         rows.append((t, None, "event", ev, ""))
