@@ -206,14 +206,14 @@ function paneWall(p, id) {
 // thread: open zoomed on that thread's root (a flame with one root per thread)
 function paneCpu(p, key, thread) {
   const F = R.flames[key];
-  const tot = Object.values(F.stacks).reduce((a, b) => a + b, 0);
-  p.innerHTML = `<div class="small">py-spy, ${fmtN(tot)} samples at ${esc(F.rate_hz)} Hz over ${fmtS(F.window[1] - F.window[0])} (t = ${fmtS(F.window[0])} → ${fmtS(F.window[1])}) of <b>${esc(key)}</b>${F.thread ? `, its ${esc(F.thread)} thread only (“${esc(SRV_IDLE)}” is the loop waiting for I/O: ${pct((F.idle_samples || 0) / Math.max(1, F.total_samples || tot))} of the samples)` : ""}. Hatched red frames are blocking calls (waits, locks, sleeps, socket reads, CUDA syncs).</div>
+  const tot = Object.values(F.stacks).reduce((a, b) => a + b, 0), root = stacksToTree(F.stacks, key);
+  const z = thread && root.ch.find((c) => c.name.endsWith(": " + thread));
+  p.innerHTML = `<div class="small">py-spy, ${fmtN(tot)} samples${z ? ` (${fmtN(z.v)} of them in its ${esc(thread)} thread)` : ""} at ${esc(F.rate_hz)} Hz over ${fmtS(F.window[1] - F.window[0])} (t = ${fmtS(F.window[0])} → ${fmtS(F.window[1])}) of <b>${esc(key)}</b>${F.thread ? `, its ${esc(F.thread)} thread only (“${esc(SRV_IDLE)}” is the loop waiting for I/O: ${pct((F.idle_samples || 0) / Math.max(1, F.total_samples || tot))} of the samples)` : ""}. Hatched red frames are blocking calls (waits, locks, sleeps, socket reads, CUDA syncs).</div>
   <div class="crumbs"></div><canvas class="flame"></canvas>
   <div class="legend" style="border:0;padding:0">${Object.entries(KIND_COL).map(([k, c]) => `<span><i style="background:var(${c})"></i>${{ block: "blocking", torch: "torch / CUDA", vllm: "vLLM", trl: "TRL", io: "asyncio / HTTP / IPC", py: "other Python", native: "native" }[k]}</span>`).join("")}</div>
   <h4 style="margin:8px 0 0;font-size:14px">Top self time</h4><div class="selftop"></div>`;
-  const root = stacksToTree(F.stacks, key);
   const fl = new Flame($("canvas", p), root, { color: (n) => cssv(KIND_COL[frameKind(n.name)]), hatch: (n) => frameKind(n.name) === "block", kind: (n) => KIND_LABEL[frameKind(n.name)], fmt: (v) => `${fmtN(v)} samples (${fmtS(v / F.rate_hz)})`, onZoom: (a, f) => crumbs($(".crumbs", p), a, f) });
-  const z = thread && root.ch.find((c) => c.name.endsWith(": " + thread)); if (z) { fl.zoom = z; fl.draw(); }
+  if (z) { fl.zoom = z; fl.draw(); }
   // self time table (of that thread only when zoomed on one)
   const self = new Map();
   for (const [st, n] of Object.entries(F.stacks)) if (!z || st.startsWith(z.name + ";")) { const f = st.split(";").pop(); self.set(f, (self.get(f) || 0) + n); }

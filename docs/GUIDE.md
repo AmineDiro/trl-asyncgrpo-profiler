@@ -108,9 +108,9 @@ Every lane shares one time axis. The strip at the top is the whole run with the 
 
 **queue depth.** Samples waiting in the queue between the rollout worker and trainer rank 0.
 
-**TRL rollout worker event loop.** The moments the rollout worker's asyncio loop was blocked by code that did not yield, darker the longer (1 s and more is full). The rollout worker's **Event loop** tab in the drilldown lists the stalls with the loop thread's stacks during each one, its split into on CPU, waiting for a core and off CPU, and the blocked time by function.
+**TRL rollout worker event loop.** The moments the rollout worker's asyncio loop was blocked by code that did not yield, darker the longer (1 s and more is full). The rollout worker's **Event loop stalls** and **Event loop flame** tabs in the drilldown say what blocked it ([Rollout worker](#rollout-worker)).
 
-**OpenEnv server event loop.** With the OpenEnv server ([SANDBOX.md](SANDBOX.md#the-openenv-server)) under `agprof exec --out`: the moments its one event loop was blocked, darker the longer, and a line for the CPU of the loop's thread. With several servers it is one summary row that a click opens into one row per server. A click on a server's row opens its view in the drilldown, with its stalls and CPU stacks.
+**OpenEnv server event loop.** With the OpenEnv server ([SANDBOX.md](SANDBOX.md#the-openenv-server)) under `agprof exec --out`: the moments its one event loop was blocked, darker the longer, and a line for the CPU of the loop's thread. With several servers it is one summary row that a click opens into one row per server. A click on a server's row opens its view in the drilldown, with the same **Event loop stalls** and **Event loop flame** tabs as the rollout worker ([Rollout worker](#rollout-worker)).
 
 **sandboxes.** With sandboxed rollouts: how many sandboxes are alive, stacked by state (busy, idle, starting, stopping), counted from the sandboxes table, so a capture without telemetry has it too. A dashed line at the cap and the part of starting spent waiting for a start slot appear only when the server had `MAX_CONCURRENT_ENVS` or `OPENENV_HARBOR_MAX_SANDBOX_STARTS` set; with several servers the line is their sum (`sandbox cap: 8 servers × 48 = 384`). A click lists the rollouts alive at that moment. With Harbor in the rollout child there is no OpenEnv server lane: sandbox calls run on the rollout worker's loop, so their stalls show in its lane.
 
@@ -240,6 +240,12 @@ A vertical band of the same colour in the right chart is a wave of requests that
 ![Requests](../figures/drill-requests.png)
 
 **Wall-time flame**, **CPU stacks**, **Resources**: as for the trainer, for the rollout child process. The Resources tab adds loopback traffic.
+
+**CPU stacks (native frames)**: with AGPROF_PYSPY_NATIVE=1, a second py-spy at 20 Hz that also unwinds C code ([TOOLS.md](TOOLS.md#cpu-stacks-under-tool-code)).
+
+**Event loop stalls** (with `stall` records; each OpenEnv server's view has the same tab). A stall is a wake-up of the loop's 100 ms heartbeat that came 50 ms or more late: nothing else on the loop ran meanwhile. The top line gives the stalls in the window, the time they blocked the loop and the longest, and a bar splits that time into on CPU, waiting for a core and off CPU (sleep, I/O, the GIL or a lock). **Blocked time by cause** adds up each stall's length by what it was blocked in: the innermost frame of the running callback outside the standard library (a stall's samples can split it over several), `[GIL: thread] frame` when py-spy saw another thread holding the GIL (`profiler thread` marks the profiler's own), `inside the loop, no Python callback (...)` when the loop thread was in the loop's own code, or `no stack recorded`. Under it, one mark per stall on the window's time axis, its height the stall's length and its colour its main cause. A click on a cause dims the other stalls and opens the one with the most time in that cause; a click on a mark opens that stall. The open stall (the longest by default) gives its CPU split, the GIL holder, the other threads' CPU, garbage collections and tasks, the stack it is counted on as a flame (the cause frame in the cause's colour), and every thread of its py-spy dump.
+
+**Event loop flame**: the loop thread's CPU stacks. For the rollout worker, CPU stacks opened on its loop thread; for an OpenEnv server, its loop thread's py-spy samples, with time spent waiting for I/O folded into one "event loop idle" block.
 
 **Tools**: present when the run recorded tool calls. See [Tool calls](#tool-calls).
 

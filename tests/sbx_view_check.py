@@ -151,16 +151,28 @@ def envsrv_check(page, sfx):
     page.evaluate("zoomTo(0, 1e6)"); page.wait_for_timeout(400)
     # the stall open by default is the longest; a click on another mark of the strip opens that one
     L = "R.srv[0].stalls || {stalls: R.srv[0].lag.map(([t, d]) => ({t, d}))}"
-    i_long = page.evaluate(f"(() => {{ const a = ({L}).stalls; return a.indexOf(a.reduce((x, y) => (y.d > x.d ? y : x))); }})()")
+    i_long = page.evaluate(f"(() => {{ const a = ({L}).stalls.slice().sort((x, y) => x.t - y.t); return a.indexOf(a.reduce((x, y) => (y.d > x.d ? y : x))); }})()")
     need(page.evaluate("LOOPV.envsrv_0.sel") == i_long and page.locator("#d-pane .loop-open").count() == 1, f"the longest stall is open ({page.evaluate('LOOPV.envsrv_0.sel')} vs {i_long})")
     if page.evaluate("!!R.srv[0].stalls"):  # stalls with stacks: blocked time by cause, the strip, one open with its stack as a flame
         pane = page.locator("#d-pane").inner_text()
         need("Blocked time by cause" in pane and "Stalls over the window" in pane and page.locator("#d-pane .loop-fns tr[data-fn]").count() >= 1, "Event loop stalls gives the blocked time by cause and the strip")
         det = page.locator("#d-pane .loop-open").inner_text()
-        need(page.locator("#d-pane .loop-open canvas.loop-flame").count() == 1 or "No stack" in det, f"the open stall draws its stack as a flame ({det[:160]!r})")
+        need(page.locator("#d-pane .loop-open canvas.loop-flame").count() == 1 or (args.quick and "No stack recorded for this stall." in det), f"the open stall draws its stack as a flame ({det[:160]!r})")
         if not args.quick:
             need("_untar (harbor/environments/base.py)" in pane and "Task-12: Trial.run" in det and "on CPU 80%" in det and "57 samples" in det,
                  f"the open stall gives its cause, task, CPU split and samples ({det[:200]!r})")
+            # the flame's frames on the left edge, root to leaf: the _untar frame holds 45 of the 57 samples
+            box = page.locator("#d-pane canvas.loop-flame").bounding_box(); tips = []
+            for k in range(8):
+                page.mouse.move(box["x"] + 10, box["y"] + 19 * k + 9); page.wait_for_timeout(60); tips.append(page.locator("#tip").inner_text())
+            need(any("_untar" in x and "45 of 57 samples" in x for x in tips), f"hovering the stall's flame gives the cause frame's samples ({[x[:60] for x in tips]})")
+            page.mouse.move(0, 0)
+        # the causes' blocked times add up to the blocked total (every row shown)
+        if page.locator("#d-pane .loop-fns tr[data-fn]").count() < 12:
+            sec = lambda x: float(x.split()[0]) / (1000 if x.split()[1] == "ms" else 1)
+            rows = page.evaluate("[...document.querySelectorAll('#d-pane .loop-fns tr[data-fn] td:nth-child(3)')].map((t) => t.innerText)")
+            tot = page.evaluate("document.querySelector('#d-pane p b:nth-of-type(2)').innerText")
+            need(abs(sum(sec(r) for r in rows) - sec(tot)) <= 0.01 + 0.005 * len(rows) + 0.01 * sec(tot), f"the causes add up to the blocked total ({rows} vs {tot})")
         page.locator("#drill").screenshot(path=str(out / f"envsrv-stall-open{sfx}.png"))
         other = page.evaluate(f"[...document.querySelectorAll('#d-pane .loop-strip rect')].map((r) => +r.dataset.i).find((i) => i !== {i_long})")
         if other is not None:
@@ -170,6 +182,7 @@ def envsrv_check(page, sfx):
         fn, ids = page.evaluate("(() => { const tr = document.querySelector('#d-pane .loop-fns tr[data-fn]'); return [tr.dataset.fn, tr.querySelector('td:last-child').innerText]; })()")
         page.locator("#d-pane .loop-fns tr[data-fn]").nth(0).click(); page.wait_for_timeout(300)
         lit = page.locator("#d-pane .loop-strip rect:not(.off)").count(); allr = page.locator("#d-pane .loop-strip rect").count()
+        need(f"Cause {fn}" in page.locator("#d-pane .loop-open").inner_text(), f"the stall opened by a click on a cause is counted under that cause ({fn!r})")
         need(lit == int(ids.split()[0]) and (lit < allr or page.locator("#d-pane .loop-fns tr[data-fn]").count() == 1) and page.evaluate("!document.querySelector(`#d-pane .loop-strip rect[data-i='${LOOPV.envsrv_0.sel}']`).classList.contains('off')"),
              f"a click on a cause leaves only its stalls lit on the strip and opens one of them ({fn!r}: {lit} of {allr} lit, {ids})")
         if not args.quick:

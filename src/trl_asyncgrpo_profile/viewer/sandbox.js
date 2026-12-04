@@ -1212,12 +1212,11 @@ function srvLagLine(html = true) {
   const hi = R.srv.filter(srvHigh); if (!hi.length) return "";
   return hi.map((s) => `the OpenEnv server${R.srv.length > 1 ? " " + s.i : ""} event loop was blocked ${fmtS(s.lag_s)} in total over ${fmtI(s.lag_n)} stalls (${pct(s.lag_s / Math.max(1e-9, s.span_s))} of its ${fmtS(s.span_s)}), max ${fmtS(s.lag_max_s)}`).join("; ") + (html ? ` (<button class="lnk srv-go" data-srv="${esc(hi[0].key)}">OpenEnv server lane</button>)` : " (OpenEnv server lane)");
 }
-// stalls and loop-thread CPU of one server between a and b
+// the stalls of one server between a and b: how many, and the blocked time inside [a, b]
 function srvIn(s, a, b) {
-  let n = 0, tot = 0, mx = 0, c = 0, dt = 0;
-  for (const [t, d] of s.lag) { const v = Math.min(b, t + d) - Math.max(a, t); if (v > 0) { n++; tot += v; mx = Math.max(mx, d); } }
-  for (const [t0, t1, sh] of s.cpu) { const v = Math.min(b, t1) - Math.max(a, t0); if (v > 0) { c += sh * v; dt += v; } }
-  return { n, tot, mx, cpu: dt ? c / dt : null };
+  let n = 0, tot = 0;
+  for (const [t, d] of s.lag) { const v = Math.min(b, t + d) - Math.max(a, t); if (v > 0) { n++; tot += v; } }
+  return { n, tot };
 }
 function srvWire(el) { $$(".srv-go", el).forEach((b) => (b.onclick = (e) => { e.stopPropagation(); srvOpen(+b.dataset.srv.slice(7)); })); }
 // the OpenEnv servers' drilldown section: SRVV.cur is the server open (an index into R.srv), null for the table

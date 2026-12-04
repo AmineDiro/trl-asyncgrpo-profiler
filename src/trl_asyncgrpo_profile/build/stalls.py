@@ -1,5 +1,5 @@
 """
-The `stall` records of one event loop (capture/stalls.py) -> what the viewer's Event loop tab draws, or None when the
+The `stall` records of one event loop (capture/stalls.py) -> what the viewer's Event loop stalls tab draws, or None when the
 loop has none (older captures).
 
     {"loop": "asyncio" | "uvloop", "frames": [label], "stacks": [[[frame index, ...] root to leaf, b, f]],

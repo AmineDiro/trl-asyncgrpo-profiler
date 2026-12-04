@@ -198,7 +198,7 @@ One `stall` record per stall; its fields are in [FORMAT.md](FORMAT.md#stall-reco
 
 Nothing in the loop is patched, so the same code works on asyncio and uvloop.
 
-The builder (`build/stalls.py`) adds to each stall its `dump` (every thread with py-spy's status, the loop thread first), `pd` (seconds from the stall's start to py-spy's start, and how long py-spy took), and `gil` / `gst` (the thread py-spy saw holding the GIL, when it isn't the loop thread, and its stack). The viewer's stall view shows the dump, names the GIL holder, and "Blocked time by function" counts a stall with another thread holding the GIL under `[thread] its innermost frame`; a stall with no sample, under the loop thread's frame in the dump.
+The builder (`build/stalls.py`) adds to each stall its `dump` (every thread with py-spy's status, the loop thread first), `pd` (seconds from the stall's start to py-spy's start, and how long py-spy took), and `gil` / `gst` (the thread py-spy saw holding the GIL, when it isn't the loop thread, and its stack). The viewer's **Event loop stalls** tab ([GUIDE.md](GUIDE.md#rollout-worker)) shows the dump, names the GIL holder, and "Blocked time by cause" counts a stall with another thread holding the GIL under `[GIL: thread] frame` (that thread's innermost frame); a stall with no sample, under the loop thread's frame in the dump.
 
 Late wake-ups are kept per beat until the watchdog writes their record, so a watchdog that was short of the GIL while several stalls went by still writes one record for each (without samples), and those still pending when the heartbeat stops are written before the watchdog exits.
 
