@@ -23,6 +23,8 @@ const fmtS = (s) => {
   return Math.floor(m / 60) + "h " + (m % 60) + "m";
 };
 const pct = (x, d = 0) => (x == null || !isFinite(x) ? "–" : (100 * x).toFixed(d) + "%");
+// a round axis step (1, 2 or 5 x 10^k) for `span` over `px` pixels: about one label every 90 px
+function niceStep(span, px) { const raw = span / Math.max(1, px / 90), p = Math.pow(10, Math.floor(Math.log10(raw))); return [1, 2, 5, 10].map((m) => m * p).find((s) => s >= raw * 0.999); }
 const fmtN = (x) => {
   if (x == null || !isFinite(x)) return "–";
   const a = Math.abs(x);

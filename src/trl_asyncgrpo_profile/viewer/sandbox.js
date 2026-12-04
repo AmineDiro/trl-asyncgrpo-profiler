@@ -194,7 +194,6 @@ function sbxCapNote() {
   return `<span class="chip">${cap.envs ? (cap.several ? esc(cap.envsTxt) : `MAX_CONCURRENT_ENVS <b>${cap.envs}</b>`) : ""}${cap.envs && cap.starts ? " · " : ""}${cap.starts ? esc(cap.startsTxt) : ""}${waited ? ` · <b>${waited}</b> waited for a start slot` : ""}</span>`;
 }
 const fmtAxis = (t, step) => (step >= 1 ? t.toFixed(0) : t.toFixed(Math.min(3, Math.ceil(-Math.log10(step) - 1e-9)))) + " s";
-function niceStep(span, px) { const raw = span / Math.max(1, px / 90), p = Math.pow(10, Math.floor(Math.log10(raw))); return [1, 2, 5, 10].map((m) => m * p).find((s) => s >= raw * 0.999); }
 // one rollout's phases at their real places on [r.base, r.base + mx], as positioned spans (no layout math in JS)
 function sbxPhaseBar(r, mx) {
   const S = R.sbx.S, e = R.sbx.ext.get(r.g) || {}, L = (t) => (100 * (t - r.base)) / mx;

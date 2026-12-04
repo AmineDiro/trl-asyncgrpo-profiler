@@ -73,7 +73,7 @@ function drawOverview() {
   ctx.fillStyle = cssv("--ink");
   for (const xx of [a, b]) ctx.fillRect(xx - 3, (h - 20) / 2 - 7, 6, 18);
   ctx.fillStyle = cssv("--muted"); ctx.font = `12px ${cssv("--font-mono")}`;
-  for (let t = 0; t <= R.T; t += niceStep(R.T / 10)) ctx.fillText(fmtS(t).replace(" ", ""), x(t) + 2, h - 3);
+  for (let t = 0, st = niceStep(R.T, w - TL.lab); t <= R.T; t += st) ctx.fillText(fmtS(t).replace(" ", ""), x(t) + 2, h - 3);
   if (TL.hover) { ctx.fillStyle = cssv("--ink"); ctx.fillRect(x(TL.hover.t) - 0.5, 0, 1, h - 16); }
   if (playT != null) { ctx.fillStyle = cssv("--heat3"); ctx.fillRect(x(playT) - 1, 0, 2, h); }
   TL.ox = x; TL.ow = w;
@@ -116,7 +116,6 @@ function stepPartsText(s) {
   const dur = s.t1 - s.t0;
   return `Waiting for data <b>${fmtS(p.wait)}</b> (${pct(p.wait / Math.max(1e-9, dur))} of the step), then computing: <b>${fmtN(p.mb)}</b> micro-batch${p.mb === 1 ? "" : "es"}, forward <b>${fmtS(p.fwd)}</b>, backward <b>${fmtS(p.bwd)}</b>.${p.first != null ? ` The first forward starts ${fmtS(p.first - s.t0)} into the step.` : ""}`;
 }
-function niceStep(x) { const p = Math.pow(10, Math.floor(Math.log10(x))); const m = x / p; return (m < 1.5 ? 1 : m < 3.5 ? 2 : m < 7.5 ? 5 : 10) * p; }
 function drawLanes() {
   tlRows();
   const c = $("#lanes");
@@ -127,7 +126,7 @@ function drawLanes() {
   ctx.fillStyle = cssv("--panel"); ctx.fillRect(0, 0, w, h);
   // grid
   ctx.font = `12px ${cssv("--font-mono")}`; ctx.fillStyle = cssv("--muted"); ctx.strokeStyle = cssv("--soft"); ctx.lineWidth = 1;
-  const gs = niceStep((v1 - v0) / 8);
+  const gs = niceStep(v1 - v0, w - TL.lab);
   for (let t = Math.ceil(v0 / gs) * gs; t <= v1; t += gs) { const xx = X(t); ctx.beginPath(); ctx.moveTo(xx, 20); ctx.lineTo(xx, h); ctx.stroke(); ctx.fillText(fmtS(t).replace(" ", ""), xx + 2, 14); }
   const clipL = TL.lab;
   for (const r of TL.rows) {
