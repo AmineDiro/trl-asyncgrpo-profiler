@@ -3,10 +3,22 @@
 import bisect
 import collections
 
+from .util import merge, quantile
 
-def _q(v, q):
-    v = sorted(v)
-    return round(v[min(len(v) - 1, int(q * len(v)))], 3) if v else None
+
+def count_at(ts, starts, ends, weights=None):
+    """At each time of `ts`, the sum of the weights (1 each by default) of the intervals started and not yet ended."""
+    ev = sorted([(s, w) for s, w in zip(starts, weights or [1] * len(starts))] + [(e, -w) for e, w in zip(ends, weights or [1] * len(ends))])
+    t = [e[0] for e in ev]
+    acc, run = [], 0
+    for _, w in ev:
+        run += w
+        acc.append(run)
+    out = []
+    for x in ts:
+        i = bisect.bisect_right(t, x) - 1
+        out.append(acc[i] if i >= 0 else 0)
+    return out
 
 
 def covered(turns):
@@ -36,8 +48,8 @@ def build_waits(rollout, T0, END):
     groups = []
     for (what, site, n), rs in by.items():
         d = [r["t1"] - r["t0"] for r in rs]
-        groups.append({"what": what, "site": site, "permits": n, "count": len(rs), "total_s": round(sum(d), 2), "p50_s": _q(d, 0.5),
-                       "p90_s": _q(d, 0.9), "max_s": round(max(d), 3), "max_waiters": max((r.get("waiters") or 0) for r in rs)})  # fmt: skip
+        groups.append({"what": what, "site": site, "permits": n, "count": len(rs), "total_s": round(sum(d), 2), "p50_s": quantile(d, 0.5),
+                       "p90_s": quantile(d, 0.9), "max_s": round(max(d), 3), "max_waiters": max((r.get("waiters") or 0) for r in rs)})  # fmt: skip
     groups.sort(key=lambda g: -g["total_s"])
     return {"groups": groups[:40], "count": len(recs), "total_s": round(sum(r["t1"] - r["t0"] for r in recs), 1)}
 
@@ -94,15 +106,7 @@ def build_task_waits(rollout, req_done, T0, END, ts):
     for r in recs:
         if r.get("src") == "span" and r.get("ro") is not None:
             spans[(r["ro"], r.get("sub"))].append((r["t0"], r["t1"]))
-    merged = {}
-    for k, ivs in spans.items():
-        out = []
-        for a, b in sorted(ivs):
-            if out and a <= out[-1][1]:
-                out[-1][1] = max(out[-1][1], b)
-            else:
-                out.append([a, b])
-        merged[k] = out
+    merged = {k: merge(ivs) for k, ivs in spans.items()}
     kept, covered_n = [], 0
     for r in recs:
         if r.get("src") != "span" and r.get("ro") is not None:
@@ -198,7 +202,7 @@ def build_task_waits(rollout, req_done, T0, END, ts):
         tn = own_names.get((site, span, own))
         rows.append({"site": site, "src": "span" if span else "sampled", "own_task": own, "task_name": next(iter(tn)) if tn and len(tn) == 1 else None,
                      "count": len(d), "total_task_s": round(sum(d), 1),
-                     "share": None if own or not task_s else round(sum(d) / task_s, 4), "p50_s": _q(d, 0.5), "p90_s": _q(d, 0.9),
+                     "share": None if own or not task_s else round(sum(d) / task_s, 4), "p50_s": quantile(d, 0.5), "p90_s": quantile(d, 0.9),
                      "max_s": round(max(d), 3)})  # fmt: skip
     rows.sort(key=lambda g: -g["total_task_s"])
     table["rows"] = rows[:40]
@@ -214,16 +218,9 @@ def build_task_waits(rollout, req_done, T0, END, ts):
     series = None
     counted = [r for r in kept if r.get("sub") is not None]
     if counted and ts:
-        ev = sorted([(r["t0"], 1) for r in counted] + [(r["t1"], -1) for r in counted])
-        t, acc, run = [e[0] for e in ev], [], 0
-        for _, w in ev:
-            run += w
-            acc.append(run)
         first, last = counted[0]["t0"], max(r["t1"] for r in counted)
-        series = []
-        for x in ts:
-            i = bisect.bisect_right(t, x) - 1
-            series.append((acc[i] if i >= 0 else 0) if first - 1 <= x <= last + 1 else None)
+        n = count_at(ts, [r["t0"] for r in counted], [r["t1"] for r in counted])
+        series = [v if first - 1 <= x <= last + 1 else None for x, v in zip(ts, n)]
     summ = {"tasks": len(by_task), "task_s": round(task_s, 1), "time": time, "waits": len(kept), "sites": rows[:8]}
     return (table if kept or task_s else None), series, summ
 
@@ -297,26 +294,13 @@ def build_tools(rollout, req_done, T0, END, ts):
     tools["limits_auto"] = limits_auto
 
     # how many calls wait and run at each series sample, and how many pool slots the running ones hold
-    def count_at(starts, ends, weights=None):
-        ev = sorted([(s, w) for s, w in zip(starts, weights or [1] * len(starts))] + [(e, -w) for e, w in zip(ends, weights or [1] * len(ends))])
-        t = [e[0] for e in ev]
-        acc, run = [], 0
-        for _, w in ev:
-            run += w
-            acc.append(run)
-        out = []
-        for x in ts:
-            i = bisect.bisect_right(t, x) - 1
-            out.append(acc[i] if i >= 0 else 0)
-        return out
-
     series = None
     if recs and ts:
         slots = [int((r.get("a") or {}).get("slots") or 1) for r in tot]
         series = {
-            "waiting": count_at([r["tq"] for r in tot], [r["t0"] for r in tot]),
-            "running": count_at([r["t0"] for r in tot], [r["t1"] for r in tot]),
-            "slots_held": count_at([r["t0"] for r in tot], [r["t1"] for r in tot], slots),
+            "waiting": count_at(ts, [r["tq"] for r in tot], [r["t0"] for r in tot]),
+            "running": count_at(ts, [r["t0"] for r in tot], [r["t1"] for r in tot]),
+            "slots_held": count_at(ts, [r["t0"] for r in tot], [r["t1"] for r in tot], slots),
         }
         last = max(r["t1"] for r in recs)
         first = min(r["tq"] for r in recs)
@@ -420,8 +404,8 @@ def build_tools(rollout, req_done, T0, END, ts):
                 by[names[i]][1] += x
         summ["rollout_time_share_by_tool"] = {n: {"wait": round(v[0] / wall, 4), "run": round(v[1] / wall, 4)} for n, v in by.items()} if wall else {}
     summ["by_tool"] = {
-        n: {"calls": len(v["run"]), "failed": v["fail"], "wait_p50_s": _q(v["wait"], 0.5), "wait_p90_s": _q(v["wait"], 0.9),
-            "wait_max_s": round(max(v["wait"]), 3), "run_p50_s": _q(v["run"], 0.5), "run_p90_s": _q(v["run"], 0.9),
+        n: {"calls": len(v["run"]), "failed": v["fail"], "wait_p50_s": quantile(v["wait"], 0.5), "wait_p90_s": quantile(v["wait"], 0.9),
+            "wait_max_s": round(max(v["wait"]), 3), "run_p50_s": quantile(v["run"], 0.5), "run_p90_s": quantile(v["run"], 0.9),
             "run_max_s": round(max(v["run"]), 3), "wait_total_s": round(sum(v["wait"]), 1), "run_total_s": round(sum(v["run"]), 1)}
         for n, v in per_name.items() if v["run"]
     }  # fmt: skip

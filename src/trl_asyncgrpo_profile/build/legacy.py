@@ -15,6 +15,9 @@ import os
 import re
 import sys
 
+from .util import clean_frame, merge, quantile, subtract, union_len
+from .util import jl as read_jl
+
 
 # Training arguments whose text values say how the run was set up and cannot name a person, a place or a secret.
 CONFIG_TEXT_KEYS = {"optim", "lr_scheduler_type", "loss_type", "save_strategy", "eval_strategy", "logging_strategy", "dtype",
@@ -45,20 +48,8 @@ def build_run(RAW, NAME, warmup_steps=5):
     WARMUP_STEPS = warmup_steps
 
 
-    def jl(name):
-        path = os.path.join(RAW, name)
-        if not os.path.exists(path):
-            return []
-        out = []
-        with open(path) as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    try:
-                        out.append(json.loads(line))
-                    except json.JSONDecodeError:
-                        pass  # a line cut by the last copy
-        return out
+    def jl(name):  # telemetry and probe records have no `k`
+        return read_jl(os.path.join(RAW, name), need_k=False)
 
 
     def jload(name, default=None):
@@ -69,50 +60,8 @@ def build_run(RAW, NAME, warmup_steps=5):
             return json.load(f)
 
 
-    def r3(x):
-        return None if x is None or (isinstance(x, float) and not math.isfinite(x)) else round(x, 3)
-
-
-    def r2(x):
-        return None if x is None or (isinstance(x, float) and not math.isfinite(x)) else round(x, 2)
-
-
-    def union_len(intervals):
-        total, end = 0.0, -math.inf
-        for a, b in sorted(intervals):
-            if b <= end:
-                continue
-            total += b - max(a, end)
-            end = b
-        return total
-
-
-    def subtract(a, b):
-        """The parts of the intervals `a` that no interval of `b` covers. Both sorted and non-overlapping."""
-        out, j = [], 0
-        for x0, x1 in a:
-            cur = x0
-            while j < len(b) and b[j][1] <= cur:
-                j += 1
-            k = j
-            while k < len(b) and b[k][0] < x1:
-                if b[k][0] > cur:
-                    out.append((cur, b[k][0]))
-                cur = max(cur, b[k][1])
-                k += 1
-            if cur < x1:
-                out.append((cur, x1))
-        return out
-
-
-    def merge(intervals, gap=0.0):
-        out = []
-        for a, b in sorted(intervals):
-            if out and a <= out[-1][1] + gap:
-                out[-1][1] = max(out[-1][1], b)
-            else:
-                out.append([a, b])
-        return out
+    def rnd(x, n=3):
+        return None if x is None or (isinstance(x, float) and not math.isfinite(x)) else round(x, n)
 
 
     # ---------------------------------------------------------------------------------------------------------------------
@@ -173,7 +122,7 @@ def build_run(RAW, NAME, warmup_steps=5):
     for r in spans_raw:
         if r["t1"] < T0 or r["t0"] > END:
             continue
-        s = {"lane": r["lane"], "name": r["name"], "t0": r3(rel(r["t0"])), "t1": r3(rel(r["t1"])), "step": r["step"]}
+        s = {"lane": r["lane"], "name": r["name"], "t0": rnd(rel(r["t0"])), "t1": rnd(rel(r["t1"])), "step": r["step"]}
         if r.get("attrs"):
             s["attrs"] = r["attrs"]
         spans.append(s)
@@ -192,7 +141,7 @@ def build_run(RAW, NAME, warmup_steps=5):
     engines = sorted({int(p["role"].split("_")[-1]) for p in processes if p["role"].startswith("vllm_engine_")}) or [0]
     for a, b, step in paused:
         for e in engines:
-            spans.append({"lane": f"vllm_{e}", "name": "paused", "t0": r3(rel(a)), "t1": r3(rel(b)), "step": step})
+            spans.append({"lane": f"vllm_{e}", "name": "paused", "t0": rnd(rel(a)), "t1": rnd(rel(b)), "step": step})
     spans.sort(key=lambda s: (s["lane"], s["t0"]))
 
     # ---------------------------------------------------------------------------------------------------------------------
@@ -227,9 +176,9 @@ def build_run(RAW, NAME, warmup_steps=5):
         d = done.get(rid)
         requests.append(
             [
-                r3(rel(a["t0"])),
+                rnd(rel(a["t0"])),
                 None,  # non-streaming requests: the first-token time is not observable from the client
-                r3(rel(d["t1"])) if d else None,
+                rnd(rel(d["t1"])) if d else None,
                 None,  # the API server load-balances across DP engines and does not report which one served a request
                 a["p"],
                 d["c"] if d else None,
@@ -264,21 +213,21 @@ def build_run(RAW, NAME, warmup_steps=5):
         lg = logs.get(k, {})
         row = {
             "step": k,
-            "t0": r3(rel(sp["t0"])),
-            "t1": r3(rel(sp["t1"])),
-            "duration_s": r3(sp["t1"] - sp["t0"]),
-            "fetch_s": r3(a["fetch"]),
-            "wait_data_s": r3(a["wait_data"]),
-            "collate_s": r3(a["collate"]),
-            "forward_s": r3(a["forward"]),
-            "backward_s": r3(a["backward"]),
-            "clip_s": r3(a["clip"]),
-            "optimizer_s": r3(a["optimizer"]),
-            "sync_s": r3(a["sync"]),
-            "sync_pause_s": r3(a["sync_pause"]),
-            "sync_transfer_s": r3(a["sync_transfer"]),
-            "sync_resume_s": r3(a["sync_resume"]),
-            "log_s": r3(a["log"]),
+            "t0": rnd(rel(sp["t0"])),
+            "t1": rnd(rel(sp["t1"])),
+            "duration_s": rnd(sp["t1"] - sp["t0"]),
+            "fetch_s": rnd(a["fetch"]),
+            "wait_data_s": rnd(a["wait_data"]),
+            "collate_s": rnd(a["collate"]),
+            "forward_s": rnd(a["forward"]),
+            "backward_s": rnd(a["backward"]),
+            "clip_s": rnd(a["clip"]),
+            "optimizer_s": rnd(a["optimizer"]),
+            "sync_s": rnd(a["sync"]),
+            "sync_pause_s": rnd(a["sync_pause"]),
+            "sync_transfer_s": rnd(a["sync_transfer"]),
+            "sync_resume_s": rnd(a["sync_resume"]),
+            "log_s": rnd(a["log"]),
             "tokens": lg.get("batch/forwarded_tokens_per_step"),
             "trained_tokens": lg.get("batch/trained_tokens_per_step"),
             "samples": lg.get("batch/samples_per_step"),
@@ -291,13 +240,13 @@ def build_run(RAW, NAME, warmup_steps=5):
             "warmup": k <= WARMUP_STEPS,
             "profiled": k in prof_steps,
             "pyspy": bool(pyspy_window and sp["t1"] > pyspy_window[0] and sp["t0"] < pyspy_window[1]),
-            "metrics": {kk: (r3(v) if isinstance(v, float) else v) for kk, v in lg.items()},
+            "metrics": {kk: (rnd(v) if isinstance(v, float) else v) for kk, v in lg.items()},
         }
         for lane in trainer:
             if lane == "trainer_r0":
                 continue
             b = by_step[(lane, k)]
-            row[lane] = {n: r3(b[n]) for n in ("fetch", "wait_data", "forward", "backward", "clip", "optimizer", "sync")}
+            row[lane] = {n: rnd(b[n]) for n in ("fetch", "wait_data", "forward", "backward", "clip", "optimizer", "sync")}
         # torch allocator numbers per rank at the end of the step (absent in captures made before they were recorded)
         mem = {lane: m for lane in trainer for m in [mem_by_step.get((lane, k))] if m}
         if mem:
@@ -331,7 +280,7 @@ def build_run(RAW, NAME, warmup_steps=5):
             if old_key in r["proc"]:
                 r["proc"][new_key] = r["proc"].pop(old_key)
     ts = [r["t"] for r in tel]
-    series = {"t": [r3(rel(t)) for t in ts]}
+    series = {"t": [rnd(rel(t)) for t in ts]}
 
     # Which GPUs are the run's, and what runs on each, from the pids NVML reports per device. NVML numbers a job's GPUs
     # from 0, so a GPU is its UUID: the sidecar's GPUs, then those of the GPU logs `agprof exec --out` writes from a job
@@ -406,8 +355,8 @@ def build_run(RAW, NAME, warmup_steps=5):
         for t, row in s["at"]:
             d = row.get(nv_idx, {})
             g["util"].append(d.get("util"))
-            g["mem_gb"].append(r2(d.get("mem_gb")))
-            g["power_w"].append(r2(d.get("power_w")))
+            g["mem_gb"].append(rnd(d.get("mem_gb"), 2))
+            g["power_w"].append(rnd(d.get("power_w"), 2))
             g["sm_clock_mhz"].append(d.get("sm_clock_mhz"))
             for k in ("nvlink_tx", "nvlink_rx", "pcie_tx", "pcie_rx"):
                 if k not in g_fields:
@@ -416,7 +365,7 @@ def build_run(RAW, NAME, warmup_steps=5):
                 if prev is None or v is None or prev[1].get(k) is None or t <= prev[0]:
                     g[f"{k}_gbs"].append(None)
                 else:
-                    g[f"{k}_gbs"].append(r3((v - prev[1][k]) * g_fields[k]["to_bytes"] / (t - prev[0]) / 1e9))
+                    g[f"{k}_gbs"].append(rnd((v - prev[1][k]) * g_fields[k]["to_bytes"] / (t - prev[0]) / 1e9))
             prev = (t, d)
         series["gpu"][str(job_idx)] = g
 
@@ -430,8 +379,8 @@ def build_run(RAW, NAME, warmup_steps=5):
         p = {"cpu_pct": [], "rss_gb": [], "threads": []}
         for r in tel:
             d = r["proc"].get(pid_role)
-            p["cpu_pct"].append(r2(d["cpu"]) if d else None)
-            p["rss_gb"].append(r2(d["rss_gb"]) if d else None)
+            p["cpu_pct"].append(rnd(d["cpu"], 2) if d else None)
+            p["rss_gb"].append(rnd(d["rss_gb"], 2) if d else None)
             p["threads"].append(d["thr"] if d else None)
         series["proc"][pid_role] = p
 
@@ -439,14 +388,14 @@ def build_run(RAW, NAME, warmup_steps=5):
     prev = None
     for r in tel:
         h = r.get("host") or {}
-        host["cpu_pct"].append(r2(h.get("cpu")))
-        host["mem_used_gb"].append(r2(h.get("mem_used_gb")))
+        host["cpu_pct"].append(rnd(h.get("cpu"), 2))
+        host["mem_used_gb"].append(rnd(h.get("mem_used_gb"), 2))
         for src, dst in (("lo_tx", "net_lo_tx_mbs"), ("lo_rx", "net_lo_rx_mbs"), ("eth_tx", "net_eth_tx_mbs"),
                          ("eth_rx", "net_eth_rx_mbs")):  # fmt: skip
             if prev is None or h.get(src) is None or prev[1].get(src) is None:
                 host[dst].append(None)
             else:
-                host[dst].append(r2((h[src] - prev[1][src]) / (r["t"] - prev[0]) / 1e6))
+                host[dst].append(rnd((h[src] - prev[1][src]) / (r["t"] - prev[0]) / 1e6, 2))
         prev = (r["t"], h)
     series["host"] = host
 
@@ -472,8 +421,8 @@ def build_run(RAW, NAME, warmup_steps=5):
                     dt = t_scrape - prev[0]
                     try:
                         rate = (
-                            r2((d["generation_tokens_total"] - prev[1]["generation_tokens_total"]) / dt),
-                            r2((d["prompt_tokens_total"] - prev[1]["prompt_tokens_total"]) / dt),
+                            rnd((d["generation_tokens_total"] - prev[1]["generation_tokens_total"]) / dt, 2),
+                            rnd((d["prompt_tokens_total"] - prev[1]["prompt_tokens_total"]) / dt, 2),
                             d["num_preemptions_total"] - prev[1]["num_preemptions_total"],
                         )
                     except (KeyError, TypeError):  # a counter this vLLM version does not export
@@ -487,7 +436,7 @@ def build_run(RAW, NAME, warmup_steps=5):
                 new_preempt = 0  # same scrape as the previous tick: no new preemptions counted twice
             v["running"].append(d.get("num_requests_running"))
             v["waiting"].append(d.get("num_requests_waiting"))
-            v["kv_usage"].append(r3(d.get("kv_cache_usage_perc")))
+            v["kv_usage"].append(rnd(d.get("kv_cache_usage_perc")))
             v["gen_tps"].append(rate[0] if rate else None)
             v["prompt_tps"].append(rate[1] if rate else None)
             v["preemptions"].append(new_preempt)
@@ -495,7 +444,7 @@ def build_run(RAW, NAME, warmup_steps=5):
     seen_scrapes = set()
     for r in tel:
         m = r.get("vllm") or {}
-        scrape_s.append(r3(m.get("scrape_s")))
+        scrape_s.append(rnd(m.get("scrape_s")))
         key = m.get("t", r["t"])
         if key not in seen_scrapes:
             seen_scrapes.add(key)
@@ -519,13 +468,13 @@ def build_run(RAW, NAME, warmup_steps=5):
             if p["lat"] is None:
                 lat.append(None)
             elif p["t_done"] > t:
-                lat.append(r3(t - p["t"]))
+                lat.append(rnd(t - p["t"]))
             else:
-                lat.append(r3(p["lat"]))
+                lat.append(rnd(p["lat"]))
         series["vllm_health"] = {"latency_s": lat}
         for e in engines:  # one HTTP endpoint serves every engine, so the same probe applies to each
             series["vllm"][str(e)]["health_latency_s"] = lat
-        health_probes = [[r3(rel(p["t"])), r3(p["lat"]) if p["lat"] is not None else None, p["status"]] for p in probes]
+        health_probes = [[rnd(rel(p["t"])), rnd(p["lat"]) if p["lat"] is not None else None, p["status"]] for p in probes]
 
     qrecs = sorted((r for r in rollout if r["k"] == "q"), key=lambda r: r["t"])
     qt = [r["t"] for r in qrecs]
@@ -593,15 +542,6 @@ def build_run(RAW, NAME, warmup_steps=5):
     # ---------------------------------------------------------------------------------------------------------------------
     # Flames (py-spy raw/collapsed)
     # ---------------------------------------------------------------------------------------------------------------------
-    PATH_RE = re.compile(r"\((?:[^():]*/)?(?:site-packages|dist-packages|lib/python3\.\d+)/([^():]+):(\d+)\)")
-    ANYPATH_RE = re.compile(r"\((/[^():]*/)([^/():]+):(\d+)\)")
-
-
-    def clean_frame(f):
-        f = PATH_RE.sub(r"(\1:\2)", f)
-        return ANYPATH_RE.sub(r"(\2:\3)", f)
-
-
     flames = {}
     flame_status = {}
     tool_frames = [f for f in (cap.get("tool_frames") or []) if f]
@@ -628,7 +568,7 @@ def build_run(RAW, NAME, warmup_steps=5):
             # stacks through tool code are kept down to a tenth of the usual cut: they are what the Tools tab filters on
             kept = {s: n for s, n in stacks.items() if n >= 0.002 * total or (tool_frames and n >= 0.0002 * total and any(f in s for f in tool_frames))}
             flames[lane] = {
-                "window": [r3(rel(pyspy["t0"])), r3(rel(pyspy["t0"] + pyspy["duration_s"]))],
+                "window": [rnd(rel(pyspy["t0"])), rnd(rel(pyspy["t0"] + pyspy["duration_s"]))],
                 "rate_hz": (pyspy.get("rates") or {}).get(lane, pyspy["rate_hz"]),
                 "total_samples": total,
                 "kept_samples": sum(kept.values()),
@@ -880,7 +820,7 @@ def build_run(RAW, NAME, warmup_steps=5):
                 timeline.append([round(a - T0, 6), round(b - T0, 6), "nccl_alone"])
             timeline.sort()
             kernels = {
-                "window": [r3(rel(wa)), r3(rel(wb))],
+                "window": [rnd(rel(wa)), rnd(rel(wb))],
                 "steps": sorted(prof_steps),
                 "window_ms": round(window_ms, 2),
                 "busy_ms": round(busy * 1000, 2),
@@ -961,7 +901,7 @@ def build_run(RAW, NAME, warmup_steps=5):
     meta = {
         "name": NAME,
         "t0_unix": round(T0, 3),
-        "duration_s": r3(DUR),
+        "duration_s": rnd(DUR),
         "model": cap.get("model"),
         "dataset": cap.get("dataset"),
         "hardware": f"{max(len(gpu_hosts), 1)} node{'s' if len(gpu_hosts) > 1 else ''}, {len(gpus_meta)} x {gpu_name} ({sum(g['role'] == 'trainer' for g in gpus_meta)} trainer{dist_label}, {'vLLM on the same GPU' if any('vllm_engine' in g for g in gpus_meta) else str(sum(g['role'] == 'vllm' for g in gpus_meta)) + ' vLLM'})",
@@ -976,7 +916,7 @@ def build_run(RAW, NAME, warmup_steps=5):
         "processes": proc_meta,
         "warmup_steps": WARMUP_STEPS,
         "profiled_steps": sorted(prof_steps),
-        "pyspy_window": [r3(rel(pyspy_window[0])), r3(rel(pyspy_window[1]))] if pyspy_window else None,
+        "pyspy_window": [rnd(rel(pyspy_window[0])), rnd(rel(pyspy_window[1]))] if pyspy_window else None,
         "profiling": {
             "flames": flame_status,
             "ptrace_scope": sampler_status.get("ptrace_scope"),
@@ -1040,14 +980,11 @@ def build_run(RAW, NAME, warmup_steps=5):
         lv = [x for p in long_p for x in _lat_in(p["t0"], p["t1"])]
         sv = [x for p in short_p for x in _lat_in(p["t0"] - 5, p["t1"] + 5)]
         allv = sorted(p["lat"] if p["lat"] is not None else 30.0 for p in probes)
-        def _q(v, q):
-            v = sorted(v)
-            return round(v[min(len(v) - 1, int(q * len(v)))], 3) if v else None
         summ["health_probe"] = {
             "count": len(probes), "failed": sum(p["lat"] is None for p in probes),
-            "all_median_s": _q(allv, 0.5), "all_p99_s": _q(allv, 0.99), "all_max_s": allv[-1],
-            "long_pauses": len(long_p), "during_long_pause_median_s": _q(lv, 0.5), "during_long_pause_max_s": max(lv, default=None),
-            "around_short_pause_median_s": _q(sv, 0.5), "around_short_pause_max_s": max(sv, default=None),
+            "all_median_s": quantile(allv, 0.5), "all_p99_s": quantile(allv, 0.99), "all_max_s": allv[-1],
+            "long_pauses": len(long_p), "during_long_pause_median_s": quantile(lv, 0.5), "during_long_pause_max_s": max(lv, default=None),
+            "around_short_pause_median_s": quantile(sv, 0.5), "around_short_pause_max_s": max(sv, default=None),
         }
     summ["series_last_t"] = series["t"][-1] if series["t"] else None
     summ["series_points"] = len(series["t"])

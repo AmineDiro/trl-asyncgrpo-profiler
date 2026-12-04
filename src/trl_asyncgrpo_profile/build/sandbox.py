@@ -28,16 +28,14 @@ thread only. Host names stay out of the bundle: a server's host is an index, 0, 
 """
 
 import collections
-import json
 import os
 import re
 
 from .stalls import build_stalls
+from .util import clean_frame, jl, merge, quantile, subtract, union_len
 
 
 PHASES = ("session", "start", "setup", "agent", "download", "grade", "teardown", "exec")
-SANDBOX_KINDS = ("sbx0", "sbx", "tev", "trial", "ext", "preq", "sbsrv", "auto", "sbkit", "icmd", "iproc", "ires", "sbpull", "istk", "sbstk",
-                 "lag", "lcpu", "srvstk", "stall")
 LEVEL_WHY = {"no kit": "in-box kit not installed"}
 # Backends whose sandbox runs on another machine, so its clock is not the host's. Any other backend (Apptainer,
 # Podman, Docker, a local box) shares the host kernel's clock unless its pull brackets say otherwise.
@@ -47,32 +45,9 @@ WRAPPERS = ("cd", "export", "set", "timeout", "env")  # a command named by one o
 POLL_S = 0.6  # the poller sees a process up to one tick (0.5 s) after it started
 PROCS_KEPT = 64  # processes per sandbox kept in detail; the rest are folded by name
 INNER = ("icmd", "iproc", "ires", "sbpull", "istk", "sbstk")
-# py-spy frames: `function (file:line)`. Paths are cut to the module path under site-packages or the stdlib, else the
-# base name (py-spy already shortens them; this also covers --full-filenames and paths it could not shorten).
-_LIB_PATH = re.compile(r"\((?:[^():]*/)?(?:site-packages|dist-packages|lib/python3\.\d+)/([^():]+):(\d+)\)")
-_ANY_PATH = re.compile(r"\((/[^():]*/)([^/():]+):(\d+)\)")
 _STACK_LINE = re.compile(r"(.{1,8000}) (\d{1,9})")
 MAX_FRAME = 200  # characters per frame name
 _PY = re.compile(r"python[0-9.]*")  # a Python process's comm, as capture/sandbox_stacks.py tells one
-
-
-def jl(path):
-    """Records of one JSONL file; a line that does not parse (cut by a crash or a copy) is skipped."""
-    out = []
-    try:
-        with open(path, errors="replace") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    try:
-                        r = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if isinstance(r, dict) and "k" in r:
-                        out.append(r)
-    except OSError:
-        pass
-    return out
 
 
 def ext_files(raw):
@@ -93,50 +68,6 @@ def ext_window(raw):
                 if isinstance(r.get(k), (int, float)):
                     ts.append(r[k])
     return (min(ts), max(ts)) if ts else None
-
-
-def _q(v, q):
-    v = sorted(v)
-    return round(v[min(len(v) - 1, int(q * len(v)))], 3) if v else None
-
-
-def _union(ivs):
-    tot, end = 0.0, None
-    for a, b in sorted(ivs):
-        if end is None or a >= end:
-            tot += b - a
-            end = b
-        elif b > end:
-            tot += b - end
-            end = b
-    return tot
-
-
-def _merge(ivs):
-    out = []
-    for a, b in sorted(ivs):
-        if out and a <= out[-1][1]:
-            out[-1][1] = max(out[-1][1], b)
-        else:
-            out.append([a, b])
-    return out
-
-
-def _cut(ivs, holes):
-    """The parts of the merged intervals `ivs` outside the merged intervals `holes`."""
-    out = []
-    for a, b in ivs:
-        for c, d in holes:
-            if d <= a or c >= b:
-                continue
-            if c > a:
-                out.append([a, c])
-            a = max(a, d)
-            if a >= b:
-                break
-        if a < b:
-            out.append([a, b])
-    return out
 
 
 def clock_bounds(brackets):
@@ -264,7 +195,8 @@ class Model:
         for fi, r in kits:  # the install exec: what it found in the box, and its clock bracket
             b = local.get((fi, r.get("sb")))
             if b is not None:
-                b.update({key: r[key] for key in ("pidns", "in_pid1", "btime", "cg_own") if r.get(key) is not None})
+                if r.get("in_pid1") is not None:
+                    b["in_pid1"] = r["in_pid1"]
             if r.get("ok") and isinstance(r.get("in_clk"), (int, float)):
                 inner[(fi, r.get("sb"))]["sbpull"].append({"t0": r.get("t0"), "t1": r.get("t1"), "in_clk": r["in_clk"], "in_res": r.get("in_res"),
                                                            "install": True})  # fmt: skip
@@ -361,7 +293,7 @@ def stacks_cost(cols, ins, every):
     agent = lambda idx: [cols["phase_s"][i].get("agent") for i in idx if cols["phase_s"][i].get("agent")]  # noqa: E731
     off = [i for i, x in enumerate(cols["stk"]) if x is not None and not x and cols["role"][i] == "env"] + [
         i for i, x in enumerate(cols["stk"]) if x is None and cols["role"][i] == "env" and (every or 0) > 1]
-    a_on, a_off = _q(agent(on), 0.5), _q(agent(off), 0.5)
+    a_on, a_off = quantile(agent(on), 0.5), quantile(agent(off), 0.5)
     delta = round(a_on / a_off - 1, 3) if a_on and a_off and len(agent(on)) >= 5 and len(agent(off)) >= 5 else None
     warn = None
     if peak >= STACKS_WARN_AT and ((cores or 0) >= STACKS_WARN_CORES or (delta or 0) >= 0.05):
@@ -397,8 +329,8 @@ def slow_phases(cols, servers=None):
     for a start slot) when above SLOW_PHASE_S, from the sandboxes table; with the OpenEnv server's measured loop lag when it
     is high, since every start and install runs on that loop. Measured facts only."""
     env = [i for i, r in enumerate(cols["role"]) if r in (None, "env")]
-    start = _q([cols["phase_s"][i]["start"] - (cols["start_wait"][i] or 0) for i in env if cols["phase_s"][i].get("start")], 0.5)
-    setup = _q([cols["phase_s"][i]["setup"] for i in env if cols["phase_s"][i].get("setup")], 0.5)
+    start = quantile([cols["phase_s"][i]["start"] - (cols["start_wait"][i] or 0) for i in env if cols["phase_s"][i].get("start")], 0.5)
+    setup = quantile([cols["phase_s"][i]["setup"] for i in env if cols["phase_s"][i].get("setup")], 0.5)
     out = []
     if start is not None and start > SLOW_PHASE_S:
         out.append(f"Sandbox start takes {start:.2f} s (median)")
@@ -447,7 +379,7 @@ def loop_flame(path, thread=None):
                 frames = m.group(1).split(";")
                 t = _THREAD.match(frames[0])
                 name = (t.group(1) or frames[0]) if t else None
-                by[name][";".join(clean_frame(x) for x in (frames[1:] if t else frames)) or NO_PY_FRAME] += int(m.group(2))
+                by[name][";".join(clean_frame(x)[:MAX_FRAME] for x in (frames[1:] if t else frames)) or NO_PY_FRAME] += int(m.group(2))
     except OSError:
         return {}, 0
     loop = {name: sum(n for st, n in c.items() if _on_loop(st.split(";"))) for name, c in by.items()}
@@ -517,11 +449,6 @@ def build_envsrv(m, T0, END):
     return ({"servers": servers} if servers else None), flames, status
 
 
-def clean_frame(f):
-    f = _LIB_PATH.sub(r"(\1:\2)", f)
-    return _ANY_PATH.sub(r"(\2:\3)", f)[:MAX_FRAME]
-
-
 def read_chunk(path):
     """{stack: samples} of one py-spy raw file; a line that is not `frames count` is skipped."""
     out = collections.Counter()
@@ -530,7 +457,7 @@ def read_chunk(path):
             for line in f:
                 m = _STACK_LINE.fullmatch(line.rstrip("\n"))
                 if m and m.group(1).isprintable():
-                    out[";".join(clean_frame(x) for x in m.group(1).split(";"))] += int(m.group(2))
+                    out[";".join(clean_frame(x)[:MAX_FRAME] for x in m.group(1).split(";"))] += int(m.group(2))
     except OSError:
         pass
     return out
@@ -1024,8 +951,8 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
             continue
         I, row = ex
         w0, w1 = row["t0"], row["t1"]
-        calls = _merge([max(w0, p["t0"]), min(w1, p["t1"])] for p in m.calls.get(th, ()) if p["t1"] > w0 and p["t0"] < w1)
-        gaps = _cut([[w0, w1]], calls)
+        calls = merge([max(w0, p["t0"]), min(w1, p["t1"])] for p in m.calls.get(th, ()) if p["t1"] > w0 and p["t0"] < w1)
+        gaps = subtract([[w0, w1]], calls)
         between = sum(b - a for a, b in gaps)
         out = {"window": round(w1 - w0, 4), "between": round(between, 4), "calls": len(m.calls.get(th, ()))}
         tc = I.tool_calls()
@@ -1033,9 +960,9 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
             # a bash command's end is known to one poller tick, [t1, t1_hi]: the middle of it, as the viewer counts it
             end = {id(c): (c["t1"] + c["t1_hi"]) / 2 if (c.get("t1_hi") or 0) > c["t1"] else c["t1"] for c in tc}
             if I.clk == "dur":  # positions unknown: count lengths, at most the time between calls
-                tools_s, out["approx"] = min(between, _union((c["t0"], end[id(c)]) for c in tc)), True
+                tools_s, out["approx"] = min(between, union_len((c["t0"], end[id(c)]) for c in tc)), True
             else:
-                tools_s = between - sum(b - a for a, b in _cut(gaps, _merge([c["t0"], end[id(c)]] for c in tc)))
+                tools_s = between - sum(b - a for a, b in subtract(gaps, merge([c["t0"], end[id(c)]] for c in tc)))
             cpu = None if I.agent_cpu is None else min(I.agent_cpu, max(0.0, between - tools_s))
             out.update(tools=round(tools_s, 4), agent_cpu=None if cpu is None else round(cpu, 4),
                        other=round(max(0.0, between - tools_s - (cpu or 0)), 4), n_tools=len(tc))  # fmt: skip
@@ -1080,7 +1007,7 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
         "model_calls": len(m.preqs), "model_calls_unattributed": len(m.orphan_calls),
         "calls": sum(len(v) for v in m.rows.values()),
         "phase_s": {k: round(v, 2) for k, v in sorted(phase_tot.items())},
-        "ready_p50_s": _q(ready, 0.5), "ready_p90_s": _q(ready, 0.9), "ready_max_s": round(max(ready), 3) if ready else None,
+        "ready_p50_s": quantile(ready, 0.5), "ready_p90_s": quantile(ready, 0.9), "ready_max_s": round(max(ready), 3) if ready else None,
         "alive_at_end": sum(cols["alive_at_end"]), "levels": dict(levels), "caps": m.caps or None,
         "caps_by": {k: v for k, v in m.caps_by.items() if len(v) > 1} or None,
         "clocks": dict(collections.Counter(c for c, n in zip(cols["clk"], cols["n_cmd"]) if n is not None)) or None,
