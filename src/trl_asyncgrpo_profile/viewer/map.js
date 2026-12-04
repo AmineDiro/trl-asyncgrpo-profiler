@@ -144,7 +144,7 @@ function setEdge(id, o = {}) {
 }
 
 function updateMap(S) {
-  if (!S || !MAP.nodes.queue) return;
+  if (!S || !MAP.nodes.queue || $("#stage").classList.contains("nomap")) return;   // setMap(true) draws it when it opens
   const L = layer, w0 = S.w0, w1 = S.w1, dur = S.dur;
   $("#layer-desc").textContent = LAYERS[L];
   $("#map").dataset.layer = L;
@@ -288,6 +288,7 @@ function mapLegend(chain) {
 
 // ---------------------------------------------------------------- one instant on the map (timeline hover, replay)
 function drawReplay(t) {
+  if ($("#stage").classList.contains("nomap")) return;
   const m = $("#map");
   m.classList.toggle("scrub", t != null);
   for (const id in MAP.nodes) { MAP.nodes[id].now.textContent = ""; MAP.nodes[id].now.style.background = ""; }

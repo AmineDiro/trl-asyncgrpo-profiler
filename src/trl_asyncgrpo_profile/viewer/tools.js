@@ -9,7 +9,6 @@ const TOOLS_DEFAULT = () => ({ sub: "overview", sort: "run", desc: true, fName: 
 let TOOLS = TOOLS_DEFAULT();
 
 function prepTools() {
-  TOOLS = TOOLS_DEFAULT();
   numCols(R.tools, ["names", "attrs", "limits_auto"]); numCols(R.rollouts, ["names", "trial", "join"]);   // see numCols
   const EMPTY = { tq: [], t0: [], t1: [], name: [], ok: [], ro: [], g: [], turn: [], attr: [], names: [], attrs: [], limits: {} };
   const TW = R.task_waits?.t0 ? R.task_waits : null;

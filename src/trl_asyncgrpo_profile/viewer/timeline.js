@@ -47,10 +47,11 @@ function laneLabel(ctx, text, w) {
 }
 function setupCanvas(c, h) {
   const dpr = window.devicePixelRatio || 1;
-  const w = c.clientWidth || c.parentElement.clientWidth;
+  const w = c.clientWidth || c.parentElement.clientWidth, cw = Math.round(w * dpr), ch = Math.round(h * dpr);
   c.style.height = h + "px";
-  c.width = Math.round(w * dpr); c.height = Math.round(h * dpr);
   const ctx = c.getContext("2d");
+  // a new backing store only when the size changes; reset() clears the canvas and its state as a resize does
+  if (c.width !== cw || c.height !== ch) { c.width = cw; c.height = ch; } else ctx.reset();
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   return [ctx, w, h];
 }
@@ -205,6 +206,9 @@ function drawLanes() {
   if (playT != null && playT >= v0 && playT <= v1) { ctx.fillStyle = cssv("--heat3"); ctx.fillRect(X(playT) - 1, 20, 2, h); }
   // ruler strip: drag here to zoom to a clip
   ctx.fillStyle = cssv("--ink"); ctx.globalAlpha = 0.04; ctx.fillRect(clipL, 0, w - clipL - 8, 19); ctx.globalAlpha = 1;
+}
+// the lanes' legend: it depends on the run and the theme only, so refresh() writes it
+function renderTlLegend() {
   const lg = [["wait_data"], ["collate"], ["forward"], ["backward"], ["optimizer"], ["sync_pause"], ["sync_transfer"], ["sync_resume"], ["generating"], ["paused"], ["score"]];
   const roLane = R.trainers.length || R.series.queue;   // the lanes a capture with no trainer does not have
   $("#tl-legend").innerHTML = (R.trainers.length ? lg.map(([n]) => `<span><i style="background:${stageColor(n)}"></i>${stageLabel(n)}</span>`).join("") : "")
@@ -437,7 +441,7 @@ function refresh() {
   renderBudget(STATS);
   updateMap(STATS);
   renderStory(STATS);
-  drawOverview(); drawLanes();
+  drawOverview(); drawLanes(); renderTlLegend();
   if (playT != null) drawReplay(playT);
   renderDrill();
 }

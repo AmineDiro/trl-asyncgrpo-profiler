@@ -36,13 +36,17 @@ function wire() {
   };
   // lanes: drag = pan, shift-drag or drag on the ruler = zoom to a clip, wheel = zoom, double-click = zoom to the span
   const ln = $("#lanes");
-  let raf = 0;
+  let raf = 0, last = null;
   const hoverAt = (e) => {
     const h = tlHit(e);
     TL.hover = h.px >= TL.lab ? { t: h.t, row: h.row, span: spanAt(h.row, h.t) } : null;
-    const tp = TL.hover && !TL.drag ? laneTip(TL.hover) : "";
-    if (tp) showTip(e, tp); else hideTip();
-    if (!raf) raf = requestAnimationFrame(() => { raf = 0; drawLanes(); drawOverview(); readout(); drawReplay(TL.hover ? TL.hover.t : playT); });
+    last = e;
+    if (!raf) raf = requestAnimationFrame(() => {
+      raf = 0;
+      const tp = TL.hover && !TL.drag ? laneTip(TL.hover) : "";
+      if (tp) showTip(last, tp); else hideTip();
+      drawLanes(); drawOverview(); readout(); drawReplay(TL.hover ? TL.hover.t : playT);
+    });
     ln.style.cursor = TL.drag ? (TL.drag.clip ? "col-resize" : "grabbing") : h.py < 20 || e.shiftKey ? "col-resize" : "grab";
   };
   ln.onpointermove = hoverAt;
@@ -125,9 +129,9 @@ function wire() {
     const nx = cur === "dark" ? "light" : "dark";
     document.documentElement.setAttribute("data-theme", nx);
     try { localStorage.setItem("theme", nx); } catch (e) {}
-    refresh();
+    CSSV.clear(); refresh();
   };
-  matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", () => refresh());
+  matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", () => { CSSV.clear(); refresh(); });
   let rt; addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(() => { drawOverview(); drawLanes(); if (selNode !== "sandboxes") renderDrill(); else if (innerWidth !== SBV.w) sbxRender(); }, 120); });
 }
 function tick(now) {

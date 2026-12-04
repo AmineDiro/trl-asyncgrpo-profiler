@@ -21,7 +21,6 @@ let SBV = SBV_DEFAULT();
 const SB_PAGE = 50;   // All rollouts lists this many a page
 
 function prepSandbox() {
-  SBV = SBV_DEFAULT();
   // every column a number (or null) but these text ones, which the templates escape
   const S = numCols(R.sandboxes, ["trial", "role", "backend", "image", "err", "ready_at", "clk", "level", "why", "stk_how", "stk_why", "stk_skip"]);
   numCols(R.sbcmds, ["name", "src"]); numCols(R.sbprocs?.folded, ["comm"]); numCols(R.sbprocs, ["comm", "folded"]); numCols(R.sbstacks, ["frames"]);
@@ -1197,7 +1196,6 @@ function prepSrv() {
   }));
   // the summary row of several servers: every server's stalls, each tagged with its server, and no CPU line
   R.srvAll = { key: null, cpu: [], lag: R.srv.flatMap((s) => s.lag.map(([t, d]) => [t, d, s.i])).sort((a, b) => a[0] - b[0]), dmax: Math.max(0, ...R.srv.map((s) => s.dmax)) };
-  R.srvOpen = false;
 }
 // One OpenEnv server per `agprof exec --out` process: `lag` [[t, s]] the stalls of its event loop (the loop
 // woke a 100 ms heartbeat late by s), `cpu` [[t0, t1, share]] the CPU time of the loop's thread, and the numbers below.

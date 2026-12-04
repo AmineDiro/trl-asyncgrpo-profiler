@@ -5,7 +5,8 @@
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
-const cssv = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const CSSV = new Map();   // CSS variable -> value, until the theme changes
+const cssv = (n) => CSSV.get(n) ?? CSSV.set(n, getComputedStyle(document.documentElement).getPropertyValue(n).trim()).get(n);
 const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
 const SVGNS = "http://www.w3.org/2000/svg";
 const tip = $("#tip");
@@ -330,7 +331,9 @@ function numCols(T, keep = []) { if (T && typeof T === "object") for (const k in
 // the largest and smallest of a list, without spreading it into arguments (a long list throws RangeError)
 const arrMax = (a, init = -Infinity) => a.reduce((m, v) => (v > m ? v : m), init);
 const arrMin = (a, init = Infinity) => a.reduce((m, v) => (v < m ? v : m), init);
+let SA = null;   // the last stateAt: one hover frame asks for the same instant several times
 function stateAt(t) {
+  if (SA?.R === R && SA.t === t) return SA.out;
   const out = {};
   for (const ln of R.trainers) {
     const sp = R.leaf[ln];
@@ -350,5 +353,6 @@ function stateAt(t) {
   out.rollouts = R.series.queue?.in_flight?.[k] ?? infl.reduce((a, b) => a + b, 0);
   out.gated = inSpan("rollout", "backpressure", t);
   out.depth = R.series.queue?.depth?.[k];
+  SA = { R, t, out };
   return out;
 }

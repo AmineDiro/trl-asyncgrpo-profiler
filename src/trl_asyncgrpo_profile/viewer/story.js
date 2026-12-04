@@ -154,7 +154,7 @@ function renderRuns(runs, cur) {
 // ?run=<url of a .agprof>. Switching runs never reloads the page.
 let ALLRUNS = [], WIRED = false, LOADSEQ = 0, CURRENT = null;
 const BUNDLES = new Map();    // file -> opened bundle
-const RUNCACHE = new Map();   // file -> run object, kept untouched: prep() adds to its copy
+const RUNCACHE = new Map();   // file -> run object, prepped on its first showing (prep() adds to it)
 const fail = (e) => { $("#loading").hidden = false; $("#loading").textContent = "Failed to load run: " + e.message; console.error(e); };
 async function addFiles(files) {
   const good = [...files].filter((f) => f.name.endsWith(".agprof"));
@@ -236,12 +236,13 @@ async function showRun(file) {
     if (!BUNDLES.has(file)) BUNDLES.set(file, await AG.open(await AG.urlSource(file)));
     RUNCACHE.set(file, await AG.materialize(BUNDLES.get(file)));
   }
-  const run = structuredClone(RUNCACHE.get(file));
+  const run = RUNCACHE.get(file);
   if (seq !== LOADSEQ) return;   // another run was clicked meanwhile
   const t1 = performance.now();
   playing = false; playT = null; selNode = null; STATS = null; DRILL.tab = null; DRILL.drawn = null; BUD.zoom = null; MW.clear();
-  TL.pin = null; TL.hover = null; TL.drag = null;
-  prep(run);
+  TL.pin = null; TL.hover = null; TL.drag = null; TOOLS = TOOLS_DEFAULT(); SBV = SBV_DEFAULT();
+  if (run.lanes) R = run; else prep(run);
+  R.srvOpen = false;
   R.causeSeg = buildCauseSeg();
   R.hot = {};
   for (const k of Object.keys(R.flames || {})) R.hot[k] = hotFrame(k);
