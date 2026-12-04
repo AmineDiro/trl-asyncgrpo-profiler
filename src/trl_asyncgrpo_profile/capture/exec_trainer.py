@@ -11,10 +11,11 @@ Options come from the environment (set by `agprof exec` flags or by hand): AGPRO
 AGPROF_KERNEL_STEPS=S:E, AGPROF_META='{"k": "v"}'.
 """
 
-import importlib.util
 import json
 import os
 import sys
+
+from .sandbox import on_import
 
 
 def _say(msg):
@@ -71,45 +72,9 @@ def _patch(module, out):
     cls.__init__ = __init__
 
 
-class _Loader:
-    def __init__(self, loader, out):
-        self._loader, self._out = loader, out
-
-    def create_module(self, spec):
-        return self._loader.create_module(spec)
-
-    def exec_module(self, module):
-        self._loader.exec_module(module)
-        try:
-            _patch(module, self._out)
-        except Exception as e:  # noqa: BLE001
-            _say(f"trainers are not profiled in this process ({e!r})")
-
-    def __getattr__(self, attr):
-        return getattr(self._loader, attr)
-
-
-class _Finder:
-    def __init__(self, out):
-        self.out, self.busy = out, False
-
-    def find_spec(self, name, path=None, target=None):
-        if name != "transformers.trainer" or self.busy:
-            return None
-        self.busy = True
-        try:
-            spec = importlib.util.find_spec(name)
-        finally:
-            self.busy = False
-        if spec is None or spec.loader is None or not hasattr(spec.loader, "exec_module"):
-            return None
-        spec.loader = _Loader(spec.loader, self.out)
-        return spec
-
-
 def install(out):
     """Wrap `Trainer.__init__` now if transformers' trainer is already imported, else when it is."""
     if "transformers.trainer" in sys.modules:
         _patch(sys.modules["transformers.trainer"], out)
     else:
-        sys.meta_path.insert(0, _Finder(out))
+        on_import({"transformers.trainer"}, lambda name, module: _patch(module, out))

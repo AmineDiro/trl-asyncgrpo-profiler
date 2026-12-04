@@ -142,8 +142,7 @@ def program(command):
     # the first 512 characters: the program is near the start, and shlex runs on the event loop (1 ms for a 3 KB heredoc)
     command = str(command)[:512]
     try:
-        # the first 4 KB: the program is near the start, and a long heredoc would only cost the event loop time
-        lex = shlex.shlex(str(command)[:4096], posix=True, punctuation_chars=";&|()<>")
+        lex = shlex.shlex(command, posix=True, punctuation_chars=";&|()<>")
         lex.whitespace_split = True
         toks = list(lex)
     except ValueError:  # unbalanced quotes
@@ -179,28 +178,31 @@ def _label(v, limit=80):
 
 # --------------------------------------------------------------------------------------- post-import hooks
 class _Loader:
-    """The module's own loader; runs the patches for the module once it has executed."""
+    """The module's own loader; calls `fn(module)` once the module has executed."""
 
-    def __init__(self, loader, name):
-        self._loader, self._name = loader, name
+    def __init__(self, loader, fn):
+        self._loader, self._fn = loader, fn
 
     def create_module(self, spec):
         return self._loader.create_module(spec)
 
     def exec_module(self, module):
         self._loader.exec_module(module)
-        _on_import(self._name, module)
+        try:
+            self._fn(module)
+        except Exception as e:  # noqa: BLE001
+            sys.stderr.write(f"agprof: the hooks on {module.__name__} are off ({e!r})\n")
 
     def __getattr__(self, attr):  # get_source, get_resource_reader, is_package, ...
         return getattr(self._loader, attr)
 
 
 class _Finder:
-    def __init__(self):
-        self.busy = set()
+    def __init__(self, names, fn):
+        self.names, self.fn, self.busy = names, fn, set()
 
     def find_spec(self, name, path=None, target=None):
-        if name not in SANDBOX_MODULES or name in self.busy:
+        if name not in self.names or name in self.busy:
             return None
         self.busy.add(name)
         try:
@@ -211,8 +213,15 @@ class _Finder:
             self.busy.discard(name)
         if spec is None or spec.loader is None or not hasattr(spec.loader, "exec_module"):
             return None
-        spec.loader = _Loader(spec.loader, name)
+        spec.loader = _Loader(spec.loader, lambda module: self.fn(name, module))
         return spec
+
+
+def on_import(names, fn):
+    """Call `fn(name, module)` right after each module of `names` is imported. Returns the finder, to take it out."""
+    finder = _Finder(names, fn)
+    sys.meta_path.insert(0, finder)
+    return finder
 
 
 def _on_import(name, module):
@@ -252,8 +261,7 @@ def install(out=None):
     if _STATE is not None:
         return _STATE
     _STATE = st = _State(out)
-    st.finder = _Finder()
-    sys.meta_path.insert(0, st.finder)
+    st.finder = on_import(SANDBOX_MODULES, _on_import)
     for name in SANDBOX_MODULES:
         mod = sys.modules.get(name)
         if mod is not None:
