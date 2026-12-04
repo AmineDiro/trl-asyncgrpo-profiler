@@ -6,7 +6,6 @@ Nothing is synthesized: every number is read from the capture files, or computed
 interval unions). Times are seconds relative to `meta.t0_unix`.
 """
 
-import datetime
 import bisect
 import collections
 import gzip
@@ -125,8 +124,6 @@ def build_run(RAW, NAME, warmup_steps=5):
     telemetry = jl("telemetry.jsonl")
     processes = jl("processes.jsonl")
     cap = jload("capture.json", {})
-    job = cap.get("job") or jload("job.json", {})
-    train_meta = cap or jload("train_meta.json", {})
     sampler_status = jload("sampler_status.json", {})
     pyspy = jload("pyspy.json")
     pyspy_exit = jload("pyspy_exit.json")
@@ -184,7 +181,7 @@ def build_run(RAW, NAME, warmup_steps=5):
     # vLLM is paused from when the engine acts on /pause until /resume returns. The /pause HTTP call itself can sit in a
     # saturated API server for minutes while the engine keeps generating, so the call's start is not the pause start.
     # The engine logs "setting pause state to PAUSED_ALL" when it acts; at 1 s resolution that lands on the moment the
-    # trainer gets the reply, so the reply time (sync_pause t1) is used, and the log is checked against it.
+    # trainer gets the reply, so the reply time (sync_pause t1) is used.
     pauses = sorted((r for r in r0_spans if r["name"] == "sync_pause"), key=lambda r: r["t0"])
     resumes = sorted((r for r in r0_spans if r["name"] == "sync_resume"), key=lambda r: r["t0"])
     paused = []
@@ -192,13 +189,6 @@ def build_run(RAW, NAME, warmup_steps=5):
         i = bisect.bisect_left([x["t0"] for x in resumes], p["t1"])
         if i < len(resumes):
             paused.append((p["t1"], resumes[i]["t1"], p["step"]))
-    _eng_pause = []
-    for line in (open(os.path.join(RAW, "vllm.log"), errors="replace") if os.path.exists(os.path.join(RAW, "vllm.log")) else []):
-        m = re.search(r"(\d\d-\d\d \d\d:\d\d:\d\d).*setting pause state to PAUSED_ALL", line)
-        if m:
-            _eng_pause.append(datetime.datetime.strptime(f"{datetime.datetime.fromtimestamp(T0, datetime.timezone.utc).year}-{m.group(1)}", "%Y-%m-%d %H:%M:%S").replace(tzinfo=datetime.timezone.utc).timestamp())
-    _off = [min((abs(e - a) for e in _eng_pause), default=None) for a, _, _ in paused]
-    print(f"engine PAUSED_ALL vs /pause reply: max offset {max((o for o in _off if o is not None), default=None)} s over {len(_off)} pauses")
     engines = sorted({int(p["role"].split("_")[-1]) for p in processes if p["role"].startswith("vllm_engine_")}) or [0]
     for a, b, step in paused:
         for e in engines:
@@ -517,7 +507,6 @@ def build_run(RAW, NAME, warmup_steps=5):
     # waited so far; a failed probe (timeout) shows null.
     probes = sorted((p for p in jl("health_probe.jsonl") if T0 - 5 <= p["t"] <= END), key=lambda p: p["t"])
     health_probes = None
-    health_probes_keepalive = None
     if probes:
         pt = [p["t"] for p in probes]
         lat = []
@@ -537,35 +526,6 @@ def build_run(RAW, NAME, warmup_steps=5):
         for e in engines:  # one HTTP endpoint serves every engine, so the same probe applies to each
             series["vllm"][str(e)]["health_latency_s"] = lat
         health_probes = [[r3(rel(p["t"])), r3(p["lat"]) if p["lat"] is not None else None, p["status"]] for p in probes]
-
-    # Diagnostic runs: keep-alive probe (B), per-API-server established connections and the listen socket's accept queue
-    health_probes_keepalive = None
-    kprobes = sorted((p for p in jl("health_keepalive.jsonl") if "lat" in p and T0 - 5 <= p["t"] <= END), key=lambda p: p["t"])
-    if kprobes:
-        health_probes_keepalive = [[r3(rel(p["t"])), r3(p["lat"]) if p["lat"] is not None else None, p["conn"], p["status"]]
-                                   for p in kprobes]  # fmt: skip
-        kt = [p["t"] for p in kprobes]
-        klat = []
-        for t in ts:  # worst latency among keep-alive probes sent in the 1 s before the tick (pending ones: time so far)
-            i = bisect.bisect_right(kt, t)
-            j = bisect.bisect_left(kt, t - 1.0)
-            vals = [(t - p["t"]) if p["t_done"] > t else p["lat"] for p in kprobes[j:i] if p["lat"] is not None]
-            klat.append(r3(max(vals)) if vals else None)
-        series.setdefault("vllm_health", {})["keepalive_latency_max_s"] = klat
-    crecs = sorted((c for c in jl("conns.jsonl") if "t" in c and T0 <= c["t"] <= END), key=lambda c: c["t"])
-    if crecs:
-        ct = [c["t"] for c in crecs]
-        full = [c for c in crecs if "established" in c]
-        ft = [c["t"] for c in full]
-        servers = sorted({k for c in full for k in c["established"]}, key=int)
-        conns = {"accept_queue": [], **{f"api_{k}": [] for k in servers}}
-        for t in ts:
-            i = bisect.bisect_right(ct, t) - 1
-            conns["accept_queue"].append(sum(crecs[i]["accept_q"]) if i >= 0 and t - ct[i] < 1.0 else None)
-            j = bisect.bisect_right(ft, t) - 1
-            for k in servers:
-                conns[f"api_{k}"].append(full[j]["established"].get(k) if j >= 0 and t - ft[j] < 2.0 else None)
-        series["api_conns"] = conns
 
     qrecs = sorted((r for r in rollout if r["k"] == "q"), key=lambda r: r["t"])
     qt = [r["t"] for r in qrecs]
@@ -968,11 +928,7 @@ def build_run(RAW, NAME, warmup_steps=5):
         kind = "trainer" if role.startswith("trainer") else "rollout" if role == "rollout" else "vllm" if role.startswith("vllm") else "aux"
         proc_meta.append({"id": role, "label": label or role, "pid": p["pid"], "role": kind})
 
-    trl_sha = None
-    for cand in (os.path.join(os.path.dirname(os.path.abspath(__file__)), "pkgs", "TRL_SHA"),):
-        if os.path.exists(cand):
-            trl_sha = open(cand).read().strip()
-    trl_sha = (train_meta.get("versions") or {}).get("trl") or trl_sha
+    trl_sha = (cap.get("versions") or {}).get("trl")
     vllm_args = open(os.path.join(RAW, "vllm_args.txt")).read().strip() if os.path.exists(os.path.join(RAW, "vllm_args.txt")) else ""
     vllm_args = re.sub(r"--port \d+ ", "", vllm_args)
     # the value of any flag that names a secret never goes into a bundle
@@ -980,18 +936,18 @@ def build_run(RAW, NAME, warmup_steps=5):
     # and everything up to the next flag goes: --api-key takes several values, and a value can hold a space)
     vllm_args = re.sub(r"(--[\w-]*(?:key|token|secret|password))[ =](?!--)\S+(?: (?!--)\S+)*", r"\1 <redacted>", vllm_args, flags=re.I)
     attention = open(os.path.join(RAW, "vllm_attention")).read().strip() if os.path.exists(os.path.join(RAW, "vllm_attention")) else None
-    config = public_config(train_meta.get("config_non_default") or {})
+    config = public_config(cap.get("config_non_default") or {})
     config["vllm_serve"] = vllm_args
     config["vllm_attention_backend"] = attention
-    config["token_budget"] = train_meta.get("token_budget")
-    config["max_concurrent_rollouts"] = train_meta.get("max_concurrent_rollouts")
-    config["score_centering"] = train_meta.get("score_centering")
-    config["num_sampler_logprobs"] = train_meta.get("num_sampler_logprobs")
-    config["accelerate"] = {"distributed_type": train_meta.get("fsdp"), "mixed_precision": train_meta.get("mixed_precision"),
-                            "num_processes": train_meta.get("world_size"), "fsdp_version": train_meta.get("fsdp_version")}  # fmt: skip
+    config["token_budget"] = cap.get("token_budget")
+    config["max_concurrent_rollouts"] = cap.get("max_concurrent_rollouts")
+    config["score_centering"] = cap.get("score_centering")
+    config["num_sampler_logprobs"] = cap.get("num_sampler_logprobs")
+    config["accelerate"] = {"distributed_type": cap.get("fsdp"), "mixed_precision": cap.get("mixed_precision"),
+                            "num_processes": cap.get("world_size"), "fsdp_version": cap.get("fsdp_version")}  # fmt: skip
     # how the trainer ranks share the model, from accelerate's distributed type ("DistributedType.FSDP", "MULTI_GPU", "NO")
-    dist = str(train_meta.get("fsdp") or "").upper()
-    dist_label = (" FSDP" + str(train_meta.get("fsdp_version") or "")) if "FSDP" in dist else " DDP" if "MULTI_GPU" in dist else ""
+    dist = str(cap.get("fsdp") or "").upper()
+    dist_label = (" FSDP" + str(cap.get("fsdp_version") or "")) if "FSDP" in dist else " DDP" if "MULTI_GPU" in dist else ""
 
     overhead = {}
     for lane, recs in [*trainer.items(), ("rollout", rollout)]:
@@ -1000,8 +956,8 @@ def build_run(RAW, NAME, warmup_steps=5):
             overhead[lane] = {"span_logging_s": round(o[-1]["cost_s"], 3), "records": o[-1]["records"]}
     sampler_cost = [r.get("cost_s", 0) for r in tel]
 
-    ver = train_meta.get("versions", {})
-    gpu_name = gpus_meta[0]["name"] if gpus_meta else train_meta.get("gpu")
+    ver = cap.get("versions", {})
+    gpu_name = gpus_meta[0]["name"] if gpus_meta else cap.get("gpu")
     meta = {
         "name": NAME,
         "t0_unix": round(T0, 3),
@@ -1033,19 +989,13 @@ def build_run(RAW, NAME, warmup_steps=5):
         # how much of each trainer GPU the training used: the largest peak any rank reported, against the device size
         "trainer_gpu_mem": (lambda v: {"peak_alloc_gb": max(m["peak_alloc_gb"] for m in v), "peak_reserved_gb": max(m["peak_reserved_gb"] for m in v),
                                        "total_gb": max(m.get("total_gb") or 0 for m in v), "alloc_retries": max(m.get("retries") or 0 for m in v)} if v else None)(list(mem_by_step.values())),
-        "notes": list(cap.get("notes") or jload("../notes.json", [])),
+        "notes": list(cap.get("notes") or []),
     }
-    if job.get("cpus") and job.get("ngpu"):
-        meta["notes"].insert(0, (
-            f"The job had {job['cpus']} CPU cores for {job.get('ngpu')} GPUs (the cluster default is 11 per GPU): every process "
-            f"(trainer, rollout worker, {job.get('api_servers')} vLLM API servers, engine core, sampler) shares them, so host CPU "
-            "contention is part of what this run measures."))
-    meta["host"] = {k: job.get(k) for k in ("cpus", "mem_mb", "ngpu", "api_servers")}
 
     meta["tool_frames"] = tool_frames
     from .stalls import build_stalls
 
-    run = {"build_problems": problems, "loop_stalls": build_stalls(rollout, T0, END, RAW), "envsrv": sbx["envsrv"] if sbx is not None else None, "sandboxes": sandboxes, "sbcmds": sbcmds, "sbprocs": sbprocs, "sbstacks": sbstacks, "task_samples": task_samples, "task_waits": task_waits, "waits": waits, "http_errors": http_errors, "tools": tools, "rollouts": rollouts, "meta": meta, "health_probes": health_probes, "health_probes_keepalive": health_probes_keepalive, "spans": spans, "requests": requests, "steps": steps, "series": series, "flames": flames, "kernels": kernels}
+    run = {"build_problems": problems, "loop_stalls": build_stalls(rollout, T0, END, RAW), "envsrv": sbx["envsrv"] if sbx is not None else None, "sandboxes": sandboxes, "sbcmds": sbcmds, "sbprocs": sbprocs, "sbstacks": sbstacks, "task_samples": task_samples, "task_waits": task_waits, "waits": waits, "http_errors": http_errors, "tools": tools, "rollouts": rollouts, "meta": meta, "health_probes": health_probes, "spans": spans, "requests": requests, "steps": steps, "series": series, "flames": flames, "kernels": kernels}
 
     # ---------------------------------------------------------------------------------------------------------------------
     # Summary
