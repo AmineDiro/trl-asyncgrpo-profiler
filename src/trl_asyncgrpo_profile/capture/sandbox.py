@@ -139,13 +139,15 @@ def program(command):
     """The program a command string runs, as a base name: the first word of the first simple command that is not
     setup (`set -o pipefail`, `cd`, `export`, an `if [ ... ]` test, an assignment), else the first word at all.
     Never the arguments. A name that is not a plain file name (a variable, a quoted string) is '?'."""
+    # the first 512 characters: the program is near the start, and shlex runs on the event loop (1 ms for a 3 KB heredoc)
+    command = str(command)[:512]
     try:
         # the first 4 KB: the program is near the start, and a long heredoc would only cost the event loop time
         lex = shlex.shlex(str(command)[:4096], posix=True, punctuation_chars=";&|()<>")
         lex.whitespace_split = True
         toks = list(lex)
     except ValueError:  # unbalanced quotes
-        toks = str(command)[:4096].split()
+        toks = command.split()
     found, at_start, skip_next = {}, True, False
     for tok in toks:
         if skip_next:

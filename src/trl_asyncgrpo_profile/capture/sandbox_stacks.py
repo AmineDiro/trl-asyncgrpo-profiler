@@ -296,7 +296,7 @@ class HostSampler(_Writer):
         self.prefix = f"{log.lane}-sb{sb}"
         self.stop_ev = threading.Event()
         self.running = {}  # (host pid, start ticks) -> [Popen, t0, box pid, anc, file]
-        self.done = set()  # targets that exited, or that were not started by an agent-phase exec
+        self.done = set()  # host pids of targets that exited, or that were not started by an agent-phase exec
         self.capped = set()  # targets left out because MAX_PYSPY py-spy were running
         self.windows = []  # [start, end or None] of each agent-phase exec, in clock ticks since boot (the box shares the host's kernel)
         self.chunks = self.samples = self.runs = 0
@@ -353,7 +353,7 @@ class HostSampler(_Writer):
         if not n and alive and "Permission Denied" in err and not self.chunks:
             self.why = "ptrace denied"
         if not alive or (not n and p.returncode not in (0, None)):
-            self.done.add(key)
+            self.done.add(key[0])
 
     def _find_box(self):
         """Find the box from the host and write the start `sbstk` record; False when stacks are off for it."""
@@ -379,7 +379,7 @@ class HostSampler(_Writer):
             while not self.stop_ev.is_set() and self.why is None and not self.log._closed:
                 for key in [key for key, r in self.running.items() if r[0].poll() is not None]:
                     self._harvest(key)
-                    if key not in self.done and self.why is None and not self.stop_ev.is_set():
+                    if key[0] not in self.done and self.why is None and not self.stop_ev.is_set():
                         self._launch(key, *self._target(key))  # the process outlived AGPROF_SANDBOX_PULL_S: a new run
                 if self._scanning() and time.monotonic() >= self.next_scan:  # a /proc walk: once a second at most
                     self.next_scan = time.monotonic() + SCAN_S
@@ -410,12 +410,14 @@ class HostSampler(_Writer):
             return
         found = []
         for hpid in box_processes(self.pidns):
+            if hpid in self.done:  # no read for these: a box's pids are not reused within its life
+                continue
             ticks = _start_ticks(hpid)
             key = (hpid, ticks)
-            if ticks is None or key in self.running or key in self.done or up - ticks / self.tck < MIN_AGE_S:
+            if ticks is None or key in self.running or up - ticks / self.tck < MIN_AGE_S:
                 continue
             if not any(w0 <= ticks and (w1 is None or ticks <= w1) for w0, w1 in self.windows) or not is_python(hpid):
-                self.done.add(key)  # the exec server, a daemon, setup's processes, a shell: never sampled
+                self.done.add(hpid)  # the exec server, a daemon, setup's processes, a shell: never sampled
                 continue
             found.append(key)
         for key in sorted(found, key=lambda k: k[1])[: MAX_PROCS - len(self.running)]:
@@ -491,8 +493,9 @@ run)
     for d in /proc/[0-9]*; do
       p=${d#/proc/}
       [ -e "$S/on.$p" ] && continue
+      case " $no " in *" $p "*) continue ;; esac  # not Python: one readlink per pid, not one a second
       e=$(readlink "$d/exe" 2>/dev/null) || continue
-      case ${e##*/} in python | python[0-9]*) ;; *) continue ;; esac
+      case ${e##*/} in python | python[0-9]*) ;; *) no="$no $p"; continue ;; esac
       st=; read -r st 2>/dev/null < "$d/stat" || continue
       set -- ${st##*) }
       b=$((${20} / tck))
