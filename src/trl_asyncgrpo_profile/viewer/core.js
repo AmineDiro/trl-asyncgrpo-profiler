@@ -23,9 +23,9 @@ const fmtS = (s) => {
   if (m < 60) return m + "m " + (r - m * 60) + "s";
   return Math.floor(m / 60) + "h " + (m % 60) + "m";
 };
-const pct = (x, d = 0) => (x == null || !isFinite(x) ? "–" : (100 * x).toFixed(d) + "%");
 // a round axis step (1, 2 or 5 x 10^k) for `span` over `px` pixels: about one label every 90 px
 function niceStep(span, px) { const raw = span / Math.max(1, px / 90), p = Math.pow(10, Math.floor(Math.log10(raw))); return [1, 2, 5, 10].map((m) => m * p).find((s) => s >= raw * 0.999); }
+const pct = (x, d = 0) => (x == null || !isFinite(x) ? "–" : (100 * x).toFixed(d) + "%");
 const fmtN = (x) => {
   if (x == null || !isFinite(x)) return "–";
   const a = Math.abs(x);
@@ -183,14 +183,6 @@ function gpuSeries(node, key) {
   const gs = R.gpuOf[node] || [];
   return gs.map((g) => R.series.gpu?.[g]?.[key]).filter(Boolean);
 }
-function procSum(node, key, w0, w1, how = "mean") {
-  let tot = null;
-  for (const p of procsFor(node)) {
-    const v = agg(R.series.proc[p]?.[key], w0, w1, how);
-    if (v != null) tot = (tot || 0) + v;
-  }
-  return tot;
-}
 function gpuAgg(node, key, w0, w1, how = "mean") {
   const xs = gpuSeries(node, key).map((a) => agg(a, w0, w1, how)).filter((v) => v != null);
   if (!xs.length) return null;
@@ -236,12 +228,12 @@ function rolloutBreakdown(w0, w1) {
   };
 }
 function reqStats(w0, w1, server = null) {
-  const out = { n: 0, tok: 0, ptok: 0, fate: [0, 0, 0, 0], fateTok: [0, 0, 0, 0], lat: [] };
+  const out = { n: 0, tok: 0, fate: [0, 0, 0, 0], fateTok: [0, 0, 0, 0], lat: [] };
   for (const r of R.reqs) {
     const done = r[2] ?? R.T;
     if (done < w0 || done > w1) continue;
     if (server != null && r[3] !== server) continue;
-    out.n++; out.tok += r[5] || 0; out.ptok += r[4] || 0;
+    out.n++; out.tok += r[5] || 0;
     out.fate[r[7]] = (out.fate[r[7]] || 0) + 1;
     out.fateTok[r[7]] = (out.fateTok[r[7]] || 0) + (r[5] || 0);
     if (r[2] != null) out.lat.push(r[2] - r[0]);
@@ -252,26 +244,10 @@ function reqStats(w0, w1, server = null) {
   return out;
 }
 
-// Why is the trainer waiting? Sample its wait_data spans and look at what the rest of the system was doing.
+// Why is the trainer waiting? The seconds of each cause in [w0, w1], from R.causeSeg (the "waiting because" strip).
 function waitCauses(w0, w1) {
-  const lane = R.trainers[0];
   const c = { paused: 0, gated: 0, tail: 0, gen: 0 };
-  const meanRun = {};
-  for (const v of R.vllms) meanRun[v] = agg(R.series.vllm?.[v.slice(5)]?.running, w0, w1) || 0;
-  const dt = 0.25;
-  for (const s of R.lanes[lane] || []) {
-    if (s.name !== "wait_data" || s.t1 < w0 || s.t0 > w1) continue;
-    for (let t = Math.max(s.t0, w0); t < Math.min(s.t1, w1); t += dt) {
-      const step = Math.min(dt, Math.min(s.t1, w1) - t);
-      if (R.vllms.some((v) => inSpan(v, "paused", t))) c.paused += step;
-      else if (inSpan("rollout", "backpressure", t)) c.gated += step;
-      else {
-        const k = idxAt(t);
-        const low = R.vllms.every((v) => (R.series.vllm?.[v.slice(5)]?.running?.[k] ?? 0) < 0.35 * Math.max(1, meanRun[v]));
-        if (low) c.tail += step; else c.gen += step;
-      }
-    }
-  }
+  for (const [a, b, k] of R.causeSeg) c[k] += overlap({ t0: a, t1: b }, w0, w1);
   return c;
 }
 
@@ -283,41 +259,32 @@ function computeStats(w0, w1) {
     const busy = (b.forward || 0) + (b.backward || 0) + (b.optimizer || 0);
     const sync = (b.sync || 0) + (b.sync_pause || 0) + (b.sync_transfer || 0) + (b.sync_resume || 0);
     const wait = ((b.wait_data || 0) + (b.fetch || 0)) / dur; // rank 0 waits on the queue, the other ranks wait for rank 0 to hand them a batch
-    S.nodes[ln] = { b, busy: busy / dur, wait, sync: sync / dur, blocked: wait };
+    S.nodes[ln] = { b, busy: busy / dur, wait, sync: sync / dur };
   }
   for (const ln of R.vllms) {
     const b = vllmBreakdown(ln, w0, w1);
     const i = ln.slice(5);
     const v = R.series.vllm?.[i] || {};
     let rs = reqStats(w0, w1, R.noServer ? null : +i);
-    if (R.noServer) { const n = R.vllms.length; rs = { ...rs, n: rs.n / n, tok: rs.tok / n, ptok: rs.ptok / n, fate: rs.fate.map((x) => x / n), fateTok: rs.fateTok.map((x) => x / n) }; }
-    S.nodes[ln] = {
-      b, gen: b.generating / dur, paused: b.paused / dur, idle: b.idle / dur, blocked: (b.paused + b.idle) / dur,
-      running: agg(v.running, w0, w1), waiting: agg(v.waiting, w0, w1), kv: agg(v.kv_usage, w0, w1), kvMax: agg(v.kv_usage, w0, w1, "max"),
-      tps: agg(v.gen_tps, w0, w1), ptps: agg(v.prompt_tps, w0, w1), preempt: v.preemptions ? (agg(v.preemptions, w0, w1, "max") - (v.preemptions[idxRange(w0, w1)[0]] || 0)) : null,
-      req: rs,
-    };
+    if (R.noServer) { const n = R.vllms.length; rs = { ...rs, n: rs.n / n, tok: rs.tok / n, fate: rs.fate.map((x) => x / n), fateTok: rs.fateTok.map((x) => x / n) }; }
+    S.nodes[ln] = { b, gen: b.generating / dur, paused: b.paused / dur, idle: b.idle / dur, running: agg(v.running, w0, w1), kvMax: agg(v.kv_usage, w0, w1, "max"), req: rs };
   }
   const rb = rolloutBreakdown(w0, w1);
   const rs = reqStats(w0, w1);
   S.req = rs;
-  S.nodes.rollout = { b: rb, gated: rb.backpressure / dur, blocked: (rb.backpressure + rb.score_block) / dur, reqps: rs.n / dur, tokps: rs.tok / dur, inflight: agg(R.series.queue?.in_flight, w0, w1) };
+  S.nodes.rollout = { b: rb, gated: rb.backpressure / dur, reqps: rs.n / dur, inflight: agg(R.series.queue?.in_flight, w0, w1) };
   const depth = R.series.queue?.depth;
   let empty = null;
   if (depth) { const [i0, i1] = idxRange(w0, w1); let z = 0, n = 0; for (let k = i0; k < Math.min(i1, depth.length); k++) { n++; if (!depth[k]) z++; } empty = n ? z / n : null; }
-  S.nodes.queue = { depth: agg(depth, w0, w1), depthMax: agg(depth, w0, w1, "max"), empty, blocked: empty || 0 };
+  S.nodes.queue = { depth: agg(depth, w0, w1), empty };
   const steps = R.steps.filter((s) => s.t1 >= w0 && s.t0 <= w1);
   S.steps = steps;
   S.stepMean = steps.length ? steps.reduce((a, s) => a + (s.t1 - s.t0), 0) / steps.length : null;
-  S.stale = rs.n ? (rs.fate[1] || 0) / rs.n : 0;
   S.staleTok = rs.tok ? (rs.fateTok[1] || 0) / rs.tok : 0;
   S.wait = R.trainers.length ? S.nodes[R.trainers[0]].wait : 0; // rank 0 owns the rollout queue
   S.paused = R.vllms.length ? R.vllms.reduce((a, v) => a + S.nodes[v].paused, 0) / R.vllms.length : 0;
-  S.idle = R.vllms.length ? R.vllms.reduce((a, v) => a + S.nodes[v].idle, 0) / R.vllms.length : 0;
   S.gated = S.nodes.rollout.gated;
   S.causes = waitCauses(w0, w1);
-  // the node that blocks the rest: generation if the trainer waits, training if generation is gated
-  S.bound = S.wait > 0.2 && S.wait >= S.gated ? "generation" : S.gated > 0.2 ? "training" : "balanced";
   return S;
 }
 

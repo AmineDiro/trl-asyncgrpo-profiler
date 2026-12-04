@@ -69,16 +69,6 @@ button:hover { border-color: var(--muted); }
 button[aria-pressed="true"] { background: var(--ink); color: var(--panel); border-color: var(--ink); }
 button:focus-visible, select:focus-visible { outline: 2px solid var(--fresh); outline-offset: 2px; }
 
-.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
-.tile { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; display: grid; gap: 2px; cursor: pointer; text-align: left; }
-.tile:hover { border-color: var(--muted); }
-.tile .k { font-size: 12.5px; color: var(--muted); }
-.tile .v { font: 600 26px var(--font-mono); font-variant-numeric: tabular-nums; }
-.tile .s { font-size: 12.5px; color: var(--muted); }
-.tile.sev2 { border-color: color-mix(in srgb, var(--heat3) 55%, var(--line)); }
-.tile.sev2 .v { color: var(--heat3); }
-.tile.sev1 .v { color: var(--heat2); }
-
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
 .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px 14px; border-bottom: 1px solid var(--line); }
 .bar .lbl { font-size: 12.5px; color: var(--muted); margin-right: 2px; }
@@ -86,32 +76,11 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--fresh); ou
 .seg { display: inline-flex; flex-wrap: wrap; border: 1px solid var(--line); border-radius: 9px; overflow: hidden; }
 .seg button { border: 0; border-radius: 0; border-right: 1px solid var(--line); padding: 6px 12px; }
 .seg button:last-child { border-right: 0; }
-.mapwrap { position: relative; background: var(--bg); overflow-x: auto; }
-#map { min-width: 880px; }
-#map { display: block; width: 100%; height: auto; }
-#map text { font-family: var(--font-sans); fill: var(--ink); }
-#map .mono { font-family: var(--font-mono); }
-#map .node { cursor: pointer; }
-#map .node:hover .box { stroke: var(--muted); }
-#map .node.sel .box { stroke: var(--ink); stroke-width: 2.2; }
-#map .muted { fill: var(--muted); }
-@keyframes pulse { 0%,100% { stroke-opacity: .95; } 50% { stroke-opacity: .25; } }
-#map .hot-ring { fill: none; stroke: var(--heat3); stroke-width: 3; animation: pulse 1.6s ease-in-out infinite; }
-@media (prefers-reduced-motion: reduce) { #map .hot-ring { animation: none; } }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; padding: 8px 14px; border-top: 1px solid var(--line); font-size: 12.5px; color: var(--muted); }
 .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
 
-.finds-head { padding: 14px 16px 4px; }
-.finds-head h2 { margin: 0 0 4px; font-size: 17px; }
-.finds-head p { margin: 0; color: var(--muted); font-size: 13.5px; max-width: 100ch; }
-.finds { list-style: none; margin: 0; padding: 8px 14px 14px; display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 10px; }
-.finds li { border-left: 3px solid var(--heat3); padding: 2px 0 2px 10px; display: flex; flex-direction: column; gap: 4px; }
-.finds h3 { margin: 0; font-size: 14px; }
-.finds p { margin: 0; font-size: 13.5px; }
-.finds button { align-self: flex-start; margin-top: auto; }
 .why { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 10px; padding: 12px 14px; border-top: 1px solid var(--line); }
 .why .w { border-left: 3px solid var(--heat2); padding: 2px 0 2px 10px; }
-.why .w.sev2 { border-left-color: var(--heat3); }
 .why .w.sev0 { border-left-color: var(--line); }
 .why h4 { margin: 0 0 2px; font-size: 14px; }
 .why p { margin: 0; font-size: 13.5px; color: var(--ink); }
@@ -161,7 +130,7 @@ td.n, th.n { text-align: right; font-family: var(--font-mono); font-variant-nume
 .notes li { margin: 2px 0; }
 .foot { font-size: 12.5px; color: var(--muted); }
 #loading { padding: 40px; text-align: center; color: var(--muted); }
-@media (max-width: 640px) { .page { padding-top: 20px; } .tile .v { font-size: 22px; } }
+@media (max-width: 640px) { .page { padding-top: 20px; } }
 
 /* ---------------------------------------------------------------- v2 layout */
 :root { --on-stage: #fff; }
@@ -267,6 +236,7 @@ h1 { font-size: clamp(24px, 3vw, 34px); }
 #map-svg .edge.red text, #map-svg .redlabel { fill: var(--heat3); font: 600 13px var(--font-sans); }
 .edge.halt .flow { animation-play-state: paused; opacity: .12; }
 .edge.halt .base { stroke-dasharray: 2 6; }
+@keyframes pulse { 0%,100% { stroke-opacity: .95; } 50% { stroke-opacity: .25; } }
 .edge.live .base { stroke: var(--heat3); stroke-width: 6px !important; opacity: 1; stroke-dasharray: none; animation: pulse 1s ease-in-out infinite; }
 .edge.nccl.live .base { stroke: var(--c-xfer); }
 .redarrow { fill: none; stroke: var(--heat3); stroke-linecap: round; opacity: .8; }

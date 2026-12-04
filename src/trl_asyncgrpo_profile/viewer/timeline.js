@@ -402,8 +402,7 @@ function meanwhile(sp) {
   if (hot) parts.push(`hottest CPU ${esc(hot[0])} at <b>${fmtN(hot[1])}%</b>`);
   let h = `<b>${what}</b> lasted <b>${fmtS(d)}</b>. Meanwhile: ${parts.join(" · ")}.`;
   if (sp.name === "wait_data" || sp.name === "step") {
-    const c = { paused: 0, gated: 0, tail: 0, gen: 0 };
-    for (const [x, y, k] of R.causeSeg || []) c[k] += overlap({ t0: x, t1: y }, a, b);
+    const c = waitCauses(a, b);
     const tot = Object.values(c).reduce((x, y) => x + y, 0);
     if (tot > 0) h += ` Waiting was due to: ${Object.entries(c).filter((e) => e[1] > 0).sort((x, y) => y[1] - x[1]).map(([k, v]) => `${CAUSES[k].label} <b>${pct(v / tot)}</b>`).join(", ")}.`;
   }
