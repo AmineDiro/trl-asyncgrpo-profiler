@@ -494,12 +494,13 @@ run)
       p=${d#/proc/}
       [ -e "$S/on.$p" ] && continue
       case " $no " in *" $p "*) continue ;; esac  # not Python: one readlink per pid, not one a second
-      e=$(readlink "$d/exe" 2>/dev/null) || continue
-      case ${e##*/} in python | python[0-9]*) ;; *) no="$no $p"; continue ;; esac
       st=; read -r st 2>/dev/null < "$d/stat" || continue
       set -- ${st##*) }
       b=$((${20} / tck))
-      [ $((up - b)) -ge 1 ] && [ $b -ge $((on - SLACK)) ] || continue
+      [ $((up - b)) -ge 1 ] || continue  # too young to judge: a shell may still exec Python
+      e=$(readlink "$d/exe" 2>/dev/null) || continue
+      case ${e##*/} in python | python[0-9]*) ;; *) no="$no $p"; continue ;; esac
+      [ $b -ge $((on - SLACK)) ] || continue
       [ -z "$off" ] || [ $b -le "$off" ] || continue
       n=0; for f in "$S"/on.*; do [ -e "$f" ] && n=$((n + 1)); done
       [ $n -ge "$max" ] && break

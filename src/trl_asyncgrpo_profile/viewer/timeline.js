@@ -51,7 +51,7 @@ function setupCanvas(c, h) {
   c.style.height = h + "px";
   const ctx = c.getContext("2d");
   // a new backing store only when the size changes; reset() clears the canvas and its state as a resize does
-  if (c.width !== cw || c.height !== ch) { c.width = cw; c.height = ch; } else ctx.reset();
+  if (c.width !== cw || c.height !== ch) { c.width = cw; c.height = ch; } else if (ctx.reset) ctx.reset(); else c.width = cw;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   return [ctx, w, h];
 }
