@@ -843,15 +843,6 @@ def _task_states():
     return out
 
 
-def sample_tasks():
-    """{where: tasks} over the tasks that belong to a rollout right now: `generating` for a task inside a generation
-    request, else where it waits (see task_site). Runs in the event-loop thread, so no task moves while it looks."""
-    by = {}
-    for _, _, _, where, _, _ in _task_states():
-        by[where] = by.get(where, 0) + 1
-    return by
-
-
 def _end_wait(log, e, period):
     """One sampled wait: a task seen at the same place in `n` samples in a row. The times are widened by half a
     period on each side, so the length is about n periods: right on average, never exact."""

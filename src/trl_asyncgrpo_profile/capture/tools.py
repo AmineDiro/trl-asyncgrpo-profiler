@@ -180,10 +180,10 @@ def set_tool_limit(n, pool="tools"):
 
 
 class ToolSpan:
-    __slots__ = ("name", "t_queued", "t_start", "ok", "attrs", "parent", "open", "kind")
+    __slots__ = ("name", "t_queued", "t_start", "ok", "attrs", "parent", "open")
 
-    def __init__(self, name, attrs, parent=None, kind="call"):
-        self.name, self.attrs, self.kind = name, attrs, kind
+    def __init__(self, name, attrs, parent=None):
+        self.name, self.attrs = name, attrs
         self.parent, self.open = parent, True
         self.t_queued = time.time()
         self.t_start = None
@@ -227,7 +227,7 @@ def tool_span(name, kind="call", **attrs):
         return
     if kind == "wait":
         # not pushed on the manual stack: a wait covers no automatic record, and nests under nothing
-        sp = ToolSpan(name, attrs, None, kind)
+        sp = ToolSpan(name, attrs)
         try:
             yield sp
         except BaseException as e:

@@ -633,21 +633,20 @@ def test_task_sampler_says_where_rollout_tasks_wait(cap):
         tasks = [asyncio.ensure_future(agent(fut)) for _ in range(3)] + [asyncio.ensure_future(generating(fut))]
         sampler = asyncio.ensure_future(auto.task_sampler(period=0.02))
         await asyncio.sleep(0.1)
-        by = auto.sample_tasks()
         fut.set_result(None)
         await asyncio.gather(outside, *tasks)
         sampler.cancel()
-        return by
 
-    by = asyncio.run(main())
+    asyncio.run(main())
+    samples = cap.records("tasks")
+    assert len(samples) >= 2 and cap.state.counts["task_samples"] >= 2
+    by = samples[0]["by"]
     (site,) = [k for k in by if "wait_for_a_message" in k]
     assert by[site] == 3 and "(test_auto.py:" in site
     assert by["generating"] == 1
-    # the three agents, the request, and the sampler started inside the rollout here (library code: no place); not the
-    # task from outside the rollout
-    assert sum(by.values()) == 5 and by["?"] == 1
-    samples = cap.records("tasks")
-    assert len(samples) >= 2 and samples[0]["by"][site] == 3 and cap.state.counts["task_samples"] >= 2
+    # the three agents, the request, and main, which entered the rollout here; not the sampler itself, nor the task
+    # from outside the rollout
+    assert sum(by.values()) == 5 and any(".main (test_auto.py:" in k for k in by)
     # one sampled wait per parked task, as long as the samples that saw it; nothing for the task inside a request
     waits = [w for w in cap.records("twait") if w["site"] == site]
     assert len(waits) == 3 and all(w["src"] == "sampled" and w["ro"] == 7 and w["n"] >= 2 for w in waits)

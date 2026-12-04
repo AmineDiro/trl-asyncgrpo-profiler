@@ -55,10 +55,6 @@ SANDBOX_READS = {
     "environment": ["session_id", "type", "task_env_config.docker_image", "scoped_exec_env"],
     "trial": ["config.trial_name", "config.agent.name", "config.agent.env", "config.agent.kwargs", "task.name", "agent",
               "agent_environment"],  # fmt: skip
-    "session result": ["trial_name", "session_id", "ok", "exception_type"],
-    "hub result": ["duration_ms"],
-    "ASGI scope": ["type", "path", "headers"],
-    "httpx response": ["status_code", "headers", "content"],
 }
 
 
