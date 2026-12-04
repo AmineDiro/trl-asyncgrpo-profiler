@@ -100,7 +100,7 @@ class Gpus:
             try:
                 u = nv.nvmlDeviceGetUtilizationRates(h)
                 m = nv.nvmlDeviceGetMemoryInfo(h)
-                d = {"util": u.gpu, "mem_util": u.memory, "mem_gb": round(m.used / 2**30, 3),
+                d = {"util": u.gpu, "mem_gb": round(m.used / 2**30, 3),
                      "power_w": nv.nvmlDeviceGetPowerUsage(h) / 1000.0,
                      "sm_clock_mhz": nv.nvmlDeviceGetClockInfo(h, nv.NVML_CLOCK_SM)}  # fmt: skip
                 if self.specs:
@@ -150,12 +150,14 @@ class Procs:
                     pidfiles[int(open(os.path.join(self.out, name)).read().strip())] = name[:-4]
                 except (OSError, ValueError):
                     pass
-        mine = {}
-        for p in psutil.process_iter(["pid", "ppid", "uids", "cmdline"]):
-            u = p.info.get("uids")
-            if u is None or u.real != self.uid:
-                continue
-            mine[p.pid] = (p, p.info.get("ppid"), " ".join(p.info.get("cmdline") or []))
+        mine = {}  # this user's processes: the owner of /proc/<pid> first, so only those are read
+        for pid in os.listdir("/proc"):
+            try:
+                if pid.isdigit() and os.stat(f"/proc/{pid}").st_uid == self.uid:
+                    p = psutil.Process(int(pid))
+                    mine[p.pid] = (p, p.ppid(), " ".join(p.cmdline()))
+            except (OSError, psutil.Error):
+                pass
         launchers = {pid for pid, (_, _, cmd) in mine.items() if self._is_launcher(cmd)}
         if self.port is not None:
             ours = {pid for pid in launchers if re.search(rf"--port[ =]{self.port}\b", mine[pid][2])}
@@ -259,7 +261,7 @@ def scrape_vllm(url):
         return {"error": type(e).__name__, "scrape_s": time.time() - t0}
     out = {"scrape_s": time.time() - t0}
     want = ("num_requests_running", "num_requests_waiting", "kv_cache_usage_perc", "generation_tokens_total",
-            "prompt_tokens_total", "num_preemptions_total", "request_success_total")  # fmt: skip
+            "prompt_tokens_total", "num_preemptions_total")  # fmt: skip
     for line in text.splitlines():
         if not line.startswith("vllm:"):
             continue
