@@ -32,7 +32,9 @@ Each number is computed when the bundle is built, over that run's steady window 
 | Generated tok/s | Completion tokens of requests that finished in the window, per second. With agents in sandboxes, which call vLLM through the OpenEnv server's capture proxy, the completion tokens of those calls; "Tokens dropped stale" is then empty. |
 | Trained samples/min | Samples the steps in the window trained on, per minute. |
 
-A run with sandboxes adds three columns: Sandboxes, Rollouts, Commands inside. A run of an OpenEnv server profiled on its own (no trainer) has only those.
+A run with fewer than two steps has no steady window. Its Trainer computing, Starved for rollouts and Generated tok/s are taken over the whole run when the page lists it (with no request records, from the model calls recorded per rollout), and the columns that need steps show one "no steps" cell, with the reason when the bundle tells it (for example: the score hook was attached and no rollout group was scored).
+
+A run with sandboxes adds three columns: Sandboxes, Rollouts, Commands. Commands counts the commands run inside the sandboxes; for a run without the in-box kit (capture level `host`) it counts the host's exec calls into them, tagged "host exec calls". A run of an OpenEnv server profiled on its own (no trainer) has only those.
 
 Red bars are "lower is better", blue bars "higher is better". Bars are scaled to the largest value in the column, so they compare runs, not columns.
 

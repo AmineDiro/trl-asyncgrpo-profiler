@@ -418,7 +418,15 @@ function paneVllmLoad(p, id) {
     { title: "Preemptions (cumulative)", sub: "", series: [{ arr: v.preemptions || [], c: cssv("--c-wait") }], opts: {} },
   ]);
 }
+// a section left empty by a hook that did not attach: one line saying which, and why
+const hookMissing = (k) => { const v = R.meta.capture_status?.hooks?.[k]; return v && !String(v).startsWith("off") ? ` (hook <code>${esc(k)}</code> did not attach: ${esc(v)})` : ""; };
 function paneRequests(p, server) {
+  if (!R.reqs.length) {
+    const n = R.sbx?.ros.reduce((a, r) => a + r.nModel, 0) || 0;
+    p.innerHTML = `<p class="small">No vLLM request was recorded by the rollout worker${hookMissing("loop.requests")}.${n ? ` The agents made <b>${fmtI(n)}</b> model calls straight to vLLM, recorded per rollout: they are in the drilldown's Sandboxes section, and vLLM's own load is in the Load tab.` : ""}</p>${n ? `<button class="sbx-go">Open Sandboxes</button>` : ""}`;
+    const b = $(".sbx-go", p); if (b) b.onclick = () => sbxShow("all");
+    return;
+  }
   const rs = reqStats(W[0], W[1], server);
   p.innerHTML = `<p class="small">${fmtN(rs.n)} requests finished in the window${server != null ? " on this server" : ""}. Latency = dispatch → last token. p50 ${fmtS(rs.p50)}, p90 ${fmtS(rs.p90)}, p99 ${fmtS(rs.p99)}.</p>
   <div class="legend" style="border:0;padding:0">${FATES.map((f, i) => `<span><i style="background:var(${f.c})"></i>${f.k} ${fmtN(rs.fate[i] || 0)}</span>`).join("")}</div>
@@ -466,6 +474,7 @@ function reqTip(r, cols) {
   return `${SW(cols[r[7]] || cols[3])}<b>${esc(f.k)}</b><br>${fmtN(r[5])} completion tokens in ${fmtS(r[2] - r[0])}<br><span class="mono">started ${fmtS(r[0])} · done ${fmtS(r[2])}${r[4] != null ? ` · prompt ${fmtN(r[4])} tokens` : ""}</span>`;
 }
 function paneSteps(p) {
+  if (!R.steps.length) { p.innerHTML = `<p class="small">No optimizer step in this run, so there is nothing to show per step${noStepWhy() ? `: ${esc(noStepWhy())}` : ""}. Where the trainer's time went is in the time budget above and the Wall-time flame.</p>`; return; }
   const steps = STATS.steps;
   const keys = ["wait_data_s", "collate_s", "forward_s", "backward_s", "optimizer_s", "sync_s"];
   const names = ["wait_data", "collate", "forward", "backward", "optimizer", "sync"];
@@ -524,6 +533,11 @@ function paneSync(p) {
 }
 function paneResourcesInto(p) { const d = document.createElement("div"); p.appendChild(d); paneResources(d, "sync"); }
 function paneQueue(p) {
+  if (!R.series.queue?.depth?.some((v) => v != null)) {
+    p.innerHTML = `<p class="small">No queue samples in this capture${hookMissing("loop.gauges")}.${R.roRun ? " Below: rollouts running and model calls in flight, counted from the rollouts' own records." : ""}</p>`;
+    if (R.roRun) { const q = document.createElement("div"); p.appendChild(q); miniGrid(q, [{ title: "Rollouts running", sub: `peak ${fmtI(arrMax(R.roRun))}`, series: [{ arr: R.roRun, c: cssv("--c-gen") }], opts: {} }, ...(R.mcRun ? [{ title: "Model calls in flight", sub: `mean ${fmtN(agg(R.mcRun, ...W))}`, series: [{ arr: R.mcRun, c: cssv("--k-model") }], opts: {} }] : [])]); }
+    return;
+  }
   p.innerHTML = "";
   miniGrid(p, [
     { title: "Queue depth", sub: `mean ${fmtN(agg(R.series.queue?.depth, ...W))}, empty ${pct(STATS.nodes.queue.empty)}`, series: [{ arr: R.series.queue?.depth || [], c: cssv("--c-score") }], opts: { shadeLabel: "trainer rank 0 waiting for data", shade: R.trainers.length ? (R.lanes[R.trainers[0]] || []).filter((s) => s.name === "wait_data" && s.t1 >= W[0] && s.t0 <= W[1]).map((s) => [s.t0, s.t1, stageColor("wait_data")]) : [] } },

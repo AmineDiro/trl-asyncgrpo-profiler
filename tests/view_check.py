@@ -45,6 +45,18 @@ try:
                     print(f"page shows {what} {want!r}: {ok}")
                     if not ok: errors.append(f"{what} {want!r} is not on the page")
                 print("capture note:", page.locator("#capnote").inner_text() if page.locator("#capnote").is_visible() else "none")
+                if page.evaluate("R.trainers.length > 0 && R.steps.length === 0"):   # a run with a trainer and no step still shows what it has
+                    ns = page.evaluate("""(() => { select('trainer_r0'); DRILL.tab = 'steps'; renderDrill(); const row = document.querySelector('#runs tr.cur');
+                      return { cell: row?.querySelector('td.nostep')?.innerText || null, filled: [...(row?.querySelectorAll('td .mv span') || [])].map((s) => s.innerText),
+                        lede: document.querySelector('#lede').innerText, pane: document.querySelector('#d-pane').innerText, lanes: TL.rows.map((r) => r.id),
+                        roRun: !!R.roRun || !!R.series.queue?.in_flight?.some((v) => v != null) }; })()""")
+                    print("no-step run:", ns["cell"], "| row:", ns["filled"], "| lanes:", ns["lanes"])
+                    for ok, what in [(ns["cell"] and ns["cell"].startswith("no steps"), "the run table has one 'no steps' cell across the step columns"),
+                                     (ns["filled"][:2] != ["–", "–"], "the run table shows the trainer's state from its lanes"),
+                                     ("No optimizer step" in ns["lede"], "the header says no optimizer step happened"),
+                                     ("No optimizer step" in ns["pane"], "Per step says there is no step"),
+                                     (ns["roRun"] and "rollout" in ns["lanes"], "the rollouts running lane has data")]:
+                        if not ok: errors.append(f"no-step run: {what} ({ns})"[:400])
                 page.click("#maptoggle"); page.wait_for_timeout(400)
                 for l in ["blocking", "waste", "cpu", "gpu", "mem", "net"]:
                     page.click(f'#layers button[data-l="{l}"]'); page.wait_for_timeout(300)
@@ -80,7 +92,8 @@ try:
                 k = 1
                 # switching runs happens in place: the page must not reload (a reload loses a private Space's token)
                 page.evaluate("window.__noreload = 1")
-                for i in range(1, n_runs):
+                for i in range(n_runs):
+                    if "cur" in (page.locator("#runs tbody tr").nth(i).get_attribute("class") or ""): continue   # the page opens on the newest run with steps, not always the first row
                     page.locator("#runs tbody tr").nth(i).click(); k += 1
                     page.wait_for_function(shown(k), timeout=60000); page.wait_for_timeout(500)
                     print("switched to", page.evaluate("R.meta.name"), page.evaluate("window.__timing"))

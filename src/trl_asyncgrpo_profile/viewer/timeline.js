@@ -19,7 +19,7 @@ function tlRows() {
   }
   if (R.http_errors?.rows?.length) rows.push({ id: "httperr", label: "failed requests", h: 16, kind: "httperr" });
   if (R.series.queue?.loop_lag_s?.some((v) => v > 0.05)) rows.push({ id: "looplag", label: "TRL rollout worker event loop", h: 30, kind: "heat", arr: R.series.queue.loop_lag_s, c: "--c-wait", max: 1 });
-  if (R.series.queue?.depth) rows.push({ id: "queue", label: "queue depth", h: 40, kind: "series", arr: R.series.queue.depth, c: "--c-score" });
+  if (R.series.queue?.depth?.some((v) => v != null)) rows.push({ id: "queue", label: "queue depth", h: 40, kind: "series", arr: R.series.queue.depth, c: "--c-score" });
   const gpuRow = (g, key, lab, c, max) => R.series.gpu?.[g]?.[key] && rows.push({ id: `gpu${g}.${key}`, label: lab, h: 26, kind: "heat", arr: R.series.gpu[g][key], c, max });
   const gpus = Object.keys(R.series.gpu || {}).sort((a, b) => +a - +b);
   const ka = R.series.vllm_health?.keepalive_latency_max_s, ac = R.series.api_conns;
@@ -140,6 +140,7 @@ function drawLanes() {
     ctx.save(); ctx.beginPath(); ctx.rect(clipL, r.y, w - clipL - 8, r.h); ctx.clip();
     ctx.fillStyle = cssv("--soft"); ctx.fillRect(clipL, r.y, w - clipL - 8, r.h);
     if (r.id === "steps") {
+      if (!R.steps.length) { ctx.fillStyle = cssv("--muted"); ctx.font = `12px ${cssv("--font-sans")}`; ctx.fillText(`no optimizer step in this run${noStepWhy() ? ": " + noStepWhy().replace(/ \(.*?\)/, "") : ""}`, clipL + 6, r.y + 16); }
       R.steps.forEach((s, k) => {
         if (s.t1 < v0 || s.t0 > v1) return;
         ctx.fillStyle = k % 2 ? cssv("--line") : cssv("--soft"); ctx.fillRect(X(s.t0), r.y, X(s.t1) - X(s.t0), r.h);
@@ -158,7 +159,7 @@ function drawLanes() {
       const cap = slotCap(), top = r.y + 14, hh = r.h - 14 - 6, base = top + hh;
       ctx.fillStyle = hatch(ctx, cssv("--c-bp"));
       for (const s of R.lanes.rollout || []) if (s.name === "backpressure" && s.t1 >= v0 && s.t0 <= v1) ctx.fillRect(X(s.t0), top, Math.max(0.8, X(s.t1) - X(s.t0)), hh);
-      const arr = R.series.queue?.in_flight;
+      const arr = R.roRun || R.series.queue?.in_flight;
       if (arr) {
         const [i0, i1] = idxRange(v0, v1), a = Math.max(0, i0 - 1), b = Math.min(arr.length, i1 + 1);
         if (b > a) {
@@ -169,7 +170,14 @@ function drawLanes() {
         }
       }
       ctx.strokeStyle = cssv("--ink"); ctx.globalAlpha = 0.55; ctx.setLineDash([4, 3]); ctx.beginPath(); ctx.moveTo(clipL, top + 0.5); ctx.lineTo(w - 8, top + 0.5); ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha = 1;
-      ctx.fillStyle = cssv("--muted"); ctx.font = `11px ${cssv("--font-mono")}`; ctx.fillText(`${fmtN(cap)} rollouts allowed at once`, clipL + 4, r.y + 10);
+      // model calls in flight, from the rollouts' records: a line on the same scale
+      if (R.mcRun) {
+        const [i0, i1] = idxRange(v0, v1);
+        ctx.strokeStyle = cssv("--k-model"); ctx.lineWidth = 1.2; ctx.beginPath();
+        for (let k = Math.max(0, i0 - 1); k < Math.min(R.mcRun.length, i1 + 1); k++) { const yy = base - clamp(R.mcRun[k] / cap, 0, 1) * hh; if (k === Math.max(0, i0 - 1)) ctx.moveTo(X(R.st[k]), yy); else ctx.lineTo(X(R.st[k]), yy); }
+        ctx.stroke();
+      }
+      ctx.fillStyle = cssv("--muted"); ctx.font = `11px ${cssv("--font-mono")}`; ctx.fillText(R.slotSeen ? `up to ${fmtI(cap)} rollouts at once (no cap reported, from the rollouts' records)` : `${fmtN(cap)} rollouts allowed at once`, clipL + 4, r.y + 10);
       for (const s of R.lanes.rollout || []) {
         if (s.t1 < v0 || s.t0 > v1) continue;
         if (s.name === "score") { ctx.fillStyle = stageColor("score"); ctx.fillRect(X(s.t0), base + 1, Math.max(1, X(s.t1) - X(s.t0)), 5); }
@@ -213,7 +221,7 @@ function renderTlLegend() {
   const roLane = R.trainers.length || R.series.queue;   // the lanes a capture with no trainer does not have
   $("#tl-legend").innerHTML = (R.trainers.length ? lg.map(([n]) => `<span><i style="background:${stageColor(n)}"></i>${stageLabel(n)}</span>`).join("") : "")
     + (R.causeSeg?.length ? `<span class="sep">trainer waits because:</span>` + Object.values(CAUSES).map((c) => `<span><i style="background:var(${c.c})"></i>${c.label}</span>`).join("") : "")
-    + (roLane ? `<span class="sep">rollouts running:</span><span><i style="background:${stageColor("generating")}"></i>requests generating</span><span><i class="hat"></i>new rollouts on hold (could run, not started)</span>` : "")
+    + (roLane ? `<span class="sep">rollouts running:</span><span><i style="background:${stageColor("generating")}"></i>${R.roRun ? "rollouts running" : "requests generating"}</span>${R.mcRun ? `<span><i style="background:var(--k-model);height:2px;vertical-align:3px"></i>model calls in flight</span>` : ""}<span><i class="hat"></i>new rollouts on hold (could run, not started)</span>` : "")
     + (R.tl ? `<span class="sep">tool calls:</span><span><i style="background:${cssv("--c-score")}"></i>calls running</span><span><i style="background:${cssv("--c-wait")}"></i>calls ${R.tl.waitWord}</span>${R.tl.limit ? `<span><i style="background:${cssv("--c-pause")}"></i>one call takes every slot</span>` : ""}${R.tl.tw ? `<span><i style="background:${cssv("--c-other")}"></i>tasks parked (not calls)</span>` : ""}`
       + `<div class="tl-note" style="border-left-color:var(--c-wait)"><b>Tool calls lane.</b> ${R.tl.limit ? "Calls running, up to the pool size (dashed line), and calls waiting for a slot on their own scale; each label gives the largest number. The strip along the top marks a call that takes every slot: hatched while it collects them, solid while it runs. While it is there no other call can start, so the waiting band grows." : "No limit was declared or found for the calls of this run, so there is no pool and no slot: the bands are how many calls run and how many have not started yet, each on its own scale."}${R.tl.tw ? " <b>Tasks parked</b> are tasks of a rollout waiting for something that is not a call (a teammate's message, an event, a future). They are not tool calls and hold nothing." : ""}</div>` : "")
     + (R.sbx ? sbLaneLegend() : "") + srvLegend()
@@ -225,8 +233,10 @@ function slotCap() {
   let m = 0;
   for (const v of R.series.queue?.kv_cap || []) m = Math.max(m, v || 0);
   if (!m) m = +R.meta.config?.max_concurrent_rollouts || 0;
-  if (!m) for (const v of R.series.queue?.in_flight || []) m = Math.max(m, v || 0);
-  return (R.slotCap = m || 1);
+  if (!m) for (const v of R.roRun || R.series.queue?.in_flight || []) m = Math.max(m, v || 0);
+  if (!m) return (R.slotCap = 1);
+  R.slotSeen = !R.series.queue?.kv_cap?.some((v) => v) && !+R.meta.config?.max_concurrent_rollouts && !!R.roRun;
+  return (R.slotCap = m);
 }
 const HATCH = {};
 function hatch(ctx, color) {
@@ -316,7 +326,7 @@ function laneTip(hv) {
   if (r.kind === "rollout") {
     const st = stateAt(t), out = st.rollouts, cap = slotCap(), free = Math.max(0, cap - out);
     return st.gated ? card(stageColor("backpressure"), `${fmtN(out)} rollouts running, new ones on hold`, `Up to ${fmtN(cap)} may run at once, so ${fmtN(free)} more could start. The worker is not starting them: queued and running rollouts already cover <code>max_staleness</code> training steps. The running ones keep generating.`)
-      : card(stageColor("generating"), `${fmtN(out)} of ${fmtN(cap)} rollouts running`, "The worker starts a new rollout whenever one finishes.");
+      : card(stageColor("generating"), `${fmtN(out)} of ${fmtN(cap)} rollouts running`, R.roRun ? `Counted from the rollouts' own records (the worker reported no gauge)${R.mcRun ? `; <b>${fmtI(R.mcRun[k])}</b> of them waiting on a model call` : ""}.` : "The worker starts a new rollout whenever one finishes.");
   }
   const v = r.arr?.[k];
   if (!tel || v == null) return card(cssv("--soft"), "no sample here", "");

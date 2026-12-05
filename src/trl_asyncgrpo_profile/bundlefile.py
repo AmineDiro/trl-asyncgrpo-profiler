@@ -45,11 +45,45 @@ def index_row(path, file=None):
     with open_bundle(path) as z:
         m = json.loads(z.read("manifest.json"))
         row, ex = dict(m["summary"]), m.get("extras") or {}
+        load = lambda k: json.loads(z.read(ex[k])) if k in ex else None  # noqa: E731
+        ro = load("rollouts")
         if "sandboxes" in ex:  # the run table counts sandboxes, rollouts and commands run inside them
-            n = lambda k, col: len(json.loads(z.read(ex[k]))[col]) if k in ex else None  # noqa: E731
-            row.update(sandboxes=n("sandboxes", "sb"), rollouts=n("rollouts", "id"), commands=n("sbcmds", "sb"))
+            row.update(sandboxes=len(load("sandboxes")["sb"]), rollouts=len(ro["id"]) if ro else None, commands=len(load("sbcmds")["sb"]) if "sbcmds" in ex else None)
+            if row["commands"] is None and "tools" in ex:  # no in-box kit: the host's exec calls into the boxes are its commands
+                T = load("tools")
+                row["commands"] = sum(1 for k, a in zip(T["name"], T["attrs"]) if (a or {}).get("src") == "sandbox" and T["names"][k].startswith("exec"))
+                row["commands_host"] = True
+        if row.get("step_mean") is None:
+            row.update(nostep_row(z, m, ro))
     row["file"] = file or os.path.basename(path)
     return row
+
+
+def nostep_row(z, m, ro):
+    """A run with fewer than two steps has no steady window: its trainer state and generated tokens over the whole run,
+    and what the bundle says about why no step happened."""
+    dur, S, out = m["meta"]["duration_s"] or 1, m["sections"], {}
+    if "spans" in S:
+        lanes, names, by = m["dict"]["lanes"], m["dict"]["names"], {}
+        for c in S["spans"]["chunks"]:
+            t = unpack(z.read(c["entry"]), S["spans"]["cols"], c["rows"])
+            for a, b, ln, nm in zip(t["t0"], t["t1"], t["lane"], t["name"]):
+                if lanes[ln] == "trainer_r0":
+                    by[names[nm]] = by.get(names[nm], 0) + b - a
+        if by:
+            out.update(busy=round((by.get("forward", 0) + by.get("backward", 0) + by.get("optimizer", 0)) / dur, 4), wait=round(by.get("wait_data", 0) / dur, 4))
+        scored = "score" in names
+    tok = None
+    if S.get("requests", {}).get("chunks"):
+        tok = sum(max(0, x) for c in S["requests"]["chunks"] for x in unpack(z.read(c["entry"]), S["requests"]["cols"], c["rows"])["completion_tokens"])
+    elif ro and ro.get("gen_tok"):  # model calls an agent made through a proxy or straight from the rollout: their completion tokens
+        tok = sum(g[i] or 0 for g in ro["gen_tok"] for i in range(1, len(g), 2))
+    if tok:
+        out["tok_s"] = round(tok / dur)
+    if not m["summary"].get("steps") and "spans" in S:
+        hooks = m["capture"].get("hooks_ok") or []
+        out["nostep_why"] = ("no rollout group was scored" if "loop.score" in hooks and not scored else None) if ro else "no rollout recorded"
+    return out
 
 
 def unpack(buf, schema, rows):

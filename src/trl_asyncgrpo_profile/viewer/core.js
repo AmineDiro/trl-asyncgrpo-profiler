@@ -118,6 +118,19 @@ function prep(run) {
   prepSandbox();
   prepSrv();
   R.loopStalls = prepStalls(R.loop_stalls);
+  // no gauge from the worker (its hook did not attach, or a harness drives the rollouts): rollouts running and model calls
+  // in flight from the rollouts' own records, on the sample grid
+  const Ro = R.rollouts;
+  if (!R.series.queue?.in_flight?.some((v) => v != null) && Ro?.t0?.length && R.st.length) {
+    const onGrid = (iv) => {
+      const d = new Array(R.st.length + 1).fill(0), first = (t) => { let lo = 0, hi = R.st.length; while (lo < hi) { const m = (lo + hi) >> 1; if (R.st[m] < t) lo = m + 1; else hi = m; } return lo; };
+      for (const [a, b] of iv) { const i = first(a), j = first(b); if (j > i) { d[i]++; d[j]--; } }
+      let s = 0; return R.st.map((_, k) => (s += d[k]));
+    };
+    R.roRun = onGrid(Ro.t0.map((t, k) => [t, Ro.t1[k] ?? R.T]));
+    const mc = []; for (const g of Ro.gen || []) for (let q = 0; q + 1 < (g?.length || 0); q += 2) mc.push([g[q], g[q + 1]]);
+    if (mc.length) R.mcRun = onGrid(mc);
+  }
   // requests carry no engine index when they go through one endpoint: split them evenly over the engines
   R.noServer = R.vllms.length > 1 && R.reqs.every((r) => r[3] == null);
   // /health probes -> "a request sent at this tick waited this long", on the sample grid
@@ -275,7 +288,7 @@ function computeStats(w0, w1) {
   S.nodes.rollout = { b: rb, gated: rb.backpressure / dur, reqps: rs.n / dur, inflight: agg(R.series.queue?.in_flight, w0, w1) };
   const depth = R.series.queue?.depth;
   let empty = null;
-  if (depth) { const [i0, i1] = idxRange(w0, w1); let z = 0, n = 0; for (let k = i0; k < Math.min(i1, depth.length); k++) { n++; if (!depth[k]) z++; } empty = n ? z / n : null; }
+  if (depth) { const [i0, i1] = idxRange(w0, w1); let z = 0, n = 0; for (let k = i0; k < Math.min(i1, depth.length); k++) { if (depth[k] == null) continue; n++; if (!depth[k]) z++; } empty = n ? z / n : null; }
   S.nodes.queue = { depth: agg(depth, w0, w1), empty };
   const steps = R.steps.filter((s) => s.t1 >= w0 && s.t0 <= w1);
   S.steps = steps;
@@ -317,7 +330,7 @@ function stateAt(t) {
   out.inflight = infl;
   // rollouts running: the worker's own count when it logged one (an agent in a sandbox calls vLLM through a proxy the
   // worker never sees), else the requests it sent
-  out.rollouts = R.series.queue?.in_flight?.[k] ?? infl.reduce((a, b) => a + b, 0);
+  out.rollouts = R.series.queue?.in_flight?.[k] ?? R.roRun?.[k] ?? infl.reduce((a, b) => a + b, 0);
   out.gated = inSpan("rollout", "backpressure", t);
   out.depth = R.series.queue?.depth?.[k];
   SA = { R, t, out };

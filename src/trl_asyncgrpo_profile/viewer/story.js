@@ -2,9 +2,10 @@
 function renderHeader() {
   const m = R.meta;
   $("#eyebrow").textContent = `AsyncGRPO · profiled run · ${m.hardware || ""}`;
+  const nModel = (R.rollouts?.gen || []).reduce((a, g) => a + (g?.length || 0) / 2, 0);
   const chips = [
     ["model", m.model], ["dataset", m.dataset], ["steps", R.steps.length], ["wall", fmtS(R.T)],
-    ["requests", fmtN(R.reqs.length)], ["trl", (m.versions?.trl || "").slice(0, 9)], ["vLLM", m.versions?.vllm], ["torch", m.versions?.torch],
+    R.reqs.length || !nModel ? ["requests", fmtI(R.reqs.length)] : ["model calls", fmtI(nModel)],["trl", (m.versions?.trl || "").slice(0, 9)], ["vLLM", m.versions?.vllm], ["torch", m.versions?.torch],
   ].filter((x) => x[1] != null && x[1] !== "");
   $("#chips").innerHTML = chips.map(([k, v]) => `<span class="chip">${k} <b>${esc(String(v))}</b></span>`).join("");
   $("#notes").innerHTML = (m.findings?.intro ? [m.findings.intro] : []).concat(m.notes || []).map((n) => `<li>${esc(n)}</li>`).join("");
@@ -76,7 +77,8 @@ function renderVerdict(S) {
     return;
   }
   const t = R.trainers[0], N = S.nodes[t], pw = (N.b.sync_pause || 0) / S.dur, tok = S.req.tok || 1, lost = 1 - (S.req.fateTok[0] || 0) / tok;
-  let h = `In this window the trainer computed for <b>${pct(N.busy)}</b> of the time.`;
+  let h = R.steps.length ? "" : `<b class="r">No optimizer step</b> in this run${noStepWhy() ? `: ${noStepWhy()}` : ""}. `;
+  h += `In this window the trainer computed for <b>${pct(N.busy)}</b> of the time.`;
   const parts = [];
   if (N.wait > 0.03) parts.push(`<b class="r">${pct(N.wait)}</b> waiting for rollouts`);
   if (pw > 0.03) parts.push(`<b class="r">${pct(pw)}</b> stuck in a <code>/pause</code> request queued in vLLM's API servers`);
@@ -85,6 +87,13 @@ function renderVerdict(S) {
   $("#lede").innerHTML = h;
 }
 
+// why a run with a trainer made no step, from what the bundle holds (null when it cannot tell)
+function noStepWhy() {
+  const n = R.rollouts?.id?.length || 0, scoreHook = (R.meta.capture_status?.hooks_ok || []).includes("loop.score");
+  if (!n) return "no rollout was recorded";
+  if (scoreHook && !(R.lanes.rollout || []).some((s) => s.name === "score")) return `${fmtI(n)} rollouts ran, but no rollout group was scored (the score hook was attached and recorded none), so no batch reached the trainer`;
+  return null;
+}
 function renderStory(S) {
   const F = R.meta.findings;
   let items = F?.items;
@@ -123,16 +132,20 @@ const RUNS = { page: 0, per: 6 };
 function renderRuns(runs, cur) {
   if (!runs?.length) return;
   $("#runscard").hidden = false;
-  // trainer columns when a run has steps, sandbox columns when a run has sandboxes (an OpenEnv server profiled on its own)
+  // trainer columns when a run has a trainer, sandbox columns when a run has sandboxes (an OpenEnv server profiled on its
+  // own). The columns that need steps come last, so a run without steps shows one "no steps" cell across them.
+  const host = runs.some((r) => r.commands_host);
   const cols = [
-    ...(runs.some((r) => r.step_mean != null) ? [
-    ["step_mean", "Mean step", (v) => fmtS(v), true], ["busy", "Trainer computing", (v) => pct(v), false], ["wait", "Starved for rollouts", (v) => pct(v), true],
-    ["pause_wait", "Stuck in weight sync", (v) => pct(v, v < 0.1 ? 1 : 0), true], ["pause_max", "Worst weight sync", (v) => fmtS(v), true], ["stale_tok", "Tokens dropped stale", (v) => pct(v), true],
-    ["tok_s", "Generated tok/s", (v) => fmtN(v), false], ["samples_min", "Trained samples/min", (v) => fmtN(v), false]] : []),
-    ...(runs.some((r) => r.sandboxes != null) ? [["sandboxes", "Sandboxes", fmtI, false], ["rollouts", "Rollouts", fmtI, false], ["commands", "Commands inside", fmtI, false]] : []),
+    ...(runs.some((r) => r.busy != null) ? [
+    ["busy", "Trainer computing", (v) => pct(v), false], ["wait", "Starved for rollouts", (v) => pct(v), true], ["tok_s", "Generated tok/s", (v) => fmtN(v), false],
+    ["step_mean", "Mean step", (v) => fmtS(v), true, 1], ["pause_wait", "Stuck in weight sync", (v) => pct(v, v < 0.1 ? 1 : 0), true, 1], ["pause_max", "Worst weight sync", (v) => fmtS(v), true, 1],
+    ["stale_tok", "Tokens dropped stale", (v) => pct(v), true, 1], ["samples_min", "Trained samples/min", (v) => fmtN(v), false, 1]] : []),
+    ...(runs.some((r) => r.sandboxes != null) ? [["sandboxes", "Sandboxes", fmtI, false], ["rollouts", "Rollouts", fmtI, false], ["commands", host ? "Commands" : "Commands inside", fmtI, false]] : []),
   ];
+  const tips = { commands: host ? "commands run inside the sandboxes; for a run without the in-box kit (capture level host), the host's exec calls into them, marked “host”" : "" };
   // an index row or a bundle's summary can come from anyone: its numbers are numbers or null
-  runs = runs.map((r) => ({ ...r, ...Object.fromEntries(["steps", "wall_s", ...cols.map((c) => c[0])].map((k) => [k, numOnly(r[k] ?? null)])) }));
+  runs = runs.map((r) => ({ ...r, nostep_why: typeof r.nostep_why === "string" ? r.nostep_why : null, ...Object.fromEntries(["steps", "wall_s", ...cols.map((c) => c[0])].map((k) => [k, numOnly(r[k] ?? null)])) }));
+  const nStep = cols.filter((c) => c[4]).length;
   const max = Object.fromEntries(cols.map(([k]) => [k, arrMax(runs.map((r) => r[k] || 0), 1e-9)]));
   const pages = Math.ceil(runs.length / RUNS.per);
   RUNS.page = clamp(RUNS.page, 0, pages - 1);
@@ -141,9 +154,13 @@ function renderRuns(runs, cur) {
   $("#runs-pager").hidden = pages < 2;
   $("#runs-prev").onclick = () => { RUNS.page--; renderRuns(runs, cur); };
   $("#runs-next").onclick = () => { RUNS.page++; renderRuns(runs, cur); };
-  $("#runs").innerHTML = `<thead><tr><th>Run</th>${cols.map((c) => `<th>${c[1]}</th>`).join("")}</tr></thead><tbody>` + rows.map((r) =>
-    `<tr data-f="${esc(r.file)}" class="${r.file === cur ? "cur" : ""}"><td class="rn"><b>${esc(r.label)}${r.local ? `<span class="tag">${r.kept ? "local" : "local, this session only"}</span><button class="forget" data-n="${esc(r.file.slice(6))}" title="Take this file off the list (and out of the browser's storage)">forget</button>` : ""}${r.tag ? `<span class="tag ${r.tag === "fix" ? "fix" : ""}">${esc(r.tag)}</span>` : ""}</b><span>${esc(r.date)} UTC${r.trl ? ` · trl ${esc(r.trl)}` : ""} · ${r.steps ? `${r.steps} steps in ` : ""}${fmtS(r.wall_s)}</span></td>` +
-    cols.map(([k, , f, bad]) => `<td><div class="mv${bad ? " bad" : ""}"><span>${r[k] == null ? "–" : f(r[k])}</span><i style="width:${r[k] == null ? 0 : Math.max(2, (100 * r[k]) / max[k])}%"></i></div>${k === "pause_wait" && r.sync === "lora_adapter" ? `<div class="sync" title="adapter-only LoRA sync: the whole sync (adapter files, /v1/load_lora_adapter, pause and resume) counts">LoRA adapter</div>` : ""}</td>`).join("") + `</tr>`).join("") + `</tbody>`;
+  $("#runs").innerHTML = `<thead><tr><th>Run</th>${cols.map((c) => `<th${tips[c[0]] ? ` title="${esc(tips[c[0]])}"` : ""}>${c[1]}</th>`).join("")}</tr></thead><tbody>` + rows.map((r) => {
+    // a run with a trainer and fewer than two steps: one muted cell across the step columns, with why when the bundle knows
+    const nostep = r.step_mean == null && r.busy != null;
+    return `<tr data-f="${esc(r.file)}" class="${r.file === cur ? "cur" : ""}"><td class="rn"><b>${esc(r.label)}${r.local ? `<span class="tag">${r.kept ? "local" : "local, this session only"}</span><button class="forget" data-n="${esc(r.file.slice(6))}" title="Take this file off the list (and out of the browser's storage)">forget</button>` : ""}${r.tag ? `<span class="tag ${r.tag === "fix" ? "fix" : ""}">${esc(r.tag)}</span>` : ""}</b><span>${esc(r.date)} UTC${r.trl ? ` · trl ${esc(r.trl)}` : ""} · ${r.steps ? `${r.steps} steps in ` : nostep ? "whole run, " : ""}${fmtS(r.wall_s)}</span></td>` +
+    cols.map(([k, , f, bad, st]) => st && nostep ? (k === "step_mean" ? `<td colspan="${nStep}" class="nostep">${r.steps ? `${r.steps} step` : "no steps"}${r.nostep_why ? `: ${esc(r.nostep_why)}` : ""}</td>` : "")
+      : `<td><div class="mv${bad ? " bad" : ""}"><span>${r[k] == null ? "–" : f(r[k])}</span><i style="width:${r[k] == null ? 0 : Math.max(2, (100 * r[k]) / max[k])}%"></i></div>${k === "pause_wait" && r.sync === "lora_adapter" ? `<div class="sync" title="adapter-only LoRA sync: the whole sync (adapter files, /v1/load_lora_adapter, pause and resume) counts">LoRA adapter</div>` : ""}${k === "commands" && r.commands_host ? `<div class="sync" title="no in-box kit: the host's exec calls into the sandboxes">host exec calls</div>` : ""}</td>`).join("") + `</tr>`;
+  }).join("") + `</tbody>`;
   $$("#runs .forget").forEach((b) => (b.onclick = (e) => { e.stopPropagation(); forget(b.dataset.n).catch(fail); }));
   $$("#runs tbody tr").forEach((tr) => (tr.onclick = () => { if (tr.dataset.f !== cur) showRun(tr.dataset.f).catch(fail); }));
 }

@@ -197,6 +197,7 @@ h1 { font-size: clamp(24px, 3vw, 34px); }
 #runs .mv.bad i { background: var(--heat3); }
 #runs .mv span { text-align: right; }
 #runs .sync { font: 600 10.5px var(--font-mono); color: var(--muted); margin-top: 2px; }
+#runs td.nostep { text-align: center; color: var(--muted); font-size: 13px; background: repeating-linear-gradient(135deg, transparent 0 6px, var(--soft) 6px 8px); }
 
 /* time budget flame */
 #budget { display: flex; gap: 3px; padding: 10px 14px 12px; }
@@ -419,7 +420,7 @@ button.lnk { font: inherit; color: inherit; background: none; border: 0; border-
     <div class="bar">
       <span class="lbl">Runs</span><b id="runs-count" style="font-size:13px"></b>
       <span class="grow"></span>
-      <span class="small">numbers over each run's steady-state window · click a row to open that run</span>
+      <span class="small">numbers over each run's steady-state window (the whole run when it has no steps) · click a row to open that run</span>
       <span class="seg" id="runs-pager" hidden><button id="runs-prev" title="Previous page">‹</button><button id="runs-next" title="Next page">›</button></span>
     </div>
     <div style="overflow-x:auto"><table id="runs"></table></div>
