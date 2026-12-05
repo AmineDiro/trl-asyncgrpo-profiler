@@ -862,14 +862,12 @@ def test_rate_caps_drop_and_count(cap):
 def test_loop_lag_is_a_record_over_the_blocked_interval(cap):
     cap.start()
 
-    async def main():
-        hb = asyncio.ensure_future(auto.heartbeat())
+    async def main():  # the `lag` layer starts the loop's heartbeat
         await asyncio.sleep(0.25)
         t0 = time.time()
         time.sleep(0.4)  # blocks the event loop
         t1 = time.time()
         await asyncio.sleep(0.25)
-        hb.cancel()
         return t0, t1
 
     t0, t1 = asyncio.run(main())

@@ -552,7 +552,7 @@ def test_a_cancelled_pull_finishes_its_parse_first():
 def test_loop_thread_cpu_from_the_real_heartbeat(tmp_path):
     """The OpenEnv server's heartbeat with `lcpu` records: each covers its stretch of wall time with the CPU time of the
     loop's thread; a stretch where the loop spins is near one core, one where it sleeps near zero."""
-    auto.install(("lag",))
+    auto.install(())  # an OpenEnv server: no `lag` layer, its heartbeat is started by hand
     log = SpanLog(str(tmp_path / "ext"), "envsrv-node-a-1")
     tools._activate(log)
 

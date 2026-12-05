@@ -207,10 +207,31 @@ def blocking_sleep():
     time.sleep(0.5)
 
 
+@pytest.mark.parametrize("runner", ["asyncio", "uvloop"])
+def test_a_harness_loop_gets_a_heartbeat_with_no_hooked_call(cap, runner):
+    """A harness loop that makes no sandbox or model call itself (the MiMo example runs them in worker threads) still
+    gets a heartbeat: every loop the rollout process runs starts one, so a callback that blocks it is a `stall`."""
+
+    async def main():
+        await asyncio.sleep(0.6)  # past SPY_GAP_S
+        blocking_sleep()
+        await asyncio.sleep(0.5)  # the watchdog writes its record after the heartbeat's late wake-up
+
+    if runner == "uvloop":
+        pytest.importorskip("uvloop").run(main())
+    else:
+        asyncio.run(main())
+    cap._f.flush()
+    recs = records(cap.out)
+    assert len([r for r in recs if r["k"] == "lag" and r["t1"] - r["t0"] > 0.4]) == 1
+    stalls = [r for r in recs if r["k"] == "stall"]
+    assert any(any("blocking_sleep" in s[0] for s in r["stacks"]) for r in stalls), stalls
+
+
 @pytest.mark.parametrize("first", ["sandbox", "model"])
-def test_a_harness_loop_gets_a_heartbeat_from_its_first_hooked_call(cap, tmp_path, first):
-    """A harness that is not TRL's RolloutWorker runs its own asyncio loop: the first sandbox or model call made on it
-    starts the loop's heartbeat (once), so a callback that blocks the loop is written as a `stall` with its stack."""
+def test_a_harness_loop_with_hooked_calls_has_one_heartbeat(cap, tmp_path, first):
+    """Sandbox and model calls on the harness loop add no second heartbeat, and a callback that blocks the loop is
+    written as a `stall` with its stack."""
     import openai
 
     async def main():

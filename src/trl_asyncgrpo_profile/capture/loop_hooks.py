@@ -116,19 +116,18 @@ class LoopHooks:
     async def setup(self):
         await super().setup()
         st = auto.state()
-        self._ag_heartbeat = auto.start_heartbeat()
         if st is not None and st.status.get("tasks") == "ok":
             import asyncio
 
             self._ag_sampler = asyncio.ensure_future(auto.task_sampler())
 
     async def close(self):
-        for hb in (self.__dict__.get("_ag_heartbeat"), self.__dict__.get("_ag_sampler")):
-            if hb is not None:
-                import asyncio
+        sampler = self.__dict__.get("_ag_sampler")
+        if sampler is not None:
+            import asyncio
 
-                hb.cancel()
-                await asyncio.gather(hb, return_exceptions=True)
+            sampler.cancel()
+            await asyncio.gather(sampler, return_exceptions=True)
         await super().close()
 
     async def generate_one(self, *args, **kwargs):

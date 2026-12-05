@@ -36,7 +36,7 @@ LOOPS = [pytest.param(asyncio.new_event_loop, id="asyncio"), pytest.param(_uvloo
 
 @pytest.fixture
 def log(tmp_path):
-    auto.install(("lag",))
+    auto.install(())  # the tests start `heartbeat` themselves
     lg = SpanLog(str(tmp_path), "rollout")
     tools._activate(lg)
     yield lg
@@ -362,8 +362,8 @@ def score_rewards(s):
 @pytest.mark.parametrize("factory", LOOPS)
 def test_the_rollout_worker_loop_records_its_stalls(tmp_path, factory):
     """The rollout child's path: `build_profiled_loop` (what the spawned child calls in place of `loop_cls`) puts the
-    hooks in front of the user's loop class, `setup()` starts the heartbeat and its watchdog, a rollout blocks the loop
-    in a reward function, `close()` stops them. Then the builder's `loop_stalls` (the rollout worker's Event loop tab)."""
+    hooks in front of the user's loop class, the loop starts the heartbeat and its watchdog, a rollout blocks the loop
+    in a reward function. Then the builder's `loop_stalls` (the rollout worker's Event loop tab)."""
     from trl_asyncgrpo_profile.build.legacy import build_run
     from trl_asyncgrpo_profile.capture.loop_hooks import build_profiled_loop
 

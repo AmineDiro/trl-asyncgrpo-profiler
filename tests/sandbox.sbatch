@@ -14,5 +14,5 @@ for PY in ${PYTHONS:-3.10 3.12}; do
     uv run --no-project --python "$PY" --with pytest --with aiohttp --with numpy --with uvloop --with py-spy env PYTHONPATH=src python -m pytest -q tests/test_auto.py tests/test_build.py tests/test_sandbox.py tests/test_sandbox_inside.py tests/test_stalls.py || rc=1
 done
 # the direct HF Sandbox path on the older client stack (huggingface_hub 1.31 and openai 2.x send with httpx, not httpx2)
-uv run --no-project --python 3.12 --with pytest --with numpy --with aiohttp --with "huggingface_hub==1.31.0" --with "openai==2.54.*" env PYTHONPATH=src:tests python -m pytest -q tests/test_sandbox_hf_direct.py || rc=1
+uv run --no-project --python 3.12 --with pytest --with numpy --with aiohttp --with "huggingface_hub==1.31.0" --with "openai==2.54.*" --with uvloop env PYTHONPATH=src:tests python -m pytest -q tests/test_sandbox_hf_direct.py || rc=1
 exit $rc

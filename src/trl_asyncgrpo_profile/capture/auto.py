@@ -557,7 +557,6 @@ def _http_wrapper(orig, method_of, url_of, status_attr):
         plan = None
         if st is not None and T._LOG is not None:
             try:
-                start_heartbeat()
                 plan = _http_plan(st, method_of(args, kw), url_of(args, kw))
             except Exception:
                 _err(st)
@@ -799,21 +798,33 @@ async def heartbeat(period=0.1, cpu_every=None):
         watch.stop()
 
 
-def start_heartbeat(cpu_every=None):
-    """`heartbeat` on the running event loop, the first time the profiler sees code run on it (the rollout loop's
-    setup, an HTTP or sandbox call). The task, or None: the `lag` layer is off, no loop runs here, or it has one."""
-    st = _STATE
-    if st is None or "lag" not in st.layers:
-        return None
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:  # a worker thread
-        return None
-    if loop in st.hb_loops:
-        return None
+def _start_heartbeat():
+    """`heartbeat` on the running event loop, once per loop."""
+    st, loop = _STATE, asyncio.get_running_loop()
+    if st is None or loop in st.hb_loops:
+        return
     st.hb_loops.add(loop)
     # in an empty context: it belongs to no rollout
-    return contextvars.Context().run(asyncio.ensure_future, heartbeat(cpu_every=cpu_every))
+    contextvars.Context().run(asyncio.ensure_future, heartbeat())
+
+
+def _install_lag():
+    """`heartbeat` on every event loop the rollout process runs, whoever starts it: asyncio.run and run_until_complete
+    go through run_forever, on the stdlib loop and on uvloop's."""
+    classes = [asyncio.BaseEventLoop]
+    try:
+        import uvloop
+
+        classes.append(uvloop.Loop)
+    except ImportError:
+        pass
+    for cls in classes:
+
+        def run_forever(self, _orig=cls.run_forever):
+            self.call_soon(_start_heartbeat)
+            return _orig(self)
+
+        _patch(cls, "run_forever", functools.update_wrapper(run_forever, cls.run_forever))
 
 
 # ------------------------------------------------------------------------------------------- task sampler
@@ -931,7 +942,7 @@ def install(layers, vllm_url=None):
     if _STATE is not None:
         return _STATE
     _STATE = _State(layers, vllm_url)
-    for layer, fn in (("threads", _install_threads), ("waits", _install_waits), ("http", _install_http),
+    for layer, fn in (("threads", _install_threads), ("waits", _install_waits), ("lag", _install_lag), ("http", _install_http),
                       ("subprocess", _install_subprocess)):  # fmt: skip
         if layer not in _STATE.layers:
             _STATE.status[layer] = "off"
@@ -941,8 +952,7 @@ def install(layers, vllm_url=None):
             _STATE.status.setdefault(layer, "ok")
         except Exception as e:  # noqa: BLE001
             _STATE.status[layer] = f"off: {e!r}"
-    for layer in ("lag", "wrap"):
-        _STATE.status[layer] = "ok" if layer in _STATE.layers else "off"
+    _STATE.status["wrap"] = "ok" if "wrap" in _STATE.layers else "off"
     if "sandbox" in _STATE.layers:
         try:
             from . import sandbox
