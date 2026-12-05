@@ -381,7 +381,7 @@ function readout() {
       if (R.health?.[k] != null) h += chip(cssv("--c-wait"), `${ka ? "new connection waits" : "API reply delay"} <b>${fmtS(R.health[k])}</b>`);
       if (ka?.[k] != null) h += chip(cssv("--c-fwd"), `keep-alive waits <b>${fmtS(ka[k])}</b>`);
       if (aq?.[k] != null) h += chip(cssv("--c-wait"), `accept queue <b>${fmtN(aq[k])}</b>`);
-      for (const g of Object.keys(R.series.gpu || {})) h += chip(cssv("--c-fwd"), `${esc(gpuName(g))} <b>${fmtN(R.series.gpu[g].util?.[k])}%</b>`);
+      for (const g of Object.keys(R.series.gpu || {})) h += chip(cssv("--c-fwd"), `${esc(gpuName(g))} <b>${fmtN(R.series.gpu[g].util?.[k])}%</b> · <b>${fmtN(R.series.gpu[g].power_w?.[k])} W</b>`);
       const hot = R.procIds.map((p) => [p, R.series.proc[p].cpu_pct?.[k]]).filter((x) => x[1] != null).sort((a, b) => b[1] - a[1])[0];
       if (hot) h += chip(cssv("--c-opt"), `hottest CPU: ${esc(hot[0])} <b>${fmtN(hot[1])}%</b>`);
     } else h += `<span class="muted">no sampled telemetry here</span>`;

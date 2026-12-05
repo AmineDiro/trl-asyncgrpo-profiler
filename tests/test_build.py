@@ -192,13 +192,13 @@ def test_trainer_gpu_memory_reaches_the_steps_and_the_summary(tmp_path):
 def write_gpus(raw, sidecar_gpus, ext=None):
     """The sidecar's GPUs (`sidecar_gpus`: [(uuid, pids, util)], NVML index = position, on host `node-a`), and with `ext`
     = (host, argv, [(uuid, pids, util)]) the GPU log `agprof exec --out` writes from another job. Trainer rank 0 is pid
-    11, vLLM's engine core pid 22, both seen by the sidecar."""
+    11, rank 1 pid 13, vLLM's engine core pid 22, all seen by the sidecar."""
     info = lambda gs: [{"nvml_index": i, "name": "NVIDIA H100 80GB HBM3", "uuid": u, "pci": f"0:{i}", "mem_total_gb": 79.6} for i, (u, _, _) in enumerate(gs)]  # noqa: E731
     sample = lambda gs: {str(i): {"util": util, "mem_util": 0, "mem_gb": 10.0, "power_w": 300.0, "sm_clock_mhz": 1980, "pids": pids} for i, (_, pids, util) in enumerate(gs)}  # noqa: E731
     with open(os.path.join(raw, "sampler_status.json"), "w") as f:
         json.dump({"host": "node-a", "gpus": info(sidecar_gpus), "fields": {}}, f)
     with open(os.path.join(raw, "processes.jsonl"), "w") as f:
-        for pid, role in ((11, "trainer_r0"), (22, "vllm_engine_0")):
+        for pid, role in ((11, "trainer_r0"), (13, "trainer_r1"), (22, "vllm_engine_0")):
             f.write(json.dumps({"t": T, "pid": pid, "ppid": 1, "role": role, "cmd": ""}) + "\n")
     with open(os.path.join(raw, "telemetry.jsonl"), "w") as f:
         for k in range(80):
@@ -223,7 +223,7 @@ def test_gpu_0_of_two_hosts_is_two_gpus(tmp_path):
     # vLLM in a job of its own on another node: both jobs' NVML call their GPU index 0
     raw = write_gpus(write_capture(tmp_path / "run"), [("GPU-a0", [11], 40)], ("node-b", ["vllm", "serve", "Qwen/Qwen3-1.7B"], [("GPU-b0", [77], 90)]))
     run, _ = build_run(raw, "run")
-    assert gpu_lanes(run) == [("trainer r0 GPU · h0", "trainer", 40), ("vLLM 0 GPU · h1", "vllm", 90)]
+    assert gpu_lanes(run) == [("trainer r0 · GPU 0 · h0", "trainer", 40), ("vLLM 0 · GPU 0 · h1", "vllm", 90)]
     assert run["meta"]["hardware"].startswith("2 nodes, 2 x NVIDIA H100")
     path, _, _ = bundle.build_bundle(raw, str(tmp_path / "run.agprof"))
     text = json.dumps(entries(path))
@@ -234,7 +234,7 @@ def test_two_jobs_on_one_node_are_two_gpus(tmp_path):
     # same node, one GPU per job (Slurm hides the other job's GPU from NVML): the pid names vLLM's GPU
     raw = write_gpus(write_capture(tmp_path / "run"), [("GPU-a0", [11], 40)], ("node-a", ["/venv/bin/vllm", "serve", "m"], [("GPU-a1", [22], 90)]))
     run, _ = build_run(raw, "run")
-    assert gpu_lanes(run) == [("trainer r0 GPU", "trainer", 40), ("vLLM 0 GPU", "vllm", 90)]
+    assert gpu_lanes(run) == [("trainer r0 · GPU 0", "trainer", 40), ("vLLM 0 · GPU 0", "vllm", 90)]
     assert run["meta"]["hardware"].startswith("1 node, 2 x NVIDIA H100")
 
 
@@ -242,8 +242,16 @@ def test_a_gpu_both_jobs_see_is_one_gpu_and_one_job_looks_as_before(tmp_path):
     # no device isolation: the sidecar sees both GPUs, the vLLM job's log sees vLLM's GPU again under index 0
     raw = write_gpus(write_capture(tmp_path / "run"), [("GPU-a0", [11], 40), ("GPU-a1", [22], 90)], ("node-a", ["vllm", "serve", "m"], [("GPU-a1", [22], 90)]))
     run, _ = build_run(raw, "run")
-    assert gpu_lanes(run) == [(None, "trainer", 40), (None, "vllm", 90)]
+    assert gpu_lanes(run) == [("trainer r0 · GPU 0", "trainer", 40), ("vLLM 0 · GPU 1", "vllm", 90)]
     assert run["meta"]["hardware"].startswith("1 node, 2 x NVIDIA H100")
+
+
+def test_each_gpu_lane_is_labelled_with_its_own_gpu(tmp_path):
+    # one job, vLLM on NVML 0 and the trainer ranks on 1 and 2: lanes sort trainers first, so the busy rank 1 on GPU 2
+    # is lane 1, and its label must name GPU 2, not the lane
+    raw = write_gpus(write_capture(tmp_path / "run"), [("GPU-a0", [22], 40), ("GPU-a1", [11], 5), ("GPU-a2", [13], 100)])
+    run, _ = build_run(raw, "run")
+    assert gpu_lanes(run) == [("trainer r0 · GPU 1", "trainer", 5), ("trainer r1 · GPU 2", "trainer", 100), ("vLLM 0 · GPU 0", "vllm", 40)]
 
 
 def test_the_run_table_counts_the_weight_sync_path_the_run_took(tmp_path):

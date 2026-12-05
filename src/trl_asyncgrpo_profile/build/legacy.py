@@ -326,7 +326,6 @@ def build_run(RAW, NAME, warmup_steps=5):
     # a GPU the trainer shares with vLLM (both on one device) is the trainer's, and also names the vLLM engine on it
     top_role = lambda rs: min(rs, key=lambda x: (0 if x.startswith("trainer") else 1, x))  # noqa: E731
     gpu_found.sort(key=lambda f: (0 if top_role(f[2]).startswith("trainer") else 1, top_role(f[2])))
-    several = len({id(f[0]) for f in gpu_found}) > 1  # GPUs from more than one job: lanes say whose GPU each is
     gpus_meta = []
     series["gpu"] = {}
     for job_idx, (s, nv_idx, roles) in enumerate(gpu_found):
@@ -341,11 +340,11 @@ def build_run(RAW, NAME, warmup_steps=5):
                 entry["vllm_engine"] = shared[0]
         else:
             entry.update(role="vllm", engine=int(role.split("_")[-1]))
-        if several:
-            who = f"trainer r{entry['rank']}" if role.startswith("trainer") else f"vLLM {entry['engine']}"
-            entry["label"] = f"{who} GPU" + (f" · h{gpu_hosts[s['host']]}" if len(gpu_hosts) > 1 else "")
-            if len(gpu_hosts) > 1:
-                entry["host"] = gpu_hosts[s["host"]]
+        # lanes are sorted by role, so a lane's position is not its GPU: the label names the role and the NVML index
+        who = f"trainer r{entry['rank']}" if role.startswith("trainer") else f"vLLM {entry['engine']}"
+        entry["label"] = f"{who} · GPU {nv_idx}" + (f" · h{gpu_hosts[s['host']]}" if len(gpu_hosts) > 1 else "")
+        if len(gpu_hosts) > 1:
+            entry["host"] = gpu_hosts[s["host"]]
         gpus_meta.append(entry)
         g = {k: [] for k in ("util", "mem_gb", "power_w", "sm_clock_mhz")}
         for k in ("nvlink_tx", "nvlink_rx", "pcie_tx", "pcie_rx"):
