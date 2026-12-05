@@ -40,6 +40,7 @@ LEVEL_WHY = {"no kit": "in-box kit not installed"}
 # Backends whose sandbox runs on another machine, so its clock is not the host's. Any other backend (Apptainer,
 # Podman, Docker, a local box) shares the host kernel's clock unless its pull brackets say otherwise.
 REMOTE_BACKENDS = ("hf-sandbox", "e2b", "daytona", "modal", "runloop", "gke", "islo", "tensorlake")
+DIRECT = "hf-direct"  # the agent of a trial whose harness drives HF Sandboxes itself (capture/sandbox.py DIRECT_AGENT)
 SLACK_S = 0.002  # a same-clock sandbox's brackets may miss 0 by this much (the stamps are rounded)
 WRAPPERS = ("cd", "export", "set", "timeout", "env")  # a command named by one of these is named by its longest child
 POLL_S = 0.6  # the poller sees a process up to one tick (0.5 s) after it started
@@ -224,6 +225,17 @@ class Model:
         for p in self.preqs:
             th = self.keys.get(p.get("cap"))
             (self.calls[th] if th else self.orphan_calls).append(p)
+        # a harness that drives HF Sandboxes itself (agent `hf-direct`, capture/sandbox.py) has no verification event:
+        # its calls after the trial's last model call are the verifier's
+        for th, tr in self.trials.items():
+            if tr.get("agent") != DIRECT or not self.calls.get(th):
+                continue
+            last = max(p["t1"] for p in self.calls[th])
+            for g in self.by_trial.get(th, ()):
+                for r in self.rows[g]:
+                    a = r.get("a") or {}
+                    if a.get("phase") == "agent" and r["t0"] >= last:
+                        a["phase"] = "grade"
 
     def trial_span(self, th):
         ts = [t for t, _ in self.tevs.get(th, ())]
@@ -946,6 +958,21 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
     split = {}
     for th, gs in m.by_trial.items():
         boxes = [ins[g] for g in gs]
+        if (m.trials.get(th) or {}).get("agent") == DIRECT:
+            # the agent runs on the host: its run is its first to its last model call, and its tool calls are the
+            # agent-phase host calls in between
+            calls = m.calls.get(th, ())
+            if not calls:
+                continue
+            w0, w1 = min(p["t0"] for p in calls), max(p["t1"] for p in calls)
+            tc = [(max(w0, r["t0"]), min(w1, r["t1"])) for I in boxes for r in I.rows
+                  if (r.get("a") or {}).get("phase") == "agent" and r["t1"] > w0 and r["t0"] < w1]  # fmt: skip
+            gaps = subtract([[w0, w1]], merge([p["t0"], p["t1"]] for p in calls))
+            between = sum(b - a for a, b in gaps)
+            tools_s = between - sum(b - a for a, b in subtract(gaps, merge([a, b] for a, b in tc)))
+            split[th] = {"window": round(w1 - w0, 4), "between": round(between, 4), "calls": len(calls), "tools": round(tools_s, 4),
+                         "agent_cpu": None, "other": round(max(0.0, between - tools_s), 4), "n_tools": len(tc)}  # fmt: skip
+            continue
         ex = max(((I, I.rows[I.agent_ex]) for I in boxes if I.agent_ex is not None), key=lambda e: e[1]["t1"] - e[1]["t0"], default=None)
         if ex is None or (ex[1].get("a") or {}).get("phase") != "agent":
             continue

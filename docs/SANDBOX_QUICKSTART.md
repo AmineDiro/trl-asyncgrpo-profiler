@@ -8,6 +8,7 @@ Rollouts whose agent runs in a sandbox, with OpenEnv and Harbor (TRL's `examples
 
 - **AsyncGRPO + OpenEnv + Harbor, agent in the box.** The trainer's rollout worker opens one session per rollout on the OpenEnv server (`openenv harbor serve`, the process that runs the Harbor sandboxes and the capture proxy). The server runs a Harbor trial: it starts a sandbox, installs the agent (for example mini-swe-agent), runs it, grades, and stops the sandbox. The agent runs its own tool loop inside the box and reaches vLLM through the server's capture proxy. TRL sees one blocking call per rollout; the profiler opens it up.
 - **Harbor in the rollout child.** An `environment_factory` (the `AsyncGRPOTrainer` argument) whose environments run Harbor trials themselves, inside TRL's rollout worker, with no separate server. The same hooks attach there, with nothing to add.
+- **HF Sandboxes driven directly.** A harness that calls `huggingface_hub`'s `Sandbox` itself, with no Harbor: each sandbox, each command and file call as a host call, and the rollout's model calls, with phases from those calls ([Setups](SANDBOX.md#setups)).
 - **Backends.** Local Apptainer, Podman and Docker boxes are sampled from the host. HF Sandboxes get the kit through Harbor's exec; CPU stacks only on dedicated ones. Other remote backends (`e2b`, ...) get the kit but no stacks. An OpenEnv server you can't start yourself (a Space behind a URL) can't be profiled. Full table: [Setups](SANDBOX.md#setups).
 
 Checked against Harbor 0.25.0 and OpenEnv 0.15.0 ([Hook points](SANDBOX.md#hook-points)).

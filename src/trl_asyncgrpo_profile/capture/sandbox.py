@@ -14,9 +14,13 @@ in `compat.SANDBOX_MODULES` (a missing name turns that one component off, with a
   capture session id), the rollout context set to the trial when no TRL rollout is running (the OpenEnv server), and a
   hook on every `TrialEvent` that writes a `tev` record and moves the sandbox to its next phase.
 - `huggingface_hub` `Sandbox.run`: the server-side `duration_ms` that Harbor drops, as `in_ms` on the exec.
+- `huggingface_hub` `Sandbox.create`, `Sandbox.connect`, `SandboxPool.create`, `Sandbox._kill`, the `SandboxFiles`
+  calls, and `run` on such a sandbox: a harness that drives HF Sandboxes itself, without Harbor (section "HF
+  Sandboxes driven directly" below).
 - Model calls, through public interfaces only: the capture proxy is an ASGI app, so `Starlette.__call__` notes the
   hash of the bearer token of an incoming model call (OpenEnv makes the capture session id the agent's API key), and
-  `httpx.AsyncClient.send` writes one `preq` per POST that task sends to the engine (one per attempt).
+  `httpx`/`httpx2` `AsyncClient.send` writes one `preq` per POST that task sends to the engine (one per attempt); the
+  same patch and `Client.send` write one per model call of a rollout that drives HF Sandboxes itself.
 - `harbor_env.harness.HarborSession.wait_for_completion` (rollout child): one `ext` record joining the TRL rollout to
   the trial (`trial` is null and `err` is "transport" when the server call failed) and one `session` phase record.
 
@@ -100,6 +104,7 @@ class _State:
         self.loops = set()  # event loops with a lag heartbeat (OpenEnv server)
         self.t_trial0 = None  # when the first trial began (OpenEnv server): the fixed py-spy window counts from it
         self.loop_thread = None  # the name of the thread whose event loop runs the sandbox calls (OpenEnv server)
+        self.direct = {}  # TRL rollout id -> the trial of the HF Sandboxes it drives itself
         self.finder = None
         self.lock = threading.Lock()
 
@@ -625,6 +630,26 @@ def _write(name, tq, t0, t1, ok, attrs, box):
     _rec("tool", name=name, tq=tq, t0=t0, t1=t1, ok=bool(ok), ro=ro, g=ctx[1], turn=ctx[2], sub=ctx[3], a=attrs)
 
 
+def _call_attrs(box, phase, rc, ms, err):
+    """A host call's attributes, as it ends; the first call that answered after the start makes the sandbox ready."""
+    attrs = {"src": "sandbox", "phase": phase, "sb": box.sb}
+    for k, v in (("rc", rc), ("in_ms", ms), ("error", err)):
+        if v is not None:
+            attrs[k] = v
+    if phase not in ("start", "teardown") and box.t_up is not None and box.t_ready is None and err is None:
+        box.t_ready = time.time()
+    _STATE.counts["calls"] += 1
+    return attrs
+
+
+def _sbx_done(box, ok, err):
+    """The sandbox's `sbx` record, once."""
+    if not box.closed:
+        box.closed = True
+        _rec("sbx", sb=box.sb, trial=box.trial, t_ask=box.t_ask, t_up=box.t_up, t_ready=box.t_ready, t_down0=box.t_down0,
+             t_down1=time.time(), ok=ok, err=err, n_exec=box.n_exec, in_state=box.in_state, in_bytes=box.in_bytes)  # fmt: skip
+
+
 async def _timed(box, name, phase, orig, a, kw, tq=None):
     """Run one environment call and write its record."""
     t0 = time.time()
@@ -644,18 +669,8 @@ async def _timed(box, name, phase, orig, a, kw, tq=None):
         try:
             T.cover.reset(tok_cov)
             _hub_ms.reset(tok_ms)
-            t1 = time.time()
-            attrs = {"src": "sandbox", "phase": phase, "sb": box.sb}
-            if rc is not None:
-                attrs["rc"] = rc
-            if cell[0] is not None:
-                attrs["in_ms"] = cell[0]
-            if err is not None:
-                attrs["error"] = err
-            if phase not in ("start", "teardown") and box.t_up is not None and box.t_ready is None and err is None:
-                box.t_ready = t1  # the first call that answered after the start
-            _STATE.counts["calls"] += 1
-            _write(name, tq if tq is not None else t0, t0, t1, ok, T.cover_attrs(marker, attrs), box)
+            attrs = _call_attrs(box, phase, rc, cell[0], err)
+            _write(name, tq if tq is not None else t0, t0, time.time(), ok, T.cover_attrs(marker, attrs), box)
         except Exception:
             _err()
 
@@ -747,11 +762,7 @@ def _wrap_stop(env, box, meth, orig):
             raise
         finally:
             try:
-                if not box.closed:
-                    box.closed = True
-                    _rec("sbx", sb=box.sb, trial=box.trial, t_ask=box.t_ask, t_up=box.t_up, t_ready=box.t_ready,
-                         t_down0=box.t_down0, t_down1=time.time(), ok=ok, err=err, n_exec=box.n_exec,
-                         in_state=box.in_state, in_bytes=box.in_bytes)  # fmt: skip
+                _sbx_done(box, ok, err)
             except Exception:
                 _err()
 
@@ -887,8 +898,17 @@ def _patch_hub(mod):
     orig = vars(cls)["run"]
 
     def run(self, *a, **kw):
-        out = orig(self, *a, **kw)
         cell = _hub_ms.get()
+        box = vars(self).get("_agprof_box") if cell is None else None
+        if box is not None and _active():  # a sandbox the harness drives itself: this command is one host call
+            name = "exec ?"
+            try:
+                box.n_exec += 1
+                name = "exec " + _cmd_program(a[0] if a else kw.get("cmd", ""))
+            except Exception:
+                _err()
+            return _direct_call(box, name, orig, (self, *a), kw)
+        out = orig(self, *a, **kw)
         if cell is not None:
             try:
                 ms = getattr(out, "duration_ms", None)
@@ -899,6 +919,155 @@ def _patch_hub(mod):
         return out
 
     _replace(cls, "run", functools.update_wrapper(run, orig))
+
+
+# ------------------------------------------------------------------------------ HF Sandboxes driven directly
+# A harness that calls huggingface_hub's `Sandbox` itself, with no Harbor in between (a loop-owning agent that TRL
+# runs in a thread call, for one): the sandboxes one rollout creates, reattaches or takes from a pool share one trial
+# of their own (agent `hf-direct`), so the builder joins them like a trial in the rollout child. The trial is keyed on
+# the TRL rollout id, which every context TRL and asyncio copy carries; with none, on the context. Every `create`,
+# `connect`, `run`, file call and `kill` is a `tool` record. Phases come from the calls alone: `setup` until the
+# rollout's first model call after a sandbox exists (`_model_cap`), `agent` after it; the builder moves the calls
+# after the trial's last model call to `grade`. No in-box kit: each command already is a host call.
+_direct: contextvars.ContextVar = contextvars.ContextVar("agprof_sbx_direct", default=None)  # the trial, with no rollout id
+_DIRECT = itertools.count()
+DIRECT_AGENT = "hf-direct"
+FILE_CALLS = {"read": "download_file", "download": "download_file", "write": "upload_file", "upload": "upload_file",
+              "list": "files list", "stat": "files stat", "exists": "files exists", "delete": "files delete", "mkdir": "files mkdir"}  # fmt: skip
+
+
+def _cmd_program(cmd):
+    """`Sandbox.run`'s command as a program name: a `bash -c SCRIPT` argv is named after its script."""
+    if isinstance(cmd, (list, tuple)):
+        if len(cmd) >= 3 and os.path.basename(str(cmd[0])) in ("bash", "sh") and cmd[1] in ("-c", "-lc"):
+            return program(cmd[2])
+        return program(shlex.join(str(c) for c in cmd))
+    return program(cmd)
+
+
+def _direct_of(create=False):
+    """The direct trial of the rollout running here, or None; with `create`, a new one when there is none or (no TRL
+    rollout id: a context that runs one rollout after another) when every sandbox of the last one is gone."""
+    ro = T.rollout_of.get()
+    with _STATE.lock:
+        d = _STATE.direct.get(ro) if ro is not None else _direct.get()
+        if ro is None and d is not None and d["boxes"] and all(b.closed for b in d["boxes"]):
+            d = None
+        if d is not None or not create:
+            return d
+        t = time.time()
+        th = h8(f"hf-direct-{os.getpid()}-{next(_DIRECT)}-{t}")
+        d = {"trial": th, "cap": h8(th), "agent": False, "boxes": []}
+        if ro is not None:
+            _STATE.direct[ro] = d
+        else:
+            _direct.set(d)
+    _STATE.counts["trials"] += 1
+    _rec("trial", trial=th, task=None, agent=DIRECT_AGENT, installed=False, keys=[d["cap"]], ro=ro, t=t)
+    _rec("tev", ev="environment-start", t=t, ro=th)
+    return d
+
+
+def _direct_call(box, name, fn, a, kw, phase=None):
+    """Run one call into a sandbox the harness drives and write its `tool` record. Hub calls made inside this one
+    (`upload` writes through `write`) pass through: the cell marks them, as Harbor's calls do."""
+    t0, ok, rc, ms, err = time.time(), False, None, None, None
+    tok = _hub_ms.set([None])
+    try:
+        out = fn(*a, **kw)
+        rc, ms = getattr(out, "exit_code", None), getattr(out, "duration_ms", None)
+        ok = rc is None or rc == 0
+        return out
+    except BaseException as e:
+        err = type(e).__name__
+        rc = getattr(getattr(e, "result", None), "exit_code", None)  # `run(check=True)`: SandboxCommandError
+        raise
+    finally:
+        _hub_ms.reset(tok)
+        try:
+            attrs = _call_attrs(box, phase or box.phase, rc if isinstance(rc, int) else None, ms if isinstance(ms, (int, float)) else None, err)
+            outer = getattr(auto._TL, "call", None)
+            if outer:  # TRL runs the rollout in a thread call, whose record already counts this time
+                attrs["nested"], attrs["tool"] = 1, outer
+            _write(name, t0, t0, time.time(), ok, attrs, box)
+        except Exception:
+            _err()
+
+
+def _patch_hub_direct(mod):
+    def wrap_create(create0):
+        """`Sandbox.create`, `Sandbox.connect`, `SandboxPool.create`: the call returns the sandbox this rollout drives."""
+
+        def create(owner, *a, **kw):
+            # Harbor's own HF backend creates its sandbox inside the `start` it times (the cell is set): left to it
+            if not _active() or _hub_ms.get() is not None:
+                return create0(owner, *a, **kw)
+            try:
+                d = _direct_of(create=True)
+                box = Box(next(_SB), d["trial"], "env")
+                box.phase, box.t_ask = "agent" if d["agent"] else "setup", time.time()
+            except Exception:
+                _err()
+                return create0(owner, *a, **kw)
+            sbx, err = None, None
+            try:
+                sbx = _direct_call(box, "start", create0, (owner, *a), kw, phase="start")
+                return sbx
+            except BaseException as e:
+                err = type(e).__name__
+                raise
+            finally:
+                try:
+                    _STATE.counts["sandboxes"] += 1
+                    _rec("sbx0", sb=box.sb, trial=box.trial, role="env", backend="hf-sandbox", image=h8(sbx.image if sbx is not None else None),
+                         t=box.t_ask)  # fmt: skip
+                    if sbx is None:
+                        _sbx_done(box, False, err)
+                    else:
+                        box.t_up = time.time()
+                        sbx.__dict__["_agprof_box"] = sbx.files.__dict__["_agprof_box"] = box
+                        d["boxes"].append(box)
+                except Exception:
+                    _err()
+
+        return functools.update_wrapper(create, create0)
+
+    _replace(mod.Sandbox, "create", classmethod(wrap_create(vars(mod.Sandbox)["create"].__func__)))
+    _replace(mod.Sandbox, "connect", classmethod(wrap_create(vars(mod.Sandbox)["connect"].__func__)))
+    _replace(mod.SandboxPool, "create", wrap_create(vars(mod.SandboxPool)["create"]))
+
+    kill0 = vars(mod.Sandbox)["_kill"]
+
+    def _kill(self, *a, **kw):
+        box = vars(self).get("_agprof_box")
+        if box is None or box.closed or not _active():
+            return kill0(self, *a, **kw)
+        box.t_down0, ok, err = time.time(), False, None
+        try:
+            out = _direct_call(box, "stop", kill0, (self, *a), kw, phase="teardown")
+            ok = True
+            return out
+        except BaseException as e:
+            err = type(e).__name__
+            raise
+        finally:
+            try:
+                _sbx_done(box, ok, err)
+            except Exception:
+                _err()
+
+    _replace(mod.Sandbox, "_kill", functools.update_wrapper(_kill, kill0))
+
+    for meth, name in FILE_CALLS.items():
+        orig = vars(mod.SandboxFiles)[meth]
+
+        def call(self, *a, _orig=orig, _name=name, **kw):
+            box = vars(self).get("_agprof_box") if _hub_ms.get() is None else None
+            if box is None or not _active():
+                return _orig(self, *a, **kw)
+            return _direct_call(box, _name, _orig, (self, *a), kw)
+
+        _replace(mod.SandboxFiles, meth, functools.update_wrapper(call, orig))
 
 
 def _bearer(headers):
@@ -938,31 +1107,79 @@ def _usage(resp):
         return {}
 
 
-def _patch_httpx(mod):
-    cls = mod.AsyncClient
-    orig = vars(cls)["send"]
-
-    async def send(self, request, *a, **kw):
+def _model_cap(request, stream=False):
+    """The session hash a request is a model call of, else None: under the capture proxy any POST its task sends
+    (an OpenEnv server); else a non-streamed POST to a model route made by a rollout that drives HF Sandboxes itself
+    and has one, which is that trial's model call (its first one starts the trial's agent phase). A streamed one is
+    left out: its response would be timed to its headers."""
+    try:
+        if request.method != "POST" or not _active():
+            return None
         cap = _cap.get()
-        if cap is None or not _active() or request.method != "POST":
-            return await orig(self, request, *a, **kw)
+        if cap is not None or stream or not request.url.path.endswith(MODEL_ROUTES):
+            return cap
+        d = _direct_of()
+        if d is None or not d["boxes"]:
+            return None
+        with _STATE.lock:
+            first, d["agent"] = not d["agent"], True
+            if first:
+                for b in d["boxes"]:
+                    b.phase = "agent"
+        if first:
+            _rec("tev", ev="agent-start", t=time.time(), ro=d["trial"])
+        return d["cap"]
+    except Exception:
+        _err()
+        return None
+
+
+def _preq(cap, t0, resp, status):
+    try:
+        usage = _usage(resp) if resp is not None and status == 200 else {}
+        _STATE.counts["preq"] += 1
+        _rec("preq", cap=cap, t0=t0, t1=time.time(), p=usage.get("prompt_tokens", usage.get("input_tokens")),
+             c=usage.get("completion_tokens", usage.get("output_tokens")), st=status, ro=T.rollout_of.get())  # fmt: skip
+    except Exception:
+        _err()
+
+
+def _patch_httpx(mod):
+    """Model calls through `httpx`/`httpx2`, async and sync clients (OpenAI-compatible SDKs send with them)."""
+    acls, cls = mod.AsyncClient, mod.Client
+    aorig, orig = vars(acls)["send"], vars(cls)["send"]
+
+    async def asend(self, request, *a, **kw):
+        cap = _model_cap(request, kw.get("stream", False))
+        if cap is None:
+            return await aorig(self, request, *a, **kw)
         t0, resp, status = time.time(), None, None
         try:
-            resp = await orig(self, request, *a, **kw)
+            resp = await aorig(self, request, *a, **kw)
             status = resp.status_code
             return resp
         except BaseException as e:
             status = type(e).__name__
             raise
         finally:
-            try:
-                usage = _usage(resp) if resp is not None and status == 200 else {}
-                _STATE.counts["preq"] += 1
-                _rec("preq", cap=cap, t0=t0, t1=time.time(), p=usage.get("prompt_tokens", usage.get("input_tokens")),
-                     c=usage.get("completion_tokens", usage.get("output_tokens")), st=status, ro=T.rollout_of.get())  # fmt: skip
-            except Exception:
-                _err()
+            _preq(cap, t0, resp, status)
 
+    def send(self, request, *a, **kw):
+        cap = _model_cap(request, kw.get("stream", False))
+        if cap is None:
+            return orig(self, request, *a, **kw)
+        t0, resp, status = time.time(), None, None
+        try:
+            resp = orig(self, request, *a, **kw)
+            status = resp.status_code
+            return resp
+        except BaseException as e:
+            status = type(e).__name__
+            raise
+        finally:
+            _preq(cap, t0, resp, status)
+
+    _replace(acls, "send", functools.update_wrapper(asend, aorig))
     _replace(cls, "send", functools.update_wrapper(send, orig))
 
 
@@ -1008,4 +1225,5 @@ def _patch_session(mod):
 
 
 _PATCH = {"factory": _patch_factory, "trial": _patch_trial, "trial_events": lambda mod: None, "installed_agent": lambda mod: None, "hub": _patch_hub,
-          "proxy_in": _patch_asgi, "model_http": _patch_httpx, "session": _patch_session}  # fmt: skip
+          "hub_direct": _patch_hub_direct, "proxy_in": _patch_asgi, "model_http": _patch_httpx, "model_http2": _patch_httpx,
+          "session": _patch_session}  # fmt: skip

@@ -1,6 +1,6 @@
 # trl-asyncgrpo-profile
 
-Profile a TRL `AsyncGRPOTrainer` run and look at where the time goes: trainer stages, the rollout worker, vLLM, the queue between them, GPUs, CPU stacks and GPU kernels, on one timeline. With sandboxed rollouts (Harbor through OpenEnv), also each sandbox, the commands the agent runs inside it and the OpenEnv server ([docs/SANDBOX_QUICKSTART.md](docs/SANDBOX_QUICKSTART.md)).
+Profile a TRL `AsyncGRPOTrainer` run and look at where the time goes: trainer stages, the rollout worker, vLLM, the queue between them, GPUs, CPU stacks and GPU kernels, on one timeline. With sandboxed rollouts (Harbor through OpenEnv, or a harness that drives HF Sandboxes itself), also each sandbox, the commands the agent runs inside it and the OpenEnv server ([docs/SANDBOX_QUICKSTART.md](docs/SANDBOX_QUICKSTART.md)).
 
 ![Timeline of a profiled run over seven optimizer steps](figures/timeline-hero.png)
 

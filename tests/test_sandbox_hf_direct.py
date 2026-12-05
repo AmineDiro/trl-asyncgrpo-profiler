@@ -1,0 +1,202 @@
+"""
+The sandbox layer on a harness that drives HF Sandboxes itself (a loop-owning agent that TRL runs in a thread call): real
+huggingface_hub 2.5.0 `Sandbox` objects and a real OpenAI client, run in an executor thread as TRL runs a session.
+Stand-ins only for the remote services (tests/sbx_hf_standin.py: the Jobs API, the in-job server, the engine).
+
+    sbatch -p <cpu partition> tests/sandbox.sbatch
+"""
+
+import asyncio
+import contextvars
+import json
+import os
+import time
+import zipfile
+
+import pytest
+
+import sbx_hf_standin
+
+
+URL = sbx_hf_standin.start()
+os.environ["HF_ENDPOINT"] = URL  # read when huggingface_hub is imported
+os.environ["HF_TOKEN"] = "hf_standin_token"
+pytest.importorskip("huggingface_hub._sandbox")
+
+from huggingface_hub import Sandbox, SandboxPool  # noqa: E402
+
+from trl_asyncgrpo_profile.build import bundle  # noqa: E402
+from trl_asyncgrpo_profile.capture import auto, sandbox, tools  # noqa: E402
+from trl_asyncgrpo_profile.capture.spanlog import SpanLog  # noqa: E402
+
+
+def records(path):
+    out = []
+    for f in sorted(os.listdir(path)):
+        if f.endswith(".jsonl"):
+            out += [json.loads(line) for line in open(os.path.join(path, f)) if line.strip()]
+    return out
+
+
+def entries(path):
+    with zipfile.ZipFile(path) as z:
+        return {n: json.loads(z.read(n)) for n in z.namelist() if n.endswith(".json")}
+
+
+@pytest.fixture
+def cap(tmp_path):
+    """The rollout child's capture: automatic layers with `sandbox`, a rollout log."""
+    auto.install(auto.DEFAULT_LAYERS)
+    log = SpanLog(str(tmp_path / "cap"), "rollout")
+    tools._activate(log)
+    yield log
+    auto.restore()
+    log.close()
+    tools._activate(None)
+
+
+def test_a_bash_c_command_is_named_after_its_script():
+    cmd = ["bash", "-c", "exec >/tmp/out-x 2>&1\ncd /testbed && grep -rn foo ."]
+    assert sandbox._cmd_program(cmd) == "grep"
+    assert sandbox._cmd_program(["git", "status"]) == "git"
+    assert sandbox._cmd_program("cd /app && pytest -x") == "pytest"
+
+
+def rollout(work):
+    """One session as the harness runs it: create, set up, the agent (a model call, two commands, the model call that
+    ends it, sent by an async client), the verifier after the agent's last model call, kill."""
+    import openai
+
+    sbx = Sandbox.create(image="python:3.12")
+    sbx.run(["bash", "-c", f"exec >{work}/o 2>&1\ncd {work} && git --version"], check=False)
+    sbx.files.read(f"{work}/o")
+    client = openai.OpenAI(base_url=f"{URL}/v1", api_key="trl")
+    client.chat.completions.create(model="m", messages=[{"role": "user", "content": "hi"}])
+    sbx.run(["bash", "-c", f"cd {work} && ls"], check=False)
+    sbx.run(["bash", "-c", "sleep 0.2; exit 3"], check=False)
+    aclient = openai.AsyncOpenAI(base_url=f"{URL}/v1", api_key="trl")  # an async client counts the same
+    asyncio.run(aclient.chat.completions.create(model="m", messages=[{"role": "user", "content": "done?"}]))
+    sbx.run(["bash", "-c", f"cd {work} && python3 -c 'print(1)'"], check=False)  # the verifier
+    sbx.kill()
+
+
+def test_a_rollout_that_drives_hf_sandboxes_itself(cap, tmp_path):
+    work = tmp_path / "w"
+    work.mkdir()
+
+    async def main():
+        tools.rollout_of.set(5)
+        t0 = time.time()
+        await asyncio.get_running_loop().run_in_executor(None, rollout, str(work))
+        cap.rec("rollout", id=5, g=0, t0=t0, t1=time.time(), reqs=[], ok=True)  # what the rollout loop's hook writes
+
+    t0 = time.time()
+    asyncio.run(main())
+    cap._f.flush()
+    recs = records(cap.out)
+    trials = [r for r in recs if r["k"] == "trial"]
+    assert len(trials) == 1 and trials[0]["agent"] == "hf-direct" and trials[0]["ro"] == 5
+    th, key = trials[0]["trial"], trials[0]["keys"][0]
+    assert len([r for r in recs if r["k"] == "sbx0"]) == 1 and [r["ok"] for r in recs if r["k"] == "sbx"] == [True]
+    calls = [(r["name"], r["a"]["phase"], r["a"].get("rc"), r["ro"]) for r in recs if r["k"] == "tool" and r["a"].get("src") == "sandbox"]
+    assert calls == [("start", "start", None, 5), ("exec git", "setup", 0, 5), ("download_file", "setup", None, 5),
+                     ("exec ls", "agent", 0, 5), ("exec sleep", "agent", 3, 5), ("exec python3", "agent", 0, 5),
+                     ("stop", "teardown", None, 5)]  # fmt: skip
+    assert all("in_ms" in r["a"] for r in recs if r["k"] == "tool" and r["name"].startswith("exec "))
+    # the executor thread call is the rollout's counted time; the sandbox calls inside it are its details
+    assert all(r["a"].get("nested") for r in recs if r["k"] == "tool" and r["a"].get("src") == "sandbox")
+    assert "thread" in {r["a"]["src"] for r in recs if r["k"] == "tool" and not r["a"].get("nested")}
+    preq = [r for r in recs if r["k"] == "preq"]
+    assert len(preq) == 2 and {p["cap"] for p in preq} == {key} and preq[0]["p"] == 11 and preq[0]["c"] == 3 and preq[0]["st"] == 200
+    assert [r["ev"] for r in recs if r["k"] == "tev" and r["ro"] == th] == ["environment-start", "agent-start"]
+    assert sbx_hf_standin.CANCELLED  # the sandbox's job was cancelled for real
+
+    # the trainer's rank 0 waited for this rollout through one step (what its hooks write)
+    trainer = SpanLog(cap.out, "trainer_r0")
+    t1 = time.time()
+    trainer.span("fetch", t0, t1, step=1)
+    trainer.span("step", t0, t1 + 0.1, step=1)
+    trainer.close()
+    path, manifest, _ = bundle.build_bundle(cap.out, str(tmp_path / "cap.agprof"))
+    e = entries(path)
+    sb = e["extra/sandboxes.json"]
+    assert sb["backend"] == ["hf-sandbox"] and sb["level"] == ["host"] and sb["ro"] == [5]
+    t = e["extra/tools.json"]
+    by_name = {}
+    for i, n in enumerate(t["name"]):
+        by_name.setdefault(t["names"][n], []).append(t["attrs"][i].get("phase"))
+    assert by_name["exec python3"] == ["grade"]  # after the last model call: the verifier's
+    assert by_name["exec ls"] == ["agent"] and by_name["exec git"] == ["setup"]
+    ro = e["extra/rollouts.json"]
+    i = ro["id"].index(5)
+    assert ro["sb"][i] == sb["sb"] and ro["join"][i] == "same process" and ro["sb_s"][i]["grade"] > 0
+    split = ro["agent_split"][i]
+    assert split["calls"] == 2 and split["n_tools"] == 2 and split["tools"] > 0
+    summ = manifest["meta"]["summary"]["sandbox"]
+    assert summ["model_calls"] == 2 and summ["model_calls_unattributed"] == 0
+    assert manifest["capture"]["build_problems"] == {}
+
+
+def test_a_thread_reused_without_a_fresh_context_starts_a_new_trial(cap, tmp_path):
+    """Two rollouts one after the other in the same context with no TRL rollout id (a thread reused without a fresh
+    context): the second gets its own trial once the first one's sandbox is gone."""
+    work = tmp_path / "w"
+    work.mkdir()
+    ctx = contextvars.Context()
+    ctx.run(rollout, str(work))
+    ctx.run(rollout, str(work))
+    cap._f.flush()
+    recs = records(cap.out)
+    trials = [r["trial"] for r in recs if r["k"] == "trial"]
+    assert len(set(trials)) == 2
+    assert [r["trial"] for r in recs if r["k"] == "sbx0"] == trials
+
+
+def test_a_retried_create_stays_in_its_rollout(cap, tmp_path):
+    """A create that fails and is retried is one rollout: one trial, the failed start recorded with its error."""
+
+    def retried():
+        tools.rollout_of.set(9)
+        with pytest.raises(ValueError):
+            Sandbox.create(image="python:3.12", labels={"hf-sandbox": "x"})  # a reserved label: refused by the hub
+        Sandbox.create(image="python:3.12").kill()
+
+    contextvars.Context().run(retried)
+    cap._f.flush()
+    recs = records(cap.out)
+    assert [r["ro"] for r in recs if r["k"] == "trial"] == [9]
+    starts = [r for r in recs if r["k"] == "tool" and r["name"] == "start"]
+    assert [r["a"].get("error") for r in starts] == ["ValueError", None]
+    assert [r["ok"] for r in recs if r["k"] == "sbx"] == [False, True]
+
+
+def test_an_async_harness_and_a_pooled_sandbox(cap, tmp_path, monkeypatch):
+    """An async rollout reaches the sync Sandbox through `asyncio.to_thread` (a copied context each time) and calls the
+    model with an async client: the trial is the TRL rollout's, so every call finds it. Its sandbox comes from a pool,
+    a streamed model call is left out, and `run(check=True)` keeps the exit code it raised with."""
+    import openai
+
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))  # the pool's host cache
+    pool = SandboxPool(image="python:3.12", warm_up=1)  # boots one host job
+
+    async def rollout():
+        tools.rollout_of.set(7)
+        sbx = await asyncio.to_thread(pool.create)
+        await asyncio.to_thread(sbx.run, ["bash", "-c", "true"], check=False)
+        client = openai.AsyncOpenAI(base_url=f"{URL}/v1", api_key="trl")
+        await client.chat.completions.create(model="m", messages=[{"role": "user", "content": "hi"}])
+        with pytest.raises(Exception):
+            await asyncio.to_thread(sbx.run, ["bash", "-c", "exit 4"])
+        await client.chat.completions.create(model="m", messages=[{"role": "user", "content": "x"}], stream=True)
+        await asyncio.to_thread(sbx.files.exists, "/tmp")
+        await asyncio.to_thread(sbx.kill)
+
+    asyncio.run(rollout())
+    cap._f.flush()
+    recs = records(cap.out)
+    trials = [r for r in recs if r["k"] == "trial"]
+    assert [r["ro"] for r in trials] == [7]
+    calls = [(r["name"], r["a"]["phase"], r["a"].get("rc")) for r in recs if r["k"] == "tool" and r["a"].get("src") == "sandbox"]
+    assert calls == [("start", "start", None), ("exec true", "setup", 0), ("exec exit", "agent", 4), ("files exists", "agent", None),
+                     ("stop", "teardown", None)]  # fmt: skip
+    assert len([r for r in recs if r["k"] == "preq" and r["cap"] == trials[0]["keys"][0]]) == 1  # the streamed one is not
