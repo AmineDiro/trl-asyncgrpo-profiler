@@ -40,7 +40,7 @@ SANDBOX_MODULES = {
     # `hub_direct`: a harness that drives HF Sandboxes itself, with no Harbor (`_kill` is what `kill()` and the
     # context manager's exit call on an instance, in huggingface_hub 1.31 to 2.5)
     "huggingface_hub._sandbox": {"hub": ["Sandbox.run"],
-                                 "hub_direct": ["Sandbox.create", "Sandbox.connect", "SandboxPool.create", "Sandbox._kill", "Sandbox.image",
+                                 "hub_direct": ["Sandbox.create", "SandboxPool.create", "Sandbox._kill", "Sandbox.image",
                                                 *(f"SandboxFiles.{m}" for m in ("read", "download", "write", "upload", "list", "stat", "exists",
                                                                                  "delete", "mkdir"))]},  # fmt: skip
     # model calls: the capture proxy's incoming request (an ASGI app: the bearer token is the capture session id)

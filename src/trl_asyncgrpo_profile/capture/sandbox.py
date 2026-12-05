@@ -14,7 +14,7 @@ in `compat.SANDBOX_MODULES` (a missing name turns that one component off, with a
   capture session id), the rollout context set to the trial when no TRL rollout is running (the OpenEnv server), and a
   hook on every `TrialEvent` that writes a `tev` record and moves the sandbox to its next phase.
 - `huggingface_hub` `Sandbox.run`: the server-side `duration_ms` that Harbor drops, as `in_ms` on the exec.
-- `huggingface_hub` `Sandbox.create`, `Sandbox.connect`, `SandboxPool.create`, `Sandbox._kill`, the `SandboxFiles`
+- `huggingface_hub` `Sandbox.create`, `SandboxPool.create`, `Sandbox._kill`, the `SandboxFiles`
   calls, and `run` on such a sandbox: a harness that drives HF Sandboxes itself, without Harbor (section "HF
   Sandboxes driven directly" below).
 - Model calls, through public interfaces only: the capture proxy is an ASGI app, so `Starlette.__call__` notes the
@@ -923,10 +923,10 @@ def _patch_hub(mod):
 
 # ------------------------------------------------------------------------------ HF Sandboxes driven directly
 # A harness that calls huggingface_hub's `Sandbox` itself, with no Harbor in between (a loop-owning agent that TRL
-# runs in a thread call, for one): the sandboxes one rollout creates, reattaches or takes from a pool share one trial
+# runs in a thread call, for one): the sandboxes one rollout creates or takes from a pool share one trial
 # of their own (agent `hf-direct`), so the builder joins them like a trial in the rollout child. The trial is keyed on
 # the TRL rollout id, which every context TRL and asyncio copy carries; with none, on the context. Every `create`,
-# `connect`, `run`, file call and `kill` is a `tool` record. Phases come from the calls alone: `setup` until the
+# `run`, file call and `kill` is a `tool` record. Phases come from the calls alone: `setup` until the
 # rollout's first model call after a sandbox exists (`_model_cap`), `agent` after it; the builder moves the calls
 # after the trial's last model call to `grade`. No in-box kit: each command already is a host call.
 _direct: contextvars.ContextVar = contextvars.ContextVar("agprof_sbx_direct", default=None)  # the trial, with no rollout id
@@ -996,7 +996,7 @@ def _direct_call(box, name, fn, a, kw, phase=None):
 
 def _patch_hub_direct(mod):
     def wrap_create(create0):
-        """`Sandbox.create`, `Sandbox.connect`, `SandboxPool.create`: the call returns the sandbox this rollout drives."""
+        """`Sandbox.create`, `SandboxPool.create`: the call returns the sandbox this rollout drives."""
 
         def create(owner, *a, **kw):
             # Harbor's own HF backend creates its sandbox inside the `start` it times (the cell is set): left to it
@@ -1033,7 +1033,6 @@ def _patch_hub_direct(mod):
         return functools.update_wrapper(create, create0)
 
     _replace(mod.Sandbox, "create", classmethod(wrap_create(vars(mod.Sandbox)["create"].__func__)))
-    _replace(mod.Sandbox, "connect", classmethod(wrap_create(vars(mod.Sandbox)["connect"].__func__)))
     _replace(mod.SandboxPool, "create", wrap_create(vars(mod.SandboxPool)["create"]))
 
     kill0 = vars(mod.Sandbox)["_kill"]
