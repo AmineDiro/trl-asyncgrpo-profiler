@@ -116,10 +116,7 @@ class LoopHooks:
     async def setup(self):
         await super().setup()
         st = auto.state()
-        if st is not None and "lag" in st.layers:
-            import asyncio
-
-            self._ag_heartbeat = asyncio.ensure_future(auto.heartbeat())
+        self._ag_heartbeat = auto.start_heartbeat()
         if st is not None and st.status.get("tasks") == "ok":
             import asyncio
 

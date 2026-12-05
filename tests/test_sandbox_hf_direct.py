@@ -201,3 +201,32 @@ def test_an_async_harness_and_a_pooled_sandbox(cap, tmp_path, monkeypatch):
     assert calls == [("start", "start", None), ("exec true", "setup", 0), ("exec exit", "agent", 4), ("files exists", "agent", None),
                      ("stop", "teardown", None)]  # fmt: skip
     assert len([r for r in recs if r["k"] == "preq" and r["cap"] == trials[0]["keys"][0]]) == 1  # the streamed one is not
+
+
+def blocking_sleep():
+    time.sleep(0.5)
+
+
+@pytest.mark.parametrize("first", ["sandbox", "model"])
+def test_a_harness_loop_gets_a_heartbeat_from_its_first_hooked_call(cap, tmp_path, first):
+    """A harness that is not TRL's RolloutWorker runs its own asyncio loop: the first sandbox or model call made on it
+    starts the loop's heartbeat (once), so a callback that blocks the loop is written as a `stall` with its stack."""
+    import openai
+
+    async def main():
+        if first == "sandbox":
+            sbx = Sandbox.create(image="python:3.12")  # sync, on the loop
+        client = openai.AsyncOpenAI(base_url=f"{URL}/v1", api_key="trl")
+        await client.chat.completions.create(model="m", messages=[{"role": "user", "content": "hi"}])
+        await asyncio.sleep(0.6)  # past SPY_GAP_S
+        blocking_sleep()
+        await asyncio.sleep(0.5)  # the watchdog writes its record after the heartbeat's late wake-up
+        if first == "sandbox":
+            sbx.kill()
+
+    asyncio.run(main())
+    cap._f.flush()
+    recs = records(cap.out)
+    assert len([r for r in recs if r["k"] == "lag" and r["t1"] - r["t0"] > 0.4]) == 1  # one heartbeat on the loop
+    stalls = [r for r in recs if r["k"] == "stall"]
+    assert any(any("blocking_sleep" in s[0] for s in r["stacks"]) for r in stalls), stalls

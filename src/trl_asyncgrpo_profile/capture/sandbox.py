@@ -971,6 +971,8 @@ def _direct_of(create=False):
 def _direct_call(box, name, fn, a, kw, phase=None):
     """Run one call into a sandbox the harness drives and write its `tool` record. Hub calls made inside this one
     (`upload` writes through `write`) pass through: the cell marks them, as Harbor's calls do."""
+    if _STATE.out is None:  # a rollout process (an OpenEnv server's heartbeat starts with its trials): its loop's lag
+        auto.start_heartbeat()
     t0, ok, rc, ms, err = time.time(), False, None, None, None
     tok = _hub_ms.set([None])
     try:
@@ -1149,6 +1151,8 @@ def _patch_httpx(mod):
     aorig, orig = vars(acls)["send"], vars(cls)["send"]
 
     async def asend(self, request, *a, **kw):
+        if _STATE is not None and _STATE.out is None and _active():  # as in `_direct_call`
+            auto.start_heartbeat()
         cap = _model_cap(request, kw.get("stream", False))
         if cap is None:
             return await aorig(self, request, *a, **kw)

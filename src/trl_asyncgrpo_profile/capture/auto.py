@@ -92,6 +92,7 @@ class _State:
         self.total = [0.0, 0]  # [second, count] over all names
         self.pools = {}  # pool label -> size already written as a tool_limit record
         self.lag_max = 0.0
+        self.hb_loops = weakref.WeakSet()  # event loops that run `heartbeat`
         self.status = {}
 
 
@@ -556,6 +557,7 @@ def _http_wrapper(orig, method_of, url_of, status_attr):
         plan = None
         if st is not None and T._LOG is not None:
             try:
+                start_heartbeat()
                 plan = _http_plan(st, method_of(args, kw), url_of(args, kw))
             except Exception:
                 _err(st)
@@ -795,6 +797,23 @@ async def heartbeat(period=0.1, cpu_every=None):
                 _err(st)
     finally:
         watch.stop()
+
+
+def start_heartbeat(cpu_every=None):
+    """`heartbeat` on the running event loop, the first time the profiler sees code run on it (the rollout loop's
+    setup, an HTTP or sandbox call). The task, or None: the `lag` layer is off, no loop runs here, or it has one."""
+    st = _STATE
+    if st is None or "lag" not in st.layers:
+        return None
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:  # a worker thread
+        return None
+    if loop in st.hb_loops:
+        return None
+    st.hb_loops.add(loop)
+    # in an empty context: it belongs to no rollout
+    return contextvars.Context().run(asyncio.ensure_future, heartbeat(cpu_every=cpu_every))
 
 
 # ------------------------------------------------------------------------------------------- task sampler
