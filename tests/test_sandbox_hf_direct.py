@@ -58,6 +58,7 @@ def cap(tmp_path):
 def test_a_bash_c_command_is_named_after_its_script():
     cmd = ["bash", "-c", "exec >/tmp/out-x 2>&1\ncd /testbed && grep -rn foo ."]
     assert sandbox._cmd_program(cmd) == "grep"
+    assert sandbox._cmd_program(["bash", "-c", "exec >/tmp/out-x 2>&1\nhead -n 5 x"]) == "head"  # a newline ends the redirect line
     assert sandbox._cmd_program(["git", "status"]) == "git"
     assert sandbox._cmd_program("cd /app && pytest -x") == "pytest"
 

@@ -147,8 +147,8 @@ def program(command):
     # the first 512 characters: the program is near the start, and shlex runs on the event loop (1 ms for a 3 KB heredoc)
     command = str(command)[:512]
     try:
-        lex = shlex.shlex(command, posix=True, punctuation_chars=";&|()<>")
-        lex.whitespace_split = True
+        lex = shlex.shlex(command, posix=True, punctuation_chars=";&|()<>\n")
+        lex.whitespace, lex.whitespace_split = " \t\r", True  # a newline separates commands, as `;` does
         toks = list(lex)
     except ValueError:  # unbalanced quotes
         toks = command.split()
