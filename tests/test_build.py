@@ -5,9 +5,15 @@ no TRL, no server. Needs numpy (the bundle writer).
     uv run --no-project --with pytest --with numpy pytest -q tests/test_build.py      (or: sbatch tests/unit.sbatch)
 """
 
+import collections
+import dataclasses
 import gzip
 import json
+import multiprocessing
 import os
+import queue
+import threading
+import time
 import zipfile
 
 import pytest
@@ -173,6 +179,73 @@ def test_loop_methods_are_probed_on_the_users_class(tmp_path):
     assert cls._agprof_methods["retries"] == "missing: _retry"
     assert cls._agprof_methods["requests"] == "missing: generate_one_turn"
     assert all(cls._agprof_methods[k] == "ok" for k in ("requests_post", "tools", "score", "backpressure"))
+
+
+@dataclasses.dataclass(frozen=True)
+class LoopCfg:
+    """The fields of `capture.context.CaptureConfig` the loop hooks read (that module imports torch)."""
+
+    out: str
+    auto: tuple = ()
+    vllm_url: str | None = None
+
+
+class LookaheadLoop:
+    """The rollout worker's state after TRL's Little's-law lookahead: no `_token_allowance` or `_tokens_per_rollout`,
+    the trainer's consumed tokens in an `mp.Value` and the limits from `_token_limits()`. No `_kv_cap`, to show one
+    missing attribute costs its field only."""
+
+    def __init__(self):
+        ctx = multiprocessing.get_context("spawn")
+        self.rollout_buffer = queue.Queue()
+        for _ in range(3):
+            self.rollout_buffer.put(None)
+        self._groups_to_score = queue.Queue()
+        self._concurrency = 5
+        self._rollouts_unqueued = 2
+        self._produced_tokens = 9000
+        self._consumed_tokens = ctx.Value("q", 7000)
+        self._step_tokens = ctx.Value("q", 4000)
+        self._step_time = ctx.Value("d", 2.0)
+        self._group_stats = collections.deque([(800, 3.0)], maxlen=64)
+        self._model_version_value = ctx.Value("i", 4)
+        self._stop_event = threading.Event()
+
+    @property
+    def model_version(self):
+        return int(self._model_version_value.value)
+
+    def _token_limits(self):
+        return 6000.0, 5000.0, 100.0, 0.2  # lookahead, max_queued, tokens_per_rollout, min_gap_s
+
+
+def test_gauges_are_recorded_on_the_lookahead_rollout_worker(tmp_path):
+    out = str(tmp_path / "cap")
+    loop = profiled_class(LookaheadLoop, LoopCfg(out=out))()
+    time.sleep(1.2)
+    loop._stop_event.set()
+    for _ in range(40):
+        if os.path.exists(os.path.join(out, "rollout.done")):
+            break
+        time.sleep(0.1)
+    recs = [json.loads(line) for line in open(os.path.join(out, "rollout.jsonl"))]
+    status = next(r["status"] for r in recs if r["k"] == "hooks")
+    assert status["gauges"] == "missing: _kv_cap" and status["gauges.tokens"] == "ok"
+    qs = [r for r in recs if r["k"] == "q"]
+    assert len(qs) >= 2
+    assert {k: v for k, v in qs[0].items() if k not in ("t", "k")} == {
+        "depth": 3, "in_flight": 5, "score_q": 0, "unqueued": 2, "produced_tokens": 9000, "version": 4,
+        "allowance": 13000.0, "tokens_per_rollout": 100.0, "consumed_tokens": 7000}  # fmt: skip
+    assert [(r["field"], r["err"].startswith("AttributeError")) for r in recs if r["k"] == "q_err"] == [("kv_cap", True)]
+
+    # the builder makes the queue series from these records, with the field that is missing left empty
+    raw = write_gpus(write_capture(tmp_path / "run"), [("GPU-a0", [11], 40)])
+    with open(os.path.join(raw, "rollout.jsonl"), "w") as f:
+        f.write("\n".join(json.dumps({**r, "t": T + i / 2}) for i, r in enumerate(qs * 40)) + "\n")
+    run, _ = build_run(raw, "run")
+    assert run["series"]["queue"]["depth"][:3] == [3, 3, 3]
+    assert run["series"]["queue"]["token_allowance_left"][:3] == [4000.0] * 3
+    assert run["series"]["queue"]["kv_cap"][:3] == [None] * 3
 
 
 def test_trainer_gpu_memory_reaches_the_steps_and_the_summary(tmp_path):

@@ -487,11 +487,13 @@ def build_run(RAW, NAME, warmup_steps=5):
                 queue[k].append(None)
             continue
         q = qrecs[i]
-        queue["depth"].append(q["depth"])
-        queue["in_flight"].append(q["in_flight"])
-        queue["score_queue"].append(q["score_q"])
-        queue["kv_cap"].append(q["kv_cap"])
-        queue["token_allowance_left"].append(q["allowance"] - q["produced_tokens"])
+        # a field the rollout worker's TRL does not have is missing from the record
+        queue["depth"].append(q.get("depth"))
+        queue["in_flight"].append(q.get("in_flight"))
+        queue["score_queue"].append(q.get("score_q"))
+        queue["kv_cap"].append(q.get("kv_cap"))
+        left = None if q.get("allowance") is None or q.get("produced_tokens") is None else q["allowance"] - q["produced_tokens"]
+        queue["token_allowance_left"].append(left)
     if lag_recs:
         # every sample inside a blocked interval (at least the first one after its start) shows how long it lasted
         lag = [None if v is None else 0.0 for v in queue["depth"]]

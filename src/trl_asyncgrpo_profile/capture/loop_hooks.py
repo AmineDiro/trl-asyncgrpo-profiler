@@ -11,7 +11,7 @@ import itertools
 import time
 import threading
 
-from .compat import LOOP_ATTRS, LOOP_METHODS, probe
+from .compat import LOOP_ATTRS, LOOP_GAUGES, LOOP_METHODS, LOOP_TOKEN_GAUGES, probe, resolves
 from .ptrace import allow_ptrace
 from .spanlog import SpanLog
 from . import auto, tools
@@ -59,6 +59,9 @@ class LoopHooks:
         self._ag_rollouts = itertools.count()
         tools._activate(self._ag)
         self._ag_status = {**self._agprof_methods, **probe(self, LOOP_ATTRS)}
+        tokens = next((name for name in LOOP_TOKEN_GAUGES if resolves(self, name)), None)
+        self._ag_status["gauges.tokens"] = "ok" if tokens else "missing: " + " or ".join(LOOP_TOKEN_GAUGES)
+        self._ag_gauge_reads = {**LOOP_GAUGES, **LOOP_TOKEN_GAUGES.get(tokens, {})}
         if layers:
             st = auto.state()
             for layer, state in (st.status if st else {}).items():
@@ -67,8 +70,7 @@ class LoopHooks:
                 for what, state in auto.wrap_loop_objects(self).items():
                     self._ag_status[f"auto.wrap.{what}"] = state
         self._ag.rec("hooks", status=self._ag_status)
-        if self._ag_status["gauges"] == "ok":
-            threading.Thread(target=self._ag_gauges, daemon=True, name="agprof-gauges").start()
+        threading.Thread(target=self._ag_gauges, daemon=True, name="agprof-gauges").start()
         if self._ag_status["stop"] == "ok":
             threading.Thread(target=self._ag_close_at_stop, daemon=True, name="agprof-close").start()
         if layers:
@@ -94,23 +96,17 @@ class LoopHooks:
         open(f"{self._ag.out}/rollout.done", "w").close()
 
     def _ag_gauges(self):
+        reported = set()  # (field, error type): each failure is recorded once, not twice a second
         while True:
-            try:
-                self._ag.rec(
-                    "q",
-                    t=time.time(),
-                    depth=self.rollout_buffer.qsize(),
-                    in_flight=self._concurrency,
-                    score_q=self._groups_to_score.qsize(),
-                    kv_cap=self._kv_cap,
-                    unqueued=self._rollouts_unqueued,
-                    produced_tokens=self._produced_tokens,
-                    allowance=self._token_allowance.value,
-                    tokens_per_rollout=self._tokens_per_rollout,
-                    version=self.model_version,
-                )
-            except Exception as e:  # never kill the child over a gauge
-                self._ag.rec("q_err", t=time.time(), err=repr(e))
+            rec = {"t": time.time()}
+            for field, read in self._ag_gauge_reads.items():
+                try:
+                    rec[field] = read(self)
+                except Exception as e:  # never kill the child, or the other fields, over a gauge
+                    if (field, type(e)) not in reported:
+                        reported.add((field, type(e)))
+                        self._ag.rec("q_err", t=rec["t"], field=field, err=repr(e))
+            self._ag.rec("q", **rec)
             time.sleep(0.5)
 
     async def setup(self):

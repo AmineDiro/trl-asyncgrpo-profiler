@@ -24,8 +24,33 @@ LOOP_METHODS = {
 # Attributes the loop sets in __init__: probed on the instance.
 LOOP_ATTRS = {
     "gauges": ["rollout_buffer", "_concurrency", "_groups_to_score", "_kv_cap", "_rollouts_unqueued",
-               "_produced_tokens", "_token_allowance", "_tokens_per_rollout", "model_version"],  # fmt: skip
+               "_produced_tokens", "model_version"],  # fmt: skip
     "stop": ["_stop_event"],
+}
+# The gauges (`q` records): field -> read on the loop instance. Each field is read on its own, so a field whose
+# attribute TRL renamed or removed is left out of the record and the others are still written.
+LOOP_GAUGES = {
+    "depth": lambda loop: loop.rollout_buffer.qsize(),
+    "in_flight": lambda loop: loop._concurrency,
+    "score_q": lambda loop: loop._groups_to_score.qsize(),
+    "kv_cap": lambda loop: loop._kv_cap,
+    "unqueued": lambda loop: loop._rollouts_unqueued,
+    "produced_tokens": lambda loop: loop._produced_tokens,
+    "version": lambda loop: loop.model_version,
+}
+# The token gauges, by TRL version: the first of these attributes the instance has picks the reads. Before the
+# Little's-law lookahead, an `mp.Value` allowance; after it, `_token_limits()` -> (lookahead, max_queued,
+# tokens_per_rollout, min_gap_s) and the tokens the trainer consumed, so the allowance is consumed + lookahead.
+LOOP_TOKEN_GAUGES = {
+    "_token_allowance": {
+        "allowance": lambda loop: loop._token_allowance.value,
+        "tokens_per_rollout": lambda loop: loop._tokens_per_rollout,
+    },
+    "_token_limits": {
+        "allowance": lambda loop: loop._consumed_tokens.value + loop._token_limits()[0],
+        "tokens_per_rollout": lambda loop: loop._token_limits()[2],
+        "consumed_tokens": lambda loop: loop._consumed_tokens.value,
+    },
 }
 # The sandbox layer (capture/sandbox.py): module -> {component: attribute paths in that module}. Each module is
 # probed when it is imported (a post-import hook); a missing name turns that one component off with a status line.

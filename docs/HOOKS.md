@@ -96,7 +96,7 @@ Names as of TRL main at `39a92dee8`. "Private" means the name starts with an und
 | stock tool calls | override `_execute_tool_calls`, wrapping each tool callable for the call | yes |
 | `score`, groups kept or dropped | override `_score_group` | yes |
 | `backpressure`, `score_block` | override `_push_metrics`, reading `rollout/backpressure_s` and `rollout/score_block_s` | yes |
-| gauges | a thread reading `rollout_buffer.qsize()`, `_concurrency`, `_groups_to_score`, `_kv_cap`, `_rollouts_unqueued`, `_produced_tokens`, `_token_allowance`, `_tokens_per_rollout`, `model_version` | mostly yes |
+| gauges | a thread reading `rollout_buffer.qsize()`, `_concurrency`, `_groups_to_score`, `_kv_cap`, `_rollouts_unqueued`, `_produced_tokens`, `model_version`, and the token budget: `_token_allowance` and `_tokens_per_rollout`, or on a TRL with the Little's-law lookahead `_consumed_tokens` and `_token_limits()`. Each field is read on its own (`capture/compat.py`) | mostly yes |
 | close on stop | a thread watching `_stop_event` | yes |
 
 ### Outside the trainer (sidecar)
