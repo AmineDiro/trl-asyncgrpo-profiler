@@ -270,3 +270,30 @@ def test_the_run_table_counts_the_weight_sync_path_the_run_took(tmp_path):
     (raw / "capture.json").write_text(json.dumps({"hooks": {"sync": "ok", "sync_pause": "off: no weight transfer on this rank"}}))
     row = bundle.index_row(build_run(str(raw), "lora")[0])
     assert (row["sync"], row["pause_max"], row["pause_wait"]) == ("lora_adapter", 2.0, round(4 * 2 / 39, 4))
+
+
+def test_view_lists_a_bundle_that_lands_after_it_started(tmp_path):
+    import http.server
+    import threading
+    import urllib.request
+
+    from trl_asyncgrpo_profile.cli import make_handler
+
+    runs = tmp_path / "runs"
+    os.makedirs(runs)
+    first, _, _ = bundle.build_bundle(write_capture(tmp_path / "a"), str(runs / "a.agprof"))
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_handler([first], [str(runs)]))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+
+    def runs_listed():
+        rows = json.load(urllib.request.urlopen(f"{url}/index.json"))
+        return sorted(r["file"] for r in rows)
+
+    try:
+        assert runs_listed() == ["b/0/a.agprof"]
+        bundle.build_bundle(write_capture(tmp_path / "b"), str(runs / "b.agprof"))
+        assert runs_listed() == ["b/0/a.agprof", "b/1/b.agprof"]
+        assert urllib.request.urlopen(f"{url}/b/1/b.agprof").read()[:2] == b"PK"
+    finally:
+        server.shutdown()

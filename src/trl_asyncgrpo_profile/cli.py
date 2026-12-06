@@ -192,25 +192,32 @@ def cmd_ls(args):
 
 
 # ----------------------------------------------------------------------------------------------------------------- view
-def make_index(bundles):
+def make_index(bundles, cache=None):
+    """Index rows of `bundles`; `cache` maps (path, mtime) to a row, so only new or rewritten bundles are read."""
     from .bundlefile import Fail, index_row
 
+    cache = {} if cache is None else cache
     rows = []
     for i, path in enumerate(bundles):
         try:
-            rows.append(index_row(path, f"b/{i}/{os.path.basename(path)}"))
-        except Fail as e:
+            key = (path, os.stat(path).st_mtime_ns)
+            if key not in cache:
+                cache[key] = index_row(path, f"b/{i}/{os.path.basename(path)}")
+            rows.append(cache[key])
+        except (Fail, OSError) as e:
             print(f"skipping {e}", file=sys.stderr)
     rows.sort(key=lambda r: r.get("date", ""), reverse=True)
     return rows
 
 
-def make_handler(bundles):
+def make_handler(bundles, paths=()):
+    """Serve the viewer and `bundles`. With `paths`, each index request rescans them: bundles that landed since start
+    are appended (so the URLs of the others don't move) and rewritten ones are read again."""
     import http.server
     import mimetypes
     import re
 
-    index = json.dumps(make_index(bundles)).encode()
+    cache = {}
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -250,7 +257,8 @@ def make_handler(bundles):
         def do_GET(self):
             path = self.path.split("?")[0]
             if path == "/index.json":
-                return self._send(index, "application/json")
+                bundles.extend(p for p in find_bundles(paths, must=False) if p not in bundles)
+                return self._send(json.dumps(make_index(bundles, cache)).encode(), "application/json")
             m = re.fullmatch(r"/b/(\d+)/[^/]+", path)
             if m and int(m.group(1)) < len(bundles):
                 return self._file(bundles[int(m.group(1))], "application/octet-stream")
@@ -279,7 +287,7 @@ def cmd_view(args):
     if not paths:
         paths = ["."]
     bundles = find_bundles(paths, must=False)
-    handler = make_handler(bundles)
+    handler = make_handler(bundles, paths)
     try:
         server = http.server.ThreadingHTTPServer((args.host, args.port), handler)
     except OSError as e:
