@@ -272,6 +272,18 @@ def test_the_run_table_counts_the_weight_sync_path_the_run_took(tmp_path):
     assert (row["sync"], row["pause_max"], row["pause_wait"]) == ("lora_adapter", 2.0, round(4 * 2 / 39, 4))
 
 
+def test_the_run_table_counts_generated_tokens_from_vllm_when_no_model_call_was_recorded(tmp_path):
+    # an agent harness whose sandboxes start in a thread pool, outside the rollout: its model calls join no trial, so the
+    # rollouts carry no tokens; vLLM generates 1000 tok/s all along
+    rollout = [{"k": "rollout", "id": 0, "g": 0, "t0": T + 5, "t1": T + 65, "reqs": [], "ok": True}]
+    raw = write_capture(tmp_path / "run", steps=6, extra_rollout=rollout)
+    with open(os.path.join(raw, "telemetry.jsonl"), "w") as f:
+        for s in range(71):
+            f.write(json.dumps({"t": T + s, "gpu": {}, "proc": {}, "vllm": {"0": {"num_preemptions_total": 0.0, "prompt_tokens_total": 0.0, "generation_tokens_total": 1000.0 * s}}}) + "\n")
+    row = bundle.index_row(build_run(raw, "run")[0])
+    assert (row["tok_s"], row["stale_tok"]) == (1000, None)
+
+
 def test_view_lists_a_bundle_that_lands_after_it_started(tmp_path):
     import http.server
     import threading

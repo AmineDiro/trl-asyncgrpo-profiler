@@ -238,6 +238,13 @@ def index_row(run):
     if proxy:
         for gen, gtok in zip(run["rollouts"]["gen"], run["rollouts"]["gen_tok"]):
             tok += sum(gtok[2 * i + 1] or 0 for i in range(len(gen) // 2) if w0 <= gen[2 * i + 1] <= w1)
+    # no model call recorded (an agent whose sandboxes start outside its rollout, so its calls join no trial): the
+    # tokens vLLM's own counter says it generated, from its rate between the sidecar's ticks
+    vllm = not tok and bool(run["series"].get("vllm"))
+    if vllm:
+        t = run["series"]["t"]
+        for v in run["series"]["vllm"].values():
+            tok += sum(r * (t[i] - t[i - 1]) for i, r in enumerate(v["gen_tps"]) if i and r and w0 < t[i] <= w1)
     win = [s for s in steps if s["t1"] >= w0 and s["t0"] <= w1]
     d = [s["t1"] - s["t0"] for s in win]
     row.update({
@@ -245,7 +252,7 @@ def index_row(run):
         "busy": round((by.get("forward", 0) + by.get("backward", 0) + by.get("optimizer", 0)) / dur, 4),
         "wait": round(by.get("wait_data", 0) / dur, 4), "pause_wait": round(by.get(sync, 0) / dur, 4),
         "pause_max": round(max(pauses), 2) if pauses else None, "sync": m.get("weight_sync"),
-        "stale_tok": round(stale / tok, 4) if tok and not proxy else None, "tok_s": round(tok / dur) if run["requests"] or proxy else None,
+        "stale_tok": round(stale / tok, 4) if tok and not proxy and not vllm else None, "tok_s": round(tok / dur) if run["requests"] or proxy or vllm else None,
         "samples_min": round(sum(s.get("samples") or 0 for s in win) / dur * 60, 1),
     })  # fmt: skip
     return row
