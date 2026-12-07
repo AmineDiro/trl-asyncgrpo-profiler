@@ -211,10 +211,18 @@ def index_row(run):
            "date": datetime.datetime.fromtimestamp(m["t0_unix"], datetime.timezone.utc).strftime("%Y-%m-%d %H:%M"),
            "trl": (lambda v: v.split("+")[0][:9] + ("+" + v.split("+", 1)[1] if "+" in v else ""))(str(m.get("versions", {}).get("trl") or "")),
            "steps": len(steps), "wall_s": round(m["duration_s"])}  # fmt: skip
+    # the rollout side's CPU (the rollout child and its session worker processes, summed) in cores, over the steady
+    # window when there is one, else the whole run
+    k = max(2, int(len(steps) * 0.15)) if len(steps) >= 4 else 0
+    w0, w1 = (steps[k]["t0"], steps[-1]["t1"]) if len(steps) >= 2 else (float("-inf"), float("inf"))
+    proc, ts = run["series"].get("proc") or {}, run["series"].get("t") or []
+    ro_procs = [p for p in proc if p == "rollout" or p.startswith("rollout_w")]
+    ro_cpu = [sum(proc[p]["cpu_pct"][i] or 0 for p in ro_procs) for i, t in enumerate(ts)
+              if w0 <= t <= w1 and any(proc[p]["cpu_pct"][i] is not None for p in ro_procs)]  # fmt: skip
+    if ro_cpu:
+        row["rollout_cpu_cores"], row["rollout_cpu_cores_peak"] = round(statistics.mean(ro_cpu) / 100, 2), round(max(ro_cpu) / 100, 2)
     if len(steps) < 2:
         return row
-    k = max(2, int(len(steps) * 0.15)) if len(steps) >= 4 else 0
-    w0, w1 = steps[k]["t0"], steps[-1]["t1"]
     dur = w1 - w0
     by = {}
     for s in run["spans"]:

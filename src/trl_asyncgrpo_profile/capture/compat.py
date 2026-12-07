@@ -76,7 +76,9 @@ SANDBOX_MODULES = {
     "httpx2": {"model_http2": ["AsyncClient.send", "Client.send"]},
     "harbor_env.harness": {"session": ["HarborSession.wait_for_completion"]},
     # a harness's OpenEnv session: where the agent ends and verification runs
-    "openenv.core.harness.rollout": {"resource_session": ["ResourceSession.verify"]},
+    "openenv.core.harness.rollout": {"resource_session": ["ResourceSession.verify"],
+                                     # a session worker process (capture/workers.py): the episode is the rollout
+                                     "session_factory": ["ResourceSessionFactory.create"]},
 }
 # The proxy's routes that are model calls (the incoming path ends with one of these)
 MODEL_ROUTES = ("/chat/completions", "/completions", "/messages", "/responses")

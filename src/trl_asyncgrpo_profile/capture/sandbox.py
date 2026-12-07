@@ -25,6 +25,8 @@ in `compat.SANDBOX_MODULES` (a missing name turns that one component off, with a
   the trial (`trial` is null and `err` is "transport" when the server call failed) and one `session` phase record.
 - OpenEnv `ResourceSession` subclasses' own `wait_for_completion` and `verify` (rollout child): for a rollout that
   drives HF Sandboxes itself, `tev` records `agent-end`, `verification-start` and `verification-end`.
+- OpenEnv `ResourceSessionFactory` subclasses' own `create`, in a session worker process (capture/workers.py): the
+  `episode_id` becomes the rollout of the thread that runs the session.
 
 Privacy (bundles get published): trial, task and image names and session ids are 8-hex hashes; programs are the
 base name of a command's first word; no command text, arguments, output, environment or provider id is recorded.
@@ -63,7 +65,7 @@ import sys
 import threading
 import time
 
-from . import auto, sandbox_parse, sandbox_stacks
+from . import auto, sandbox_parse, sandbox_stacks, workers
 from . import tools as T
 from .compat import MODEL_ROUTES, SANDBOX_ENV_METHODS, SANDBOX_MODULES, SANDBOX_READS, resolves
 
@@ -1271,6 +1273,42 @@ def _patch_resource_session(mod):
     base.__init_subclass__ = classmethod(__init_subclass__)
 
 
+def _wrap_factory_cls(cls):
+    """In a session worker process, a session factory's own `create` makes its `episode_id` the rollout of the thread
+    that creates the session, which then runs the session: TRL's harness passes the rollout's `rollout_id`, and the
+    builder maps it back to the rollout (capture/workers.py). Elsewhere the TRL rollout context is already there."""
+    orig = vars(cls).get("create")
+    if not callable(orig) or getattr(orig, "_agprof", False):
+        return
+
+    def create(self, *a, _orig=orig, **kw):
+        if workers.IN_WORKER[0] and _active():
+            ep = kw.get("episode_id", a[2] if len(a) > 2 else None)
+            if ep is not None:
+                T.rollout_of.set(workers.EPISODE + str(ep))
+        return _orig(self, *a, **kw)
+
+    create = functools.update_wrapper(create, orig)
+    create._agprof = True
+    _replace(cls, "create", create)
+
+
+def _patch_session_factory(mod):
+    base = mod.ResourceSessionFactory
+    todo = list(base.__subclasses__())
+    while todo:
+        c = todo.pop()
+        _wrap_factory_cls(c)
+        todo += c.__subclasses__()
+
+    def __init_subclass__(cls, **kw):
+        super(base, cls).__init_subclass__(**kw)
+        if _STATE is not None:
+            _wrap_factory_cls(cls)
+
+    base.__init_subclass__ = classmethod(__init_subclass__)
+
+
 _PATCH = {"factory": _patch_factory, "trial": _patch_trial, "trial_events": lambda mod: None, "installed_agent": lambda mod: None, "hub": _patch_hub,
           "hub_direct": _patch_hub_direct, "proxy_in": _patch_asgi, "model_http": _patch_httpx, "model_http2": _patch_httpx,
-          "session": _patch_session, "resource_session": _patch_resource_session}  # fmt: skip
+          "session": _patch_session, "resource_session": _patch_resource_session, "session_factory": _patch_session_factory}  # fmt: skip

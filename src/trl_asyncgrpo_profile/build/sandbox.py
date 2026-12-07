@@ -2,7 +2,7 @@
 Sandboxes, trials and model calls (capture/sandbox.py) -> the bundle's tool rows, `extra/sandboxes.json`, rollout
 columns, series and summary; and the text timeline `agprof sandbox` prints. Standard library only.
 
-Inputs: the rollout child's `rollout.jsonl` and every `ext/*.jsonl` (an OpenEnv server under `agprof exec --out`, or a
+Inputs: the rollout child's `rollout.jsonl`, its session worker processes' `rollout_w<k>.jsonl`, and every `ext/*.jsonl` (an OpenEnv server under `agprof exec --out`, or a
 driver). Each file numbers its own sandboxes, so a sandbox is (file, sb) here and gets one number for the run.
 
 Join: a TRL rollout -> its trial by the `ext` record's trial hash (the trial name OpenEnv returned), cross-checked
@@ -49,6 +49,23 @@ INNER = ("icmd", "iproc", "ires", "sbpull", "istk", "sbstk")
 _STACK_LINE = re.compile(r"(.{1,8000}) (\d{1,9})")
 MAX_FRAME = 200  # characters per frame name
 _PY = re.compile(r"python[0-9.]*")  # a Python process's comm, as capture/sandbox_stacks.py tells one
+
+
+def worker_files(raw, rollout):
+    """The rollout child's session worker processes (capture/workers.py): `rollout_w<k>.jsonl`, in k order. A record's
+    rollout `ep:<episode id>` becomes the TRL rollout whose `rollout` record has that `rid`, None when there is none
+    (a session whose result never came back): its trial then gets a rollout row of its own."""
+    by_rid = {f"ep:{r['rid']}": r["id"] for r in rollout if r["k"] == "rollout" and r.get("rid")}
+    ks = sorted(int(m.group(1)) for f in os.listdir(raw) if (m := re.fullmatch(r"rollout_w(\d+)\.jsonl", f)))
+    out = []
+    for k in ks:
+        recs = jl(os.path.join(raw, f"rollout_w{k}.jsonl"))
+        for r in recs:
+            ro = r.get("ro")
+            if isinstance(ro, str) and ro.startswith("ep:"):
+                r["ro"] = by_rid.get(ro)
+        out.append((f"rollout_w{k}", recs))
+    return out
 
 
 def ext_files(raw):
@@ -135,10 +152,11 @@ def server_names(names):
 
 
 class Model:
-    """Everything the sandbox layer wrote, joined. `files`: [(name, records)], the rollout child's first."""
+    """Everything the sandbox layer wrote, joined. `files`: [(name, records)], the rollout child's first, then its
+    `local - 1` session worker processes, whose records are the rollout child's own as in a thread call."""
 
-    def __init__(self, files):
-        self.files = files
+    def __init__(self, files, local=1):
+        self.files, self.local = files, local
         self.boxes = {}  # global sb -> dict
         self.trials = {}  # trial hash -> trial record (+ "file")
         self.tevs = collections.defaultdict(list)  # trial hash -> [(t, ev)]
@@ -146,12 +164,12 @@ class Model:
         self.stacks_every = None  # AGPROF_SANDBOX_STACKS: N samples one agent sandbox in N, 0 off; None in older captures
         self.tools = []  # (file index, record): every tool record of ext files, and sandbox ones of the rollout child
         self.limits = []
-        self.names = server_names(name for name, _ in files[1:])
+        self.names = server_names(name for name, _ in files[self.local:])
         # OpenEnv servers, in file order: (file name, {"lag": [...], "lcpu": [...], "srvstk": [...], "t": stamps on the host clock})
         self.servers = [(name, {**{k: [r for r in recs if r["k"] == k] for k in ("lag", "lcpu", "srvstk", "sbsrv", "stall")},
                                 "t": [r[k] for r in recs if r["k"] not in INNER for k in ("t", "t0", "t1") if isinstance(r.get(k), (int, float))],
                                 "n": collections.Counter(r["k"] for r in recs)})
-                        for name, recs in files[1:] if name.startswith("envsrv-")]  # fmt: skip
+                        for name, recs in files[self.local:] if name.startswith("envsrv-")]  # fmt: skip
         local, stops, kits, caps_of = {}, [], [], {}
         inner = collections.defaultdict(lambda: {k: [] for k in INNER})
         for fi, (name, recs) in enumerate(files):
@@ -178,9 +196,9 @@ class Model:
                     self.stacks_every = r.get("stacks_every", self.stacks_every)
                 elif k == "auto" and r.get("sandbox"):
                     self.status[self.names.get(name, (name,))[0]] = r["sandbox"]
-                elif k == "tool" and (fi > 0 or (r.get("a") or {}).get("src") == "sandbox"):
+                elif k == "tool" and (fi >= self.local or (r.get("a") or {}).get("src") == "sandbox"):
                     self.tools.append((fi, r))
-                elif k == "tool_limit" and fi > 0:
+                elif k == "tool_limit" and fi >= self.local:
                     self.limits.append(r)
         # each server's caps, in file order; the run's cap is their sum (each server caps only its own sandboxes)
         self.caps_by = collections.defaultdict(list)
@@ -488,7 +506,8 @@ def read_chunk(path):
 
 def load(raw, rollout=None):
     rollout = rollout if rollout is not None else jl(os.path.join(raw, "rollout.jsonl"))
-    m = Model([("rollout", rollout), *ext_files(raw)])
+    workers = worker_files(raw, rollout)
+    m = Model([("rollout", rollout), *workers, *ext_files(raw)], 1 + len(workers))
     m.raw = raw
     return m
 
@@ -799,6 +818,9 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
         if fi == 0:  # the rollout child's own record, already in `rollout`: only its sandbox number changes
             r["a"] = a
             continue
+        if fi < m.local:  # a session worker's: as if the rollout child had written it
+            out_rollout.append(dict(r, a=a, ro=trial_ro.get(th) if r.get("ro") is None and th else r.get("ro")))
+            continue
         ro = trial_ro.get(th) if th else r.get("ro") if isinstance(r.get("ro"), int) else None
         if ro in known:
             a["nested"] = 1
@@ -918,7 +940,7 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
         for c in sorted(I.chunks, key=lambda c: c.get("t0") or 0):
             if not all(isinstance(c.get(k), (int, float)) for k in ("t0", "t1", "pid")) or not isinstance(c.get("file"), str):
                 continue
-            d = m.raw if c["_fi"] == 0 else os.path.join(m.raw, "ext")
+            d = m.raw if c["_fi"] < m.local else os.path.join(m.raw, "ext")
             path = os.path.normpath(os.path.join(d, c["file"]))
             if not path.startswith(os.path.normpath(d) + os.sep):
                 continue

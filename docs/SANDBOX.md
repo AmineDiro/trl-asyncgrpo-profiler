@@ -69,6 +69,8 @@ flowchart LR
 
 With Harbor in the rollout child there is no server box: the host hooks, pullers and samplers run in the rollout worker and write to `rollout.jsonl`.
 
+When the harness runs its sessions in worker processes (TRL's `session_processes=K`), each worker writes the same records to `rollout_w<k>.jsonl` (capture/workers.py), and the build reads them as the rollout worker's own.
+
 ### On the host
 
 Hooks in the OpenEnv server (or the rollout child) wrap each environment's `start`, `stop`, `exec` and file copies, follow Harbor's trial events, and read the capture proxy's model calls ([Hook points](#hook-points)). Every sandbox gets `sbx0`/`sbx` records (asked, up, ready, stopped), every call a `tool` record with its phase, every trial event a `tev`, every model call a `preq`. On the trainer side, `HarborSession.wait_for_completion` gives the `ext` record that ties a TRL rollout to its trial. On HF Sandboxes, `Sandbox.run` adds the box's own time for each call (`in_ms`).

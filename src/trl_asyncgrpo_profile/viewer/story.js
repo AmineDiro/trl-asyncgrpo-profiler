@@ -136,6 +136,8 @@ function renderRuns(runs, cur) {
   // own). The columns that need steps come last, so a run without steps shows one "no steps" cell across them.
   const host = runs.some((r) => r.commands_host);
   const cols = [
+    // the rollout child and its session worker processes, summed: 4.5 cores is 450% of one core
+    ...(runs.some((r) => r.rollout_cpu_cores != null) ? [["rollout_cpu_cores", "Rollout CPU, cores (mean)", (v) => fmtN(v), true], ["rollout_cpu_cores_peak", "Rollout CPU, cores (peak)", (v) => fmtN(v), true]] : []),
     ...(runs.some((r) => r.busy != null) ? [
     ["busy", "Trainer computing", (v) => pct(v), false], ["wait", "Starved for rollouts", (v) => pct(v), true], ["tok_s", "Generated tok/s", (v) => fmtN(v), false],
     ["step_mean", "Mean step", (v) => fmtS(v), true, 1], ["pause_wait", "Stuck in weight sync", (v) => pct(v, v < 0.1 ? 1 : 0), true, 1], ["pause_max", "Worst weight sync", (v) => fmtS(v), true, 1],

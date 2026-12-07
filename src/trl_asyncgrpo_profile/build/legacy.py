@@ -13,6 +13,7 @@ import json
 import math
 import os
 import re
+import statistics
 import sys
 
 from .util import clean_frame, merge, quantile, subtract, union_len
@@ -547,7 +548,9 @@ def build_run(RAW, NAME, warmup_steps=5):
     flame_status = {}
     tool_frames = [f for f in (cap.get("tool_frames") or []) if f]
     try:
-        for lane in ("trainer_r0", "rollout", "rollout_native", "vllm_api_0", "vllm_engine_0"):
+        # the rollout child's session worker processes (capture/workers.py) after it: rollout_w0, rollout_w1, ...
+        workers = sorted((f[6:-4] for f in os.listdir(RAW) if re.fullmatch(r"flame_rollout_w\d+\.txt", f)), key=lambda n: int(n[9:]))
+        for lane in ("trainer_r0", "rollout", "rollout_native", *workers, "vllm_api_0", "vllm_engine_0"):
             path = os.path.join(RAW, f"flame_{lane}.txt")
             if lane == "rollout_native" and not os.path.exists(path) and not os.path.exists(os.path.join(RAW, f"pyspy_{lane}.log")):
                 continue
@@ -864,9 +867,11 @@ def build_run(RAW, NAME, warmup_steps=5):
             label = f"vLLM API server {role.split('_')[-1]}"
         if label is None and role.startswith("vllm_worker_"):
             label = f"vLLM GPU worker DP{role.split('_')[-1]}"
+        if label is None and re.fullmatch(r"rollout_w\d+", role):
+            label = f"Rollout session worker {role[9:]} (spawned child of the rollout worker)"
         if label is None and role.startswith("vllm_engine_"):
             label = f"vLLM engine core DP{role.split('_')[-1]}"
-        kind = "trainer" if role.startswith("trainer") else "rollout" if role == "rollout" else "vllm" if role.startswith("vllm") else "aux"
+        kind = "trainer" if role.startswith("trainer") else "rollout" if role == "rollout" or role.startswith("rollout_w") else "vllm" if role.startswith("vllm") else "aux"
         proc_meta.append({"id": role, "label": label or role, "pid": p["pid"], "role": kind})
 
     trl_sha = (cap.get("versions") or {}).get("trl")
@@ -972,6 +977,14 @@ def build_run(RAW, NAME, warmup_steps=5):
         summ["kernel_by_category_ms"] = kernels["by_category"]
         summ["top5_kernels"] = [(k["name"][:90], k["category"], k["cuda_ms"]) for k in kernels["top"][:5]]
     summ["flames"] = flame_status
+    # the rollout side's CPU: the rollout child and its session worker processes, summed (% of one core: 450 is 4.5 cores)
+    ro_procs = [p for p in series["proc"] if p == "rollout" or re.fullmatch(r"rollout_w\d+", p)]
+    ro_cpu = [sum(series["proc"][p]["cpu_pct"][i] or 0 for p in ro_procs) for i in range(len(series["t"]))
+              if any(series["proc"][p]["cpu_pct"][i] is not None for p in ro_procs)]  # fmt: skip
+    if ro_cpu:
+        summ["rollout_cpu_pct"] = {"mean": round(sum(ro_cpu) / len(ro_cpu), 1), "peak": round(max(ro_cpu), 1),
+                                   "by_process_mean": {p: round(statistics.mean(v), 1) if (v := [x for x in series["proc"][p]["cpu_pct"] if x is not None]) else None
+                                                       for p in ro_procs}}  # fmt: skip
     if probes:
         def _lat_in(a, b):
             v = [p["lat"] if p["lat"] is not None else 30.0 for p in probes if a <= p["t"] <= b]
