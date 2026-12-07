@@ -47,7 +47,7 @@ def log(tmp_path):
 
 
 def records(lg, kind):
-    lg._f.flush()
+    lg.flush()
     return [r for r in map(json.loads, open(os.path.join(lg.out, "rollout.jsonl"))) if r["k"] == kind]
 
 

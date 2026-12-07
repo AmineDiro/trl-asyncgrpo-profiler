@@ -93,7 +93,7 @@ def test_a_rollout_that_drives_hf_sandboxes_itself(cap, tmp_path):
 
     t0 = time.time()
     asyncio.run(main())
-    cap._f.flush()
+    cap.flush()
     recs = records(cap.out)
     trials = [r for r in recs if r["k"] == "trial"]
     assert len(trials) == 1 and trials[0]["agent"] == "hf-direct" and trials[0]["ro"] == 5
@@ -146,7 +146,7 @@ def test_a_thread_reused_without_a_fresh_context_starts_a_new_trial(cap, tmp_pat
     ctx = contextvars.Context()
     ctx.run(rollout, str(work))
     ctx.run(rollout, str(work))
-    cap._f.flush()
+    cap.flush()
     recs = records(cap.out)
     trials = [r["trial"] for r in recs if r["k"] == "trial"]
     assert len(set(trials)) == 2
@@ -163,7 +163,7 @@ def test_a_retried_create_stays_in_its_rollout(cap, tmp_path):
         Sandbox.create(image="python:3.12").kill()
 
     contextvars.Context().run(retried)
-    cap._f.flush()
+    cap.flush()
     recs = records(cap.out)
     assert [r["ro"] for r in recs if r["k"] == "trial"] == [9]
     starts = [r for r in recs if r["k"] == "tool" and r["name"] == "start"]
@@ -193,7 +193,7 @@ def test_an_async_harness_and_a_pooled_sandbox(cap, tmp_path, monkeypatch):
         await asyncio.to_thread(sbx.kill)
 
     asyncio.run(rollout())
-    cap._f.flush()
+    cap.flush()
     recs = records(cap.out)
     trials = [r for r in recs if r["k"] == "trial"]
     assert [r["ro"] for r in trials] == [7]
@@ -221,7 +221,7 @@ def test_a_harness_loop_gets_a_heartbeat_with_no_hooked_call(cap, runner):
         pytest.importorskip("uvloop").run(main())
     else:
         asyncio.run(main())
-    cap._f.flush()
+    cap.flush()
     recs = records(cap.out)
     assert len([r for r in recs if r["k"] == "lag" and r["t1"] - r["t0"] > 0.4]) == 1
     stalls = [r for r in recs if r["k"] == "stall"]
@@ -246,7 +246,7 @@ def test_a_harness_loop_with_hooked_calls_has_one_heartbeat(cap, tmp_path, first
             sbx.kill()
 
     asyncio.run(main())
-    cap._f.flush()
+    cap.flush()
     recs = records(cap.out)
     assert len([r for r in recs if r["k"] == "lag" and r["t1"] - r["t0"] > 0.4]) == 1  # one heartbeat on the loop
     stalls = [r for r in recs if r["k"] == "stall"]

@@ -136,7 +136,7 @@ async def run_in_box(tmp, script, args, rate=None, sampled=True, log=None, sb=0)
         if sampled:
             await stk.stop(env, box)
             for _ in range(100):
-                log._f.flush()
+                log.flush()
                 if any(r.get("chunks") is not None and r["sb"] == sb for r in map(json.loads, open(os.path.join(log.out, f"{log.lane}.jsonl"))) if r["k"] == "sbstk"):
                     break
                 await asyncio.sleep(0.1)

@@ -39,7 +39,7 @@ def log(tmp_path, monkeypatch):
 
 
 def records(log):
-    log._f.flush()
+    log.flush()
     with open(os.path.join(log.out, f"{log.lane}.jsonl")) as f:
         return [json.loads(line) for line in f if line.strip()]
 

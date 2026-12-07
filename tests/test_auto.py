@@ -13,9 +13,11 @@ import contextlib
 import contextvars
 import functools
 import inspect
+import io
 import json
 import os
 import sys
+import threading
 import time
 
 import pytest
@@ -56,9 +58,7 @@ class Capture:
         tools._activate(None)
 
     def records(self, kind=None):
-        with self.log._lock:
-            if not self.log._closed:
-                self.log._f.flush()
+        self.log.flush()
         recs = [json.loads(line) for line in open(os.path.join(self.path, "rollout.jsonl"))]
         return [r for r in recs if kind is None or r["k"] == kind]
 
@@ -280,6 +280,7 @@ def test_a_log_that_cannot_write_never_reaches_user_code(cap):
         return b, item, sem._value
 
     assert asyncio.run(main()) == (0.01, "item", 1)
+    cap.log.flush()
     assert cap.log.errors > 0 and cap.log._closed
     cap.log.rec("tool", name="after")  # still silent
     try:
@@ -297,6 +298,54 @@ def test_span_log_swallows_what_json_cannot_write(tmp_path):
     log.close()
     kinds = [json.loads(line)["k"] for line in open(tmp_path / "x.jsonl")]
     assert kinds == ["pid", "good", "overhead"] and log.errors == 1
+
+
+class SlowNetworkFile(io.TextIOWrapper):
+    """A real file whose every write takes 0.5 s, like a write to /fsx in the Atlanta zone: the slow filesystem cannot
+    run here."""
+
+    def write(self, text):
+        time.sleep(0.5)
+        return super().write(text)
+
+
+def _slow_log(path):
+    log = SpanLog(str(path), "x")
+    real, log._f = log._f, SlowNetworkFile(open(os.path.join(path, "x.jsonl"), "ab"))
+    real.close()
+    return log
+
+
+def test_span_log_callers_never_wait_on_a_slow_file(tmp_path):
+    log = _slow_log(tmp_path)
+    took = []
+
+    def caller(i):
+        t0 = time.perf_counter()
+        log.rec("x", i=i)
+        took.append(time.perf_counter() - t0)
+
+    threads = [threading.Thread(target=caller, args=(i,)) for i in range(50)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert len(took) == 50 and max(took) < 0.05
+    log.close()
+    recs = [json.loads(line) for line in open(tmp_path / "x.jsonl")]
+    assert sorted(r["i"] for r in recs if r["k"] == "x") == list(range(50))
+    assert recs[0]["k"] == "pid" and recs[-1]["k"] == "overhead" and recs[-1]["dropped"] == 0
+
+
+def test_span_log_drops_and_counts_records_past_its_backlog(tmp_path):
+    log = _slow_log(tmp_path)
+    log.MAX_BACKLOG = 3  # the `pid` record and two more
+    for i in range(10):
+        log.rec("x", i=i)
+    log.close()
+    recs = [json.loads(line) for line in open(tmp_path / "x.jsonl")]
+    assert [r["k"] for r in recs] == ["pid", "x", "x", "overhead"]
+    assert log.dropped == 8 and recs[-1]["dropped"] == 8 and recs[-1]["records"] == 3
 
 
 def test_only_the_wait_for_the_held_permits_is_the_calls_waiting_time(cap):

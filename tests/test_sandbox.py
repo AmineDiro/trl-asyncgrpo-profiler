@@ -99,7 +99,7 @@ def test_context_carry_into_executor_threads(cap):
         await asyncio.get_running_loop().run_in_executor(None, in_thread)
 
     asyncio.run(main())
-    cap._f.flush()
+    cap.flush()
     recs = records(cap.out)
     assert seen == [7]
     assert [r["ro"] for r in recs if r["k"] == "tool" and r["name"] == "inside"] == [7]
@@ -134,7 +134,7 @@ def test_trial_keys_hold_a_session_nested_in_the_agent_kwargs(cap, tmp_path):
 
     res = _trial(tmp_path, kwargs=SEAMS["pi"].kwargs("http://127.0.0.1:9", "sess-nested-0002", "m"))
     assert res.exception_info is None
-    cap._f.flush()
+    cap.flush()
     (trial,) = [r for r in records(cap.out) if r["k"] == "trial"]
     assert sandbox.h8("sess-nested-0002") in trial["keys"]
 
@@ -145,7 +145,7 @@ def test_trial_in_a_local_box(cap, tmp_path):
     proxy, tied to the trial by the session key."""
     res = _trial(tmp_path)
     assert res.exception_info is None and res.verifier_result.rewards == {"reward": 1.0}
-    cap._f.flush()
+    cap.flush()
     recs = records(cap.out)
     th = sandbox.h8("oe-count-files-0000abcd")
     evs = [r["ev"] for r in recs if r["k"] == "tev"]
@@ -192,7 +192,7 @@ def test_a_failing_command_keeps_its_rc_and_the_trial_runs_unchanged(cap, tmp_pa
 
     r = asyncio.run(main())
     assert (r.stdout, r.stderr, r.return_code) == ("out\n", "err\n", 3)
-    cap._f.flush()
+    cap.flush()
     (row,) = [x for x in records(cap.out) if x["k"] == "tool" and x["name"] == "exec echo"]
     assert row["a"]["rc"] == 3 and row["ok"] is False and row["a"]["phase"] == "setup"
 
@@ -227,7 +227,7 @@ def test_ext_when_the_server_call_fails_and_when_it_works(cap, tmp_path):
         assert session(Server()).wait_for_completion() == 0
     finally:
         tools.rollout_of.reset(tok)
-    cap._f.flush()
+    cap.flush()
     recs = records(cap.out)
     ext = [r for r in recs if r["k"] == "ext"]
     assert [(e["ro"], e["trial"], e["cap"], e["ok"], e["err"]) for e in ext] == [

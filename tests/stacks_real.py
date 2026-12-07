@@ -45,7 +45,7 @@ async def main(a):
     stk.agent(None, box, False)
     await stk.stop(None, box)
     for _ in range(100):
-        log._f.flush()
+        log.flush()
         recs = [json.loads(x) for x in open(os.path.join(log.out, f"{log.lane}.jsonl"))]
         if any(r["k"] == "sbstk" and "chunks" in r for r in recs):
             break
