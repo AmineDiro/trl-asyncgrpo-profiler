@@ -23,6 +23,8 @@ in `compat.SANDBOX_MODULES` (a missing name turns that one component off, with a
   same patch and `Client.send` write one per model call of a rollout that drives HF Sandboxes itself.
 - `harbor_env.harness.HarborSession.wait_for_completion` (rollout child): one `ext` record joining the TRL rollout to
   the trial (`trial` is null and `err` is "transport" when the server call failed) and one `session` phase record.
+- OpenEnv `ResourceSession` subclasses' own `wait_for_completion` and `verify` (rollout child): for a rollout that
+  drives HF Sandboxes itself, `tev` records `agent-end`, `verification-start` and `verification-end`.
 
 Privacy (bundles get published): trial, task and image names and session ids are 8-hex hashes; programs are the
 base name of a command's first word; no command text, arguments, output, environment or provider id is recorded.
@@ -926,9 +928,10 @@ def _patch_hub(mod):
 # runs in a thread call, for one): the sandboxes one rollout creates or takes from a pool share one trial
 # of their own (agent `hf-direct`), so the builder joins them like a trial in the rollout child. The trial is keyed on
 # the TRL rollout id, which every context TRL and asyncio copy carries; with none, on the context. Every `create`,
-# `run`, file call and `kill` is a `tool` record. Phases come from the calls alone: `setup` until the
-# rollout's first model call after a sandbox exists (`_model_cap`), `agent` after it; the builder moves the calls
-# after the trial's last model call to `grade`. No in-box kit: each command already is a host call.
+# `run`, file call and `kill` is a `tool` record. Phases: `setup` until the rollout's first model call after a sandbox
+# exists (`_model_cap`), `agent` after it; the builder moves the calls made during the OpenEnv session's `verify`
+# (`_wrap_session_cls`) to `grade`, or with no such event, the calls after the last model call to `after`. No in-box
+# kit: each command already is a host call.
 _direct: contextvars.ContextVar = contextvars.ContextVar("agprof_sbx_direct", default=None)  # the trial, with no rollout id
 _DIRECT = itertools.count()
 DIRECT_AGENT = "hf-direct"
@@ -971,7 +974,7 @@ def _direct_of(create=False):
 def _direct_call(box, name, fn, a, kw, phase=None):
     """Run one call into a sandbox the harness drives and write its `tool` record. Hub calls made inside this one
     (`upload` writes through `write`) pass through: the cell marks them, as Harbor's calls do."""
-    t0, ok, rc, ms, err = time.time(), False, None, None, None
+    t0, ok, rc, ms, err, phase = time.time(), False, None, None, None, phase or box.phase  # the phase it started in
     tok = _hub_ms.set([None])
     try:
         out = fn(*a, **kw)
@@ -985,7 +988,7 @@ def _direct_call(box, name, fn, a, kw, phase=None):
     finally:
         _hub_ms.reset(tok)
         try:
-            attrs = _call_attrs(box, phase or box.phase, rc if isinstance(rc, int) else None, ms if isinstance(ms, (int, float)) else None, err)
+            attrs = _call_attrs(box, phase, rc if isinstance(rc, int) else None, ms if isinstance(ms, (int, float)) else None, err)
             outer = getattr(auto._TL, "call", None)
             if outer:  # TRL runs the rollout in a thread call, whose record already counts this time
                 attrs["nested"], attrs["tool"] = 1, outer
@@ -1223,6 +1226,51 @@ def _patch_session(mod):
     _replace(cls, "wait_for_completion", functools.update_wrapper(wait_for_completion, orig))
 
 
+_SESSION_EVENTS = {"wait_for_completion": (None, "agent-end"), "verify": ("verification-start", "verification-end")}
+
+
+def _session_event(ev):
+    d = _direct_of() if ev and _active() else None
+    if d is not None:
+        _rec("tev", ev=ev, t=time.time(), ro=d["trial"])
+
+
+def _wrap_session_cls(cls):
+    """Wrap the `wait_for_completion` and `verify` a `ResourceSession` subclass defines itself: when the rollout
+    drives HF Sandboxes itself, the builder splits its calls into the agent's and the verifier's at these events."""
+    for name, (ev0, ev1) in _SESSION_EVENTS.items():
+        orig = vars(cls).get(name)
+        if not callable(orig) or getattr(orig, "_agprof", False):
+            continue
+
+        def call(self, *a, _orig=orig, _ev0=ev0, _ev1=ev1, **kw):
+            _session_event(_ev0)
+            try:
+                return _orig(self, *a, **kw)
+            finally:
+                _session_event(_ev1)
+
+        call = functools.update_wrapper(call, orig)
+        call._agprof = True
+        _replace(cls, name, call)
+
+
+def _patch_resource_session(mod):
+    base = mod.ResourceSession
+    todo = list(base.__subclasses__())
+    while todo:  # the subclasses defined before this hook
+        c = todo.pop()
+        _wrap_session_cls(c)
+        todo += c.__subclasses__()
+
+    def __init_subclass__(cls, **kw):  # and every one defined after it (after `restore`: nothing)
+        super(base, cls).__init_subclass__(**kw)
+        if _STATE is not None:
+            _wrap_session_cls(cls)
+
+    base.__init_subclass__ = classmethod(__init_subclass__)
+
+
 _PATCH = {"factory": _patch_factory, "trial": _patch_trial, "trial_events": lambda mod: None, "installed_agent": lambda mod: None, "hub": _patch_hub,
           "hub_direct": _patch_hub_direct, "proxy_in": _patch_asgi, "model_http": _patch_httpx, "model_http2": _patch_httpx,
-          "session": _patch_session}  # fmt: skip
+          "session": _patch_session, "resource_session": _patch_resource_session}  # fmt: skip

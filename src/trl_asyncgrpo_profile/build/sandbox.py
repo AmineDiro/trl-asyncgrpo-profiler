@@ -35,7 +35,7 @@ from .stalls import build_stalls
 from .util import clean_frame, jl, merge, quantile, subtract, union_len
 
 
-PHASES = ("session", "start", "setup", "agent", "download", "grade", "teardown", "exec")
+PHASES = ("session", "start", "setup", "agent", "after", "download", "grade", "teardown", "exec")
 LEVEL_WHY = {"no kit": "in-box kit not installed"}
 # Backends whose sandbox runs on another machine, so its clock is not the host's. Any other backend (Apptainer,
 # Podman, Docker, a local box) shares the host kernel's clock unless its pull brackets say otherwise.
@@ -225,17 +225,28 @@ class Model:
         for p in self.preqs:
             th = self.keys.get(p.get("cap"))
             (self.calls[th] if th else self.orphan_calls).append(p)
-        # a harness that drives HF Sandboxes itself (agent `hf-direct`, capture/sandbox.py) has no verification event:
-        # its calls after the trial's last model call are the verifier's
+        # a harness that drives HF Sandboxes itself (agent `hf-direct`, capture/sandbox.py): the calls that start
+        # during its OpenEnv session's `verify` are the verifier's; with no verification event, the calls after the
+        # trial's last model call are only known to come after it (`after`), not whose they are
+        self.ev0 = {}  # trial hash -> {event: its first time}
+        for th, evs in self.tevs.items():
+            for t, ev in sorted(evs):
+                self.ev0.setdefault(th, {}).setdefault(ev, t)
         for th, tr in self.trials.items():
-            if tr.get("agent") != DIRECT or not self.calls.get(th):
+            if tr.get("agent") != DIRECT:
                 continue
-            last = max(p["t1"] for p in self.calls[th])
+            ev = self.ev0.get(th, {})
+            vs, ve = ev.get("verification-start"), ev.get("verification-end", float("inf"))
+            if vs is None and not self.calls.get(th):
+                continue
+            last = max((p["t1"] for p in self.calls.get(th, ())), default=None)
             for g in self.by_trial.get(th, ()):
                 for r in self.rows[g]:
                     a = r.get("a") or {}
-                    if a.get("phase") == "agent" and r["t0"] >= last:
+                    if vs is not None and a.get("phase") in ("setup", "agent") and vs <= r["t0"] <= ve:
                         a["phase"] = "grade"
+                    elif vs is None and a.get("phase") == "agent" and r["t0"] >= last:
+                        a["phase"] = "after"
 
     def trial_span(self, th):
         ts = [t for t, _ in self.tevs.get(th, ())]
@@ -959,12 +970,14 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
     for th, gs in m.by_trial.items():
         boxes = [ins[g] for g in gs]
         if (m.trials.get(th) or {}).get("agent") == DIRECT:
-            # the agent runs on the host: its run is its first to its last model call, and its tool calls are the
-            # agent-phase host calls in between
-            calls = m.calls.get(th, ())
+            # the agent runs on the host: its run is its first model call to its end (OpenEnv's `wait_for_completion`
+            # returning, else verification starting, else its last model call), and its tool calls are the
+            # agent-phase host calls that start in it
+            calls, ev = m.calls.get(th, ()), m.ev0.get(th, {})
             if not calls:
                 continue
-            w0, w1 = min(p["t0"] for p in calls), max(p["t1"] for p in calls)
+            w0 = min(p["t0"] for p in calls)
+            w1 = ev.get("agent-end") or ev.get("verification-start") or max(p["t1"] for p in calls)
             tc = [(max(w0, r["t0"]), min(w1, r["t1"])) for I in boxes for r in I.rows
                   if (r.get("a") or {}).get("phase") == "agent" and r["t1"] > w0 and r["t0"] < w1]  # fmt: skip
             gaps = subtract([[w0, w1]], merge([p["t0"], p["t1"]] for p in calls))

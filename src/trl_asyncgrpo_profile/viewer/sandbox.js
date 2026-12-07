@@ -11,8 +11,9 @@
 // A phase's seconds (r.ph) are the rollout's wall cut in time order (sbPhaseSegs): every instant of [t0, t1] counts once,
 // to the phase running then, else to the time before, between or after the sandbox's phases. So a rollout's phases and
 // its time outside them add up to its wall, and the list, the Where bar, the headline and the waterfall give one number.
-const SB_PH =["start", "setup", "agent", "download", "grade", "teardown"];
-const SB_PH_LABEL = { start: "start", setup: "agent install", agent: "agent run", download: "download", grade: "verifier", teardown: "stop" };
+// after: a harness with no verification event, its calls after its last model call (agent or verifier, not known)
+const SB_PH =["start", "setup", "agent", "after", "download", "grade", "teardown"];
+const SB_PH_LABEL = { start: "start", setup: "agent install", agent: "agent run", after: "after last model call", download: "download", grade: "verifier", teardown: "stop" };
 const LEVEL_TXT = { full: "everything", "no-cgroup": "commands and processes, no per-sandbox CPU and memory counters (no cgroup of its own)", durations: "commands and processes with true lengths; where they sit in time is a guess",
   host: "commands seen from outside the box: the host's exec calls into it, as the in-box kit was not installed", open: "still running when the capture ended", partial: "inside records cut", lost: "inside records lost" };
 const LEVEL_ICON = { full: "●", "no-cgroup": "◐", durations: "◌", partial: "◔", lost: "○", host: "▫", open: "◑" };
@@ -135,7 +136,7 @@ function sbxTabsFor(T) {
 
 // ---------------------------------------------------------------- the entry view: every rollout, by phase
 function sbxList() {
-  const X = R.sbx, key = { id: (r) => r.id, wall: (r) => r.wall, start: (r) => r.ph.start + r.ph.wait, setup: (r) => r.ph.setup, agent: (r) => r.ph.agent, grade: (r) => r.ph.grade, out: (r) => r.ph.out, cmd: (r) => r.nCmd ?? -1, fail: (r) => r.nFail ?? -1, model: (r) => r.nModel }[SBV.sort] || ((r) => r.wall);
+  const X = R.sbx, key = { id: (r) => r.id, wall: (r) => r.wall, start: (r) => r.ph.start + r.ph.wait, setup: (r) => r.ph.setup, agent: (r) => r.ph.agent, after: (r) => r.ph.after, grade: (r) => r.ph.grade, out: (r) => r.ph.out, cmd: (r) => r.nCmd ?? -1, fail: (r) => r.nFail ?? -1, model: (r) => r.nModel }[SBV.sort] || ((r) => r.wall);
   let rs = X.ros;
   if (SBV.lvl) rs = rs.filter((r) => r.level === SBV.lvl);
   if (SBV.at != null) rs = rs.filter((r) => r.base <= SBV.at && r.end >= SBV.at);
@@ -163,19 +164,19 @@ function sbxAll(el) {
   const shown = list.slice(SBV.page * SB_PAGE, (SBV.page + 1) * SB_PAGE), mx = arrMax(ros.map((r) => r.end - r.base), 1e-9);
   const step = niceStep(mx, 380), ticks = []; for (let t = 0; t <= mx + 1e-9; t += step) ticks.push(t);
   const p50x = (100 * p50) / mx;   // the wall p50, from the axis' 0
-  const cols = [["start", (r) => r.ph.start + r.ph.wait], ["setup", (r) => r.ph.setup], ["agent", (r) => r.ph.agent], ["grade", (r) => r.ph.grade], ["out", (r) => r.ph.out], ["wall", (r) => r.wall], ["cmd", (r) => r.nCmd], ["model", (r) => r.nModel]];
+  const aft = ros.some((r) => r.ph.after > 0), cols = [["start", (r) => r.ph.start + r.ph.wait], ["setup", (r) => r.ph.setup], ["agent", (r) => r.ph.agent], ["after", (r) => r.ph.after], ["grade", (r) => r.ph.grade], ["out", (r) => r.ph.out], ["wall", (r) => r.wall], ["cmd", (r) => r.nCmd], ["model", (r) => r.nModel]];
   const hi = Object.fromEntries(cols.map(([k, f]) => { const v = ros.map(f).filter((x) => x != null); return [k, n >= 5 ? [quant(v, 0.9), quant(v, 0.5)] : [Infinity, 0]]; }));
   const shade = (k, v) => (v != null && v >= hi[k][0] && v > 1.1 * hi[k][1] && v > 0 ? ' class="n hi"' : ' class="n"');
   const th = (k, l, cls = "n", tip = "") => `<th class="${cls}" aria-sort="${SBV.sort === k ? (SBV.desc ? "descending" : "ascending") : "none"}"><button class="sbx-sort" data-s="${k}"${tip ? ` data-tip="${tip}"` : ""}>${l}${SBV.sort === k ? (SBV.desc ? " ↓" : " ↑") : ""}</button></th>`;
   h += `<h3 class="sbx-h">All rollouts <span class="small">one bar per rollout, split by phase at its real place, on one axis from the rollout's start. A phase's seconds are its share of the rollout's wall, each instant counted once; outside is the rest (before, between and after the phases). Shaded cells are at or above the run's p90 for that column (and over 1.1 × its median). Click a row, or Enter on it, to open the rollout.</span></h3>`;
   if (SBV.at != null || SBV.lvl) h += `<div class="small" style="margin:2px 0 6px">Showing ${list.length} of ${n}: ${SBV.at != null ? `rollouts alive at <b class="mono">${fmtS(SBV.at)}</b> into the run` : ""}${SBV.at != null && SBV.lvl ? " and " : ""}${SBV.lvl ? `level <b>${esc(SBV.lvl)}</b>` : ""} <button class="sbx-clear">show all</button></div>`;
-  h += `<div class="sbx-scroll"><table class="ttab sbx-ro"><thead><tr>${th("id", "Rollout", "")}<th>Sandbox</th><th class="axis"><div class="pax">${ticks.map((t) => `<span style="left:${(100 * t) / mx}%">${t ? fmtAxis(t, step) : "0 s"}</span>`).join("")}</div></th>${th("wall", "wall")}${th("start", "start")}${th("setup", "install")}${th("agent", "agent")}${th("grade", "verifier")}${th("out", "outside", "n", "the rollout's time outside its sandbox's phases: before the sandbox, between phases and after the last one")}${th("cmd", "cmds", "n", X.C ? "commands inside the box, at every level" : "the host's exec calls into the box: no inside records, so these are the commands, seen from outside")}${th("fail", "exit ≠ 0")}${th("model", "model calls")}</tr></thead><tbody>`;
+  h += `<div class="sbx-scroll"><table class="ttab sbx-ro"><thead><tr>${th("id", "Rollout", "")}<th>Sandbox</th><th class="axis"><div class="pax">${ticks.map((t) => `<span style="left:${(100 * t) / mx}%">${t ? fmtAxis(t, step) : "0 s"}</span>`).join("")}</div></th>${th("wall", "wall")}${th("start", "start")}${th("setup", "install")}${th("agent", "agent")}${aft ? th("after", "after model", "n", SB_PH_LABEL.after + ": no verification event was recorded, so these calls may be the agent's or the verifier's") : ""}${th("grade", "verifier")}${th("out", "outside", "n", "the rollout's time outside its sandbox's phases: before the sandbox, between phases and after the last one")}${th("cmd", "cmds", "n", X.C ? "commands inside the box, at every level" : "the host's exec calls into the box: no inside records, so these are the commands, seen from outside")}${th("fail", "exit ≠ 0")}${th("model", "model calls")}</tr></thead><tbody>`;
   for (const r of shown) {
     h += `<tr data-ro="${r.id}" tabindex="0"><td class="mono">${r.id}</td><td class="nowrap">${LEVEL_ICON[r.level] || "·"} <span class="mono small">sb ${r.g}</span></td><td class="pb">${sbxPhaseBar(r, mx)}<i class="p50" style="left:${p50x}%"></i></td>`
-      + `<td${shade("wall", r.wall)}><b>${fmtS(r.wall)}</b></td><td${shade("start", r.ph.start + r.ph.wait)}>${fmtS(r.ph.start + r.ph.wait)}</td><td${shade("setup", r.ph.setup)}>${fmtS(r.ph.setup)}</td><td${shade("agent", r.ph.agent)}>${fmtS(r.ph.agent)}</td><td${shade("grade", r.ph.grade)}>${fmtS(r.ph.grade)}</td><td${shade("out", r.ph.out)}>${fmtS(r.ph.out)}</td>`
+      + `<td${shade("wall", r.wall)}><b>${fmtS(r.wall)}</b></td><td${shade("start", r.ph.start + r.ph.wait)}>${fmtS(r.ph.start + r.ph.wait)}</td><td${shade("setup", r.ph.setup)}>${fmtS(r.ph.setup)}</td><td${shade("agent", r.ph.agent)}>${fmtS(r.ph.agent)}</td>${aft ? `<td${shade("after", r.ph.after)}>${fmtS(r.ph.after)}</td>` : ""}<td${shade("grade", r.ph.grade)}>${fmtS(r.ph.grade)}</td><td${shade("out", r.ph.out)}>${fmtS(r.ph.out)}</td>`
       + `<td${shade("cmd", r.nCmd)}>${r.nCmd ?? "–"}</td><td class="n">${r.nFail == null ? "–" : r.nFail ? `<b class="fl">${r.nFail}</b>` : `<span class="faint">0</span>`}${r.nOpen ? ` <span class="small" data-tip="${r.nOpen} command(s) with no end recorded">+${r.nOpen}?</span>` : ""}</td><td${shade("model", r.nModel)}>${r.nModel}</td></tr>`;
   }
-  h += `</tbody><tfoot><tr><td></td><td></td><td class="pb"><div class="pax"><span class="p50l" style="left:${p50x}%">wall p50 ${fmtS(p50)}</span></div></td><td colspan="9"></td></tr></tfoot></table></div>`;
+  h += `</tbody><tfoot><tr><td></td><td></td><td class="pb"><div class="pax"><span class="p50l" style="left:${p50x}%">wall p50 ${fmtS(p50)}</span></div></td><td colspan="${aft ? 10 : 9}"></td></tr></tfoot></table></div>`;
   if (pages > 1) h += `<div class="sbx-pager" style="display:flex;gap:8px;align-items:center;margin-top:6px"><button class="sbx-pg" data-p="${SBV.page - 1}" ${SBV.page > 0 ? "" : "disabled"}>‹ previous</button><span class="small">rollouts <b>${SBV.page * SB_PAGE + 1}–${SBV.page * SB_PAGE + shown.length}</b> of ${list.length} · page ${SBV.page + 1} of ${pages}</span><button class="sbx-pg" data-p="${SBV.page + 1}" ${SBV.page < pages - 1 ? "" : "disabled"}>next ›</button></div>`;
   h += `<div class="legend sbx-leg"><b>Phase</b>${SB_PH.map((p) => `<span><i style="background:var(--ph-${p})"></i>${SB_PH_LABEL[p]}</span>`).join("")}${S.start_wait.some((v) => v > 0.01) ? `<span><i class="hw"></i>waiting for a start slot</span>` : ""}<span><i style="background:var(--slow-bg);border:1px solid var(--line)"></i>at or above the run's p90</span><span>${Object.keys(lv).map((l) => LEVEL_ICON[l] || "·").join(" ")} capture level, hover a chip above</span></div>`;
   h += sbxCommands();
@@ -483,7 +484,7 @@ const SB_GAP = { wait: ["waiting for a start slot", "wait", "asked for a sandbox
   post: ["after the sandbox stopped", "after", "the sandbox was gone, the rollout not done: the env session's reply and the rollout loop finishing, no sandbox call"],
   tail: ["after its last recorded call", "after", "no sandbox call after this, and no stop recorded for the sandbox"],
   alive: ["still running at the end", "running", "the sandbox was still up when the capture ended, with no call running"], gap: ["between phases", "gap", "no sandbox call running"] };
-const SB_SHORT = { start: "start", setup: "install", agent: "agent", download: "download", grade: "verifier", teardown: "stop" };
+const SB_SHORT = { start: "start", setup: "install", agent: "agent", after: "after model", download: "download", grade: "verifier", teardown: "stop" };
 function sbPhaseSegs(r, T) {
   const S = R.sbx.S, ext = R.sbx.ext.get(r.g) || {}, a = r.t0, b = r.t1, sw = S.start_wait[r.i] || 0, iv = [];
   if (sw > 0.0005 && S.t_ask[r.i] != null) iv.push([S.t_ask[r.i], S.t_ask[r.i] + sw, "wait"]);

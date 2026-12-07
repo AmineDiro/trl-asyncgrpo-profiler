@@ -126,16 +126,84 @@ def test_a_rollout_that_drives_hf_sandboxes_itself(cap, tmp_path):
     by_name = {}
     for i, n in enumerate(t["name"]):
         by_name.setdefault(t["names"][n], []).append(t["attrs"][i].get("phase"))
-    assert by_name["exec python3"] == ["grade"]  # after the last model call: the verifier's
+    # no verification event: after the last model call, it may be the agent's or the verifier's
+    assert by_name["exec python3"] == ["after"]
     assert by_name["exec ls"] == ["agent"] and by_name["exec git"] == ["setup"]
     ro = e["extra/rollouts.json"]
     i = ro["id"].index(5)
-    assert ro["sb"][i] == sb["sb"] and ro["join"][i] == "same process" and ro["sb_s"][i]["grade"] > 0
+    assert ro["sb"][i] == sb["sb"] and ro["join"][i] == "same process" and ro["sb_s"][i]["after"] > 0 and "grade" not in ro["sb_s"][i]
     split = ro["agent_split"][i]
     assert split["calls"] == 2 and split["n_tools"] == 2 and split["tools"] > 0
     summ = manifest["meta"]["summary"]["sandbox"]
     assert summ["model_calls"] == 2 and summ["model_calls_unattributed"] == 0
     assert manifest["capture"]["build_problems"] == {}
+
+
+def test_an_openenv_session_splits_agent_and_verifier_at_verify(cap, tmp_path):
+    """An OpenEnv session driven as TRL's harness drives it (`wait_for_completion`, then `verify`, in a thread call):
+    the agent's one model call asks for a tool whose exec runs long after it, then `verify` runs its own exec. The long
+    exec is the agent's, the verifier's exec is `grade`."""
+    import openai
+
+    harness = pytest.importorskip("openenv.core.harness")
+    ResourceSession, VerifyResult = harness.ResourceSession, harness.VerifyResult
+
+    class Session(ResourceSession):  # defined once the capture is on, as a harness module imported by the rollout child
+        def __init__(self):
+            self.sbx = Sandbox.create(image="python:3.12")
+
+        def initial_messages(self):
+            return []
+
+        def list_tools(self):
+            return []
+
+        def call_tool(self, name, arguments):
+            raise NotImplementedError
+
+        def wait_for_completion(self, timeout_s=None):
+            client = openai.OpenAI(base_url=f"{URL}/v1", api_key="trl")
+            client.chat.completions.create(model="m", messages=[{"role": "user", "content": "hi"}])
+            self.sbx.run(["bash", "-c", "sleep 0.5"], check=False)  # the tool call the model asked for
+            return 0
+
+        def verify(self, transcript, final_state=None):
+            self.sbx.run(["bash", "-c", "pytest -q"], check=False)
+            return VerifyResult(env_reward=1.0)
+
+        def close(self):
+            self.sbx.kill()
+
+    def run_session():
+        session = Session()
+        session.wait_for_completion()
+        session.verify([])
+        session.close()
+
+    async def main():
+        tools.rollout_of.set(3)
+        await asyncio.get_running_loop().run_in_executor(None, run_session)
+        cap.rec("rollout", id=3, g=0, t0=t0, t1=time.time(), reqs=[], ok=True)
+
+    t0 = time.time()
+    asyncio.run(main())
+    cap.flush()
+    recs = records(cap.out)
+    th = next(r["trial"] for r in recs if r["k"] == "trial")
+    assert [r["ev"] for r in recs if r["k"] == "tev" and r["ro"] == th] == ["environment-start", "agent-start", "agent-end", "verification-start",
+                                                                            "verification-end"]  # fmt: skip
+    trainer = SpanLog(cap.out, "trainer_r0")
+    trainer.span("step", t0, time.time(), step=1)
+    trainer.close()
+    path, _, _ = bundle.build_bundle(cap.out, str(tmp_path / "cap.agprof"))
+    e = entries(path)
+    t = e["extra/tools.json"]
+    phase = {t["names"][n]: t["attrs"][i].get("phase") for i, n in enumerate(t["name"]) if t["names"][n].startswith("exec ")}
+    assert phase == {"exec sleep": "agent", "exec pytest": "grade"}
+    ro = e["extra/rollouts.json"]
+    i = ro["id"].index(3)
+    assert ro["sb_s"][i]["agent"] >= 0.5 and ro["sb_s"][i]["grade"] > 0
+    assert ro["agent_split"][i]["n_tools"] == 1 and ro["agent_split"][i]["tools"] >= 0.5  # the exec after its only model call
 
 
 def test_a_thread_reused_without_a_fresh_context_starts_a_new_trial(cap, tmp_path):
