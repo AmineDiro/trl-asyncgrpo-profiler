@@ -295,7 +295,7 @@ function toolCpu(p) {
     if (j < 0) continue;
     kept += n; const key = fr.slice(j).join(";"); stacks[key] = (stacks[key] || 0) + n;
   }
-  p.innerHTML = `<div class="seg" style="margin:0 8px 8px 0">${keys.map((k) => `<button data-key="${esc(k)}" aria-pressed="${k === TOOLS.cpuKey}">${/native/.test(k) ? "with native frames" : "Python frames"}</button>`).join("")}</div>
+  p.innerHTML = `<div class="seg" style="margin:0 8px 8px 0">${keys.map((k) => `<button data-key="${esc(k)}" aria-pressed="${k === TOOLS.cpuKey}">${/native/.test(k) ? "with native frames" : /^rollout_w/.test(k) ? `session worker ${k.slice(9)}` : "Python frames"}</button>`).join("")}</div>
     <div class="seg" style="margin:0 0 8px"><button data-all="0" aria-pressed="${!TOOLS.cpuAll}">Tool code only</button><button data-all="1" aria-pressed="${TOOLS.cpuAll}">Whole process</button></div>
     <div class="small">py-spy on the rollout worker and its threads, ${fmtN(total)} samples at ${esc(F.rate_hz)} Hz over ${fmtS(F.window[1] - F.window[0])} (t = ${fmtS(F.window[0])} → ${fmtS(F.window[1])}). ${TOOLS.cpuAll ? "Every stack of the process." : `<b>${pct(kept / Math.max(1, total), 1)}</b> of the samples pass through tool code (${fmtN(kept)}); each stack starts at its first tool frame.`} Hatched red frames are blocking calls (locks, waits, sleeps).</div>
     <div class="crumbs"></div><canvas class="flame"></canvas>

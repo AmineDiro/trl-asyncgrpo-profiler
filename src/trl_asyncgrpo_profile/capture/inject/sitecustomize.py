@@ -23,10 +23,23 @@ for _p in sys.path:
         _spec.loader.exec_module(importlib.util.module_from_spec(_spec))
         break
 
+# A session worker process the rollout child spawned (capture/workers.py). Only multiprocessing spawn children: a tool
+# or agent the rollout child runs as a subprocess inherits the variable too, and is not one.
+if os.environ.get("AGPROF_ROLLOUT_OUT") and "--multiprocessing-fork" in sys.orig_argv:
+    try:
+        import trl_asyncgrpo_profile.capture  # noqa: F401
+    except ImportError:
+        sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(_here))))
+    try:
+        from trl_asyncgrpo_profile.capture import workers as _w
+
+        _w.start(os.environ["AGPROF_ROLLOUT_OUT"])
+    except Exception as _e:  # noqa: BLE001
+        sys.stderr.write(f"agprof: sandbox capture is off in this process ({_e!r})\n")
 # `agprof exec --out OUT`: record the sandboxes, trials and model calls of an OpenEnv server (capture/sandbox.py) into
 # OUT/ext/envsrv-<host>-<pid>.jsonl, and profile the train() of every transformers Trainer into OUT (capture/exec_trainer.py).
 # Only hooks are armed here; nothing is recorded until Harbor is imported or a trainer trains.
-if os.environ.get("AGPROF_OUT"):
+elif os.environ.get("AGPROF_OUT"):
     try:
         import trl_asyncgrpo_profile.capture  # noqa: F401
     except ImportError:  # the package is not installed in this environment: use the copy this file belongs to

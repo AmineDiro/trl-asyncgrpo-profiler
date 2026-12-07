@@ -26,7 +26,7 @@ pytest.importorskip("huggingface_hub._sandbox")
 from huggingface_hub import Sandbox, SandboxPool  # noqa: E402
 
 from trl_asyncgrpo_profile.build import bundle  # noqa: E402
-from trl_asyncgrpo_profile.capture import auto, sandbox, tools  # noqa: E402
+from trl_asyncgrpo_profile.capture import auto, sandbox, tools, workers  # noqa: E402
 from trl_asyncgrpo_profile.capture.spanlog import SpanLog  # noqa: E402
 
 
@@ -319,3 +319,92 @@ def test_a_harness_loop_with_hooked_calls_has_one_heartbeat(cap, tmp_path, first
     assert len([r for r in recs if r["k"] == "lag" and r["t1"] - r["t0"] > 0.4]) == 1  # one heartbeat on the loop
     stalls = [r for r in recs if r["k"] == "stall"]
     assert any(any("blocking_sleep" in s[0] for s in r["stacks"]) for r in stalls), stalls
+
+
+@pytest.mark.parametrize("where", ["thread", "process"])
+def test_sessions_in_worker_processes_join_their_rollouts_as_in_threads(cap, tmp_path, monkeypatch, where):
+    """TRL's OpenEnv harness with `session_processes`: two rollouts each run an OpenEnv session (an HF Sandbox, a model
+    call, a tool exec, `verify`) in a spawned session worker process, dispatched over queues with no rollout context.
+    The worker gets the capture from the environment the rollout child exported, writes its own log next to the
+    rollout child's, and the bundle joins every sandbox, model call and phase to its rollout through the episode id,
+    with the same tables as when the sessions run in the rollout child's threads."""
+    import multiprocessing
+
+    pytest.importorskip("openenv.core.harness")
+    import sbx_worker
+
+    t0 = time.time()
+    if where == "thread":
+
+        async def one(ro):
+            tools.rollout_of.set(ro)
+            t = time.time()
+            rid, pid = await asyncio.get_running_loop().run_in_executor(None, sbx_worker.run_session, URL)
+            cap.rec("rollout", id=ro, g=0, t0=t, t1=time.time(), reqs=[], ok=True, rid=rid)
+            return pid
+
+        async def main():
+            return await asyncio.gather(*(asyncio.create_task(one(ro)) for ro in (5, 6)))
+
+        pids = asyncio.run(main())
+    else:
+        monkeypatch.setenv("PYTHONPATH", os.environ.get("PYTHONPATH", ""))
+        monkeypatch.delenv(workers.ENV, raising=False)
+        workers.export(cap.out)  # what the rollout loop's hook does before the loop starts its session processes
+        ctx = multiprocessing.get_context("spawn")
+        tasks, results = ctx.Queue(), ctx.Queue()
+        proc = ctx.Process(target=sbx_worker.serve, args=(tasks, results), daemon=True)
+        proc.start()
+        for task_id in (5, 6):
+            tasks.put((task_id, URL))
+        pids = []
+        for _ in range(2):
+            ro, rid, pid = results.get(timeout=120)
+            cap.rec("rollout", id=ro, g=0, t0=t0, t1=time.time(), reqs=[], ok=True, rid=rid)  # what the loop's hook writes
+            pids.append(pid)
+        tasks.put(None)
+        proc.join(60)
+        assert proc.exitcode == 0
+    cap.flush()
+    lanes = sorted(f[:-6] for f in os.listdir(cap.out) if f.endswith(".jsonl"))
+    if where == "process":
+        assert set(pids) == {proc.pid} and lanes == ["rollout", "rollout_w0"]
+        assert int(open(os.path.join(cap.out, "rollout_w0.pid")).read()) == proc.pid  # the sidecar's role for it
+        assert os.path.exists(os.path.join(cap.out, "rollout_w0.done"))  # closed on exit
+        own = [json.loads(line) for line in open(os.path.join(cap.out, "rollout.jsonl"))]
+        assert not [r for r in own if r["k"] in ("sbx0", "trial", "preq", "tev")]  # the rollout child's log is its own
+    else:
+        assert set(pids) == {os.getpid()} and lanes == ["rollout"]
+    recs = records(cap.out)
+    trials = [r for r in recs if r["k"] == "trial"]
+    assert len(trials) == 2
+    for tr in trials:
+        th = tr["trial"]
+        assert [r["ev"] for r in recs if r["k"] == "tev" and r["ro"] == th] == ["environment-start", "agent-start", "agent-end",
+                                                                                "verification-start", "verification-end"]  # fmt: skip
+        calls = [r for r in recs if r["k"] == "tool" and r["a"].get("src") == "sandbox" and r["ro"] == tr["ro"]]
+        assert [c["name"] for c in calls] == ["start", "exec sleep", "exec pytest", "stop"]
+        assert [p["ro"] for p in recs if p["k"] == "preq" and p["cap"] == tr["keys"][0]] == [tr["ro"]]
+
+    trainer = SpanLog(cap.out, "trainer_r0")
+    trainer.span("step", t0, time.time(), step=1)
+    trainer.close()
+    path, manifest, _ = bundle.build_bundle(cap.out, str(tmp_path / "cap.agprof"))
+    e = entries(path)
+    sb = e["extra/sandboxes.json"]
+    assert sorted(sb["ro"]) == [5, 6] and sb["backend"] == ["hf-sandbox"] * 2 and sorted(sb["sb"]) == [0, 1]
+    t = e["extra/tools.json"]
+    a = [t["attrs"][j - 1] if j else {} for j in t["attr"]]
+    rows = sorted((t["names"][n], a[i].get("phase"), t["ro"][i]) for i, n in enumerate(t["name"]) if a[i].get("src") == "sandbox")
+    assert rows == sorted((name, phase, ro) for ro in (5, 6) for name, phase in
+                          (("start", "start"), ("exec sleep", "agent"), ("exec pytest", "grade"), ("stop", "teardown")))  # fmt: skip
+    ro = e["extra/rollouts.json"]
+    assert sorted(ro["id"]) == [5, 6]  # no rollout row made up for an unclaimed trial
+    for r in (5, 6):
+        i = ro["id"].index(r)
+        assert ro["join"][i] == "same process" and ro["sb"][i] == [sb["sb"][sb["ro"].index(r)]]
+        assert ro["sb_s"][i]["agent"] >= 0.5 and ro["sb_s"][i]["grade"] > 0
+        assert ro["agent_split"][i]["calls"] == 1 and ro["agent_split"][i]["n_tools"] == 1
+    summ = manifest["meta"]["summary"]["sandbox"]
+    assert summ["model_calls"] == 2 and summ["model_calls_unattributed"] == 0
+    assert manifest["capture"]["build_problems"] == {}

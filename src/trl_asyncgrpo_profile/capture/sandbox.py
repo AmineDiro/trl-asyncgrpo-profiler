@@ -25,6 +25,8 @@ in `compat.SANDBOX_MODULES` (a missing name turns that one component off, with a
   the trial (`trial` is null and `err` is "transport" when the server call failed) and one `session` phase record.
 - OpenEnv `ResourceSession` subclasses' own `wait_for_completion` and `verify` (rollout child): for a rollout that
   drives HF Sandboxes itself, `tev` records `agent-end`, `verification-start` and `verification-end`.
+- OpenEnv `ResourceSessionFactory` subclasses' own `create`: with no TRL rollout context (a session worker process,
+  capture/workers.py), the rollout is `ep:<episode_id>`.
 
 Privacy (bundles get published): trial, task and image names and session ids are 8-hex hashes; programs are the
 base name of a command's first word; no command text, arguments, output, environment or provider id is recorded.
@@ -1255,20 +1257,39 @@ def _wrap_session_cls(cls):
         _replace(cls, name, call)
 
 
+def _wrap_factory_cls(cls):
+    """Wrap the `create` a `ResourceSessionFactory` subclass defines itself: where no TRL rollout context reaches the
+    session (a session worker process, capture/workers.py), its rollout is `ep:<episode_id>`. TRL passes the rollout's
+    `rollout_id` as the episode id, and the builder maps it back to the rollout."""
+    orig = vars(cls).get("create")
+    if not callable(orig) or getattr(orig, "_agprof", False):
+        return
+
+    def create(self, *a, _orig=orig, **kw):
+        ep = kw.get("episode_id", a[2] if len(a) > 2 else None)
+        if ep is not None and _active() and T.rollout_of.get() is None:
+            T.rollout_of.set(f"ep:{ep}")
+        return _orig(self, *a, **kw)
+
+    create = functools.update_wrapper(create, orig)
+    create._agprof = True
+    _replace(cls, "create", create)
+
+
 def _patch_resource_session(mod):
-    base = mod.ResourceSession
-    todo = list(base.__subclasses__())
-    while todo:  # the subclasses defined before this hook
-        c = todo.pop()
-        _wrap_session_cls(c)
-        todo += c.__subclasses__()
+    for base, wrap in ((mod.ResourceSession, _wrap_session_cls), (mod.ResourceSessionFactory, _wrap_factory_cls)):
+        todo = list(base.__subclasses__())
+        while todo:  # the subclasses defined before this hook
+            c = todo.pop()
+            wrap(c)
+            todo += c.__subclasses__()
 
-    def __init_subclass__(cls, **kw):  # and every one defined after it (after `restore`: nothing)
-        super(base, cls).__init_subclass__(**kw)
-        if _STATE is not None:
-            _wrap_session_cls(cls)
+        def __init_subclass__(cls, _base=base, _wrap=wrap, **kw):  # and every one defined after it (after `restore`: nothing)
+            super(_base, cls).__init_subclass__(**kw)
+            if _STATE is not None:
+                _wrap(cls)
 
-    base.__init_subclass__ = classmethod(__init_subclass__)
+        base.__init_subclass__ = classmethod(__init_subclass__)
 
 
 _PATCH = {"factory": _patch_factory, "trial": _patch_trial, "trial_events": lambda mod: None, "installed_agent": lambda mod: None, "hub": _patch_hub,

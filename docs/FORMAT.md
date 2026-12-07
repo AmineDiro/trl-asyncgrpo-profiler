@@ -14,6 +14,8 @@ profiles/qwen-4gpu/
   trainer_r0.jsonl        one file per process, append only (plus a .pid file each, used to name processes)
   trainer_r1.jsonl
   rollout.jsonl
+  rollout_w<k>.jsonl      a session worker process the rollout child spawned (TRL's `session_processes`): its sessions'
+                          records, `ro` = `ep:<episode id>`, the rollout whose `rollout` record has that `rid`
   <lane>.<pid>.<n>.pyspy  py-spy dumps of event-loop stalls, appended by each process's companion (an OpenEnv
                           server's go under ext/)
   ext/envsrv-<host>-<pid>.jsonl  an OpenEnv server under `agprof exec --out`: sandboxes, trials, model calls, and what its

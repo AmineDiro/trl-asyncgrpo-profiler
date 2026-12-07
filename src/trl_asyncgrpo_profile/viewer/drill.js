@@ -162,7 +162,7 @@ function renderDrill(force) {
     if (R.loopStalls) T("loop", "Event loop stalls", (p) => paneStalls(p, R.loopStalls, "rollout"));
     if (R.loopStalls && R.flames?.rollout) T("loopflame", "Event loop flame", (p) => paneCpu(p, "rollout", loopThread(R.loopStalls)));
     T("wall", "Wall-time flame", (p) => paneWall(p, id));
-    for (const k of flameKeys(id)) T("cpu:" + k, /native/.test(k) ? "CPU stacks (native frames)" : "CPU stacks", (p) => paneCpu(p, k));
+    for (const k of flameKeys(id)) T("cpu:" + k, /native/.test(k) ? "CPU stacks (native frames)" : /^rollout_w/.test(k) ? `CPU stacks: session worker ${k.slice(9)}` : "CPU stacks", (p) => paneCpu(p, k));
     T("res", "Resources", (p) => paneResources(p, id));
   } else if (id === "sandboxes" && R.sbx) {
     title = "Sandboxes"; desc = "One sandbox per rollout, started by the OpenEnv server: each rollout's phases (start, agent install, agent run, verifier, stop), the commands the agent ran inside, the processes, and CPU stacks of the Python processes in sampled sandboxes.";
@@ -395,6 +395,12 @@ function paneResources(p, id) {
       items.push({ title: `${gpuName(g)} memory`, sub: `peak ${fmtN(agg(G.mem_gb, w0, w1, "max"))} / ${fmtN(R.gpuMeta[g]?.mem_total_gb)} GB`, series: [{ arr: G.mem_gb, c: cssv("--c-bwd") }], opts: { max: R.gpuMeta[g]?.mem_total_gb, unit: " GB" } });
       items.push({ title: `${gpuName(g)} power`, sub: `mean ${fmtN(agg(G.power_w, w0, w1))} W`, series: [{ arr: G.power_w, c: cssv("--c-gen") }], opts: { unit: " W", shade } });
       items.push({ title: `${gpuName(g)} NVLink / PCIe`, sub: "tx, rx GB/s", series: [{ name: "NVLink sent", arr: G.nvlink_tx_gbs || [], c: cssv("--c-xfer") }, { name: "NVLink received", arr: G.nvlink_rx_gbs || [], c: cssv("--c-fwd") }, { name: "PCIe sent", arr: G.pcie_tx_gbs || [], c: cssv("--c-collate") }], opts: { unit: " GB/s", shade } });
+    }
+    const ros = id === "rollout" ? procsFor(id) : [];
+    if (ros.length > 1) {
+      // the rollout worker and its session worker processes (capture/workers.py), summed, in cores
+      const tot = R.st.map((_, k) => ros.some((p) => R.series.proc[p].cpu_pct[k] != null) ? ros.reduce((a, p) => a + (R.series.proc[p].cpu_pct[k] || 0), 0) / 100 : null);
+      items.push({ title: `Rollout side CPU, ${ros.length} processes`, sub: `mean ${fmtN(agg(tot, w0, w1))} · peak ${fmtN(agg(tot, w0, w1, "max"))} cores · ${ros.map((p) => `${p} ${fmtN(agg(R.series.proc[p].cpu_pct, w0, w1) / 100)}`).join(", ")}`, series: [{ arr: tot, c: cssv("--c-opt") }], opts: { unit: " cores", shade } });
     }
     for (const pr of procsFor(id)) {
       const P = R.series.proc[pr];

@@ -14,7 +14,7 @@ import threading
 from .compat import LOOP_ATTRS, LOOP_GAUGES, LOOP_METHODS, LOOP_TOKEN_GAUGES, probe, resolves
 from .ptrace import allow_ptrace
 from .spanlog import SpanLog
-from . import auto, tools
+from . import auto, tools, workers
 from .tools import group_of as _group_of
 from .tools import rollout_of as _rollout_of
 from .tools import turn_reqs as _turn_reqs
@@ -47,6 +47,8 @@ class LoopHooks:
         if layers:
             # before the loop builds its own semaphores and sessions, so they are seen from their creation
             auto.install(layers, cfg.vllm_url)
+        if "sandbox" in layers:
+            workers.export(cfg.out)  # session worker processes the loop spawns (capture/workers.py)
         try:
             super().__init__(*args, **kwargs)
         except BaseException:
@@ -137,6 +139,7 @@ class LoopHooks:
         token_n = tools.sub_names.set({})
         t0 = time.time()
         ok = False
+        rollout = None
         try:
             rollout = await super().generate_one(*args, **kwargs)
             ok = True
@@ -146,7 +149,8 @@ class LoopHooks:
             _rollout_of.reset(token_o)
             tools.subs.reset(token_s)
             tools.sub_names.reset(token_n)
-            self._ag.rec("rollout", id=ro, g=group_id, t0=t0, t1=time.time(), reqs=reqs, ok=ok)
+            # rid: TRL's rollout id (no such field before it), the episode id of a session worker's records
+            self._ag.rec("rollout", id=ro, g=group_id, t0=t0, t1=time.time(), reqs=reqs, ok=ok, rid=getattr(rollout, "rollout_id", None))
         self._ag_by_completion[id(rollout.completion_ids)] = reqs
         return rollout
 

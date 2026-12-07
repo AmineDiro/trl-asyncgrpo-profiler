@@ -248,6 +248,7 @@ def profile(trainer, out, *, vllm_url=None, pyspy=None, kernels=None, cuda_sync=
             done = [os.path.join(out, f"trainer_r{r}.done") for r in range(trainer.accelerator.num_processes)]
             if glob.glob(os.path.join(out, "rollout.jsonl")):
                 done.append(os.path.join(out, "rollout.done"))
+            done += [f[:-6] + ".done" for f in glob.glob(os.path.join(out, "rollout_w*.jsonl"))]  # session worker processes
             _wait_for(done, timeout=15)
             with open(os.path.join(out, "end.json"), "w") as f:
                 json.dump({"t_unix": time.time()}, f)
