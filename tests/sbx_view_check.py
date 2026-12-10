@@ -62,7 +62,9 @@ EVERY = """(() => { const X = R.sbx, S = X.S, C = X.C, P = X.P, bad = {}, add = 
     // the waterfall: the agent run has its row, a phase row's wall is the list's number
     const rows = [], walk = (xs) => { for (const x of xs) { rows.push(x); walk(x.children); } }; walk(sbRows(r));
     if (run != null && !rows.some((x) => x.kind === 'cmd' && x.sel.c === run)) add('agent run with no waterfall row', r.id);
-    if (rows.some((x) => x.kind === 'phase' && Math.abs(x.dur - r.ph[x.ph] - (x.ph === 'start' ? r.ph.wait : 0)) > 1e-9)) add('waterfall phase differs from the list', r.id);
+    // with one lane per agent, a sandbox's phase rows are its agent's numbers
+    const ph = (x) => (r.lanes ? r.lanes.find((l) => l.gs.includes(x.g)) : r).ph;
+    if (rows.some((x) => x.kind === 'phase' && Math.abs(x.dur - ph(x)[x.ph] - (x.ph === 'start' ? ph(x).wait : 0)) > 1e-9)) add('waterfall phase differs from the list', r.id);
     // an agent process sits in the agent run's command (never the box's exec server, with no agent run)
     if (P) for (let p = 0; p < P.sb.length; p++) if (P.sb[p] === r.g && P.agent[p] && !(P.cmd[p] != null && C.run[P.cmd[p]])) add('agent process outside an agent run', r.id);
   }

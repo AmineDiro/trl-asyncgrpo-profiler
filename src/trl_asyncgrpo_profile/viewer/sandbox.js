@@ -71,8 +71,8 @@ function prepSandbox() {
     const subs = [...new Set(gs.map((x) => S.sub?.[X.row.get(x)]).filter((v) => v != null))].sort((a, b) => a - b), gsub = Ro.gen_sub?.[k] || [];
     if (subs.length > 1) r.lanes = subs.map((sub, ln) => {
       const mine = gs.filter((x) => S.sub[X.row.get(x)] === sub), lg = [];
-      for (let q = 0; q < gsub.length; q++) if (gsub[q] === sub) lg.push(gen[2 * q], gen[2 * q + 1]);
-      const l = { ...r, key: `${r.id}:${sub}`, ln, sub, name: String(Ro.names?.[k]?.[sub] ?? `agent ${sub + 1}`), g: mine[0], i: X.row.get(mine[0]), gs: mine, ext: extOf(mine), gen: lg, nModel: lg.length / 2, lanes: null };
+      let ms = 0; for (let q = 0; q < gsub.length; q++) if (gsub[q] === sub) { lg.push(gen[2 * q], gen[2 * q + 1]); ms += gen[2 * q + 1] - gen[2 * q]; }
+      const l = { ...r, key: `${r.id}:${sub}`, ln, sub, name: String(Ro.names?.[k]?.[sub] ?? `agent ${sub + 1}`), g: mine[0], i: X.row.get(mine[0]), gs: mine, ext: extOf(mine), gen: lg, modelS: ms, nModel: lg.length / 2, lanes: null };
       if (X.hostCmds) { const hs = mine.flatMap(X.hostCmds); l.nCmd = hs.length; l.nFail = hs.filter((j) => sbHostFail(j)).length; }
       phOf(l);
       return l;
@@ -362,7 +362,7 @@ function sbBoxRows(r, g) {
   const runPh = run == null ? null : ext.agent ? "agent" : phaseOf(C.t0[run], C.t1[run] ?? C.t0[run]);
   for (const ph of phs) {
     // its wall: its seconds in the rollout's wall cut (r.ph), as in All rollouts' columns (start with its wait for a slot)
-    const e = ext[ph], pr = mk({ kind: "phase", ph, label: SB_PH_LABEL[ph], t0: e[0], t1: e[1], dur: r.gs.length > 1 ? e[1] - e[0] : r.ph[ph] + (ph === "start" ? r.ph.wait : 0), g, sel: { type: "span", a: e[0], b: e[1] } });
+    const e = ext[ph], pr = mk({ kind: "phase", ph, label: SB_PH_LABEL[ph], t0: e[0], t1: e[1], dur: r.ph[ph] + (ph === "start" ? r.ph.wait : 0), g, sel: { type: "span", a: e[0], b: e[1] } });
     life.children.push(pr);
     // the host exec that ran the agent is the agent run command's own row
     const mine = calls.filter((j) => A(j).phase === ph && !(run != null && T.names[T.name[j]] === "exec " + C.name[run]));
