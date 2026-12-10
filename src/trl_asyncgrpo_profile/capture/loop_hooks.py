@@ -164,7 +164,7 @@ class LoopHooks:
         prompt = payload.get("prompt") if isinstance(payload, dict) else None
         p = len(prompt) if isinstance(prompt, list) else None
         sub = tools.sub_index()
-        self._ag.rec("req0", id=rid, t0=t0, p=p, v=version, g=_group_of.get())
+        self._ag.rec("req0", id=rid, t0=t0, p=p, v=version, g=_group_of.get(), ro=_rollout_of.get(), sub=sub)
         try:
             out = await super()._post(path, payload, *args, **kwargs)
         except BaseException as e:
@@ -177,7 +177,7 @@ class LoopHooks:
                 c = len(out["choices"][0].get("token_ids") or [])
             if p is None:
                 p = (out.get("usage") or {}).get("prompt_tokens")
-            self._ag.rec("req", id=rid, t0=t0, t1=t1, p=p, c=c, v=version, v_end=self.model_version, g=_group_of.get(), sub=sub)
+            self._ag.rec("req", id=rid, t0=t0, t1=t1, p=p, c=c, v=version, v_end=self.model_version, g=_group_of.get(), sub=sub, ro=_rollout_of.get())
             reqs = _turn_reqs.get()
             if reqs is not None:
                 reqs.append(rid)
@@ -267,7 +267,7 @@ class LoopHooks:
         version = self.model_version
         t0 = time.time()
         sub = tools.sub_index()
-        self._ag.rec("req0", id=rid, t0=t0, p=len(prompt_ids), v=version, g=_group_of.get())
+        self._ag.rec("req0", id=rid, t0=t0, p=len(prompt_ids), v=version, g=_group_of.get(), ro=_rollout_of.get(), sub=sub)
         token_t = _in_turn.set(True)
         try:
             turn = await super().generate_one_turn(prompt_ids, *args, **kwargs)
@@ -279,7 +279,7 @@ class LoopHooks:
         t1 = time.time()
         self._ag.rec(
             "req", id=rid, t0=t0, t1=t1, p=len(prompt_ids), c=len(turn.output_ids), v=version,
-            v_end=self.model_version, g=_group_of.get(), sub=sub,
+            v_end=self.model_version, g=_group_of.get(), sub=sub, ro=_rollout_of.get(),
         )  # fmt: skip
         reqs = _turn_reqs.get()
         if reqs is not None:

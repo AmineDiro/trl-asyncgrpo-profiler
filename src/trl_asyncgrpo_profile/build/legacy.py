@@ -947,6 +947,9 @@ def build_run(RAW, NAME, warmup_steps=5):
         from .teams import build_teams
 
         teams = build_teams(RAW, rollout, done, T0, END, ts, series.get("proc"))
+        un = teams["summary"]["unattributed"] if teams else None
+        if un is not None and un > 0.2:  # model calls, renders or execs not joined to their agent
+            problems["teams"] = f"{100 * un:.0f}% of the agents' time outside barrier waits is unattributed (capture gap)"
     except Exception as e:  # noqa: BLE001
         problems["teams"] = repr(e)
 

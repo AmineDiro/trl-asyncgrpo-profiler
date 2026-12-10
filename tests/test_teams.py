@@ -191,6 +191,8 @@ def test_a_team_in_rounds_with_a_board(cap, tmp_path):
     assert sorted(B["cmd"]) == ["post", "post", "wait"] and all(x is not None for x in B["x"])
     S = T["summary"]
     assert S["board"]["post"]["wall"]["n"] == 2 and S["exec_start"]["board"]["n"] == 3 and S["findings"]
+    # every model call, render and exec is joined to its agent; what is left is the stand-in agent loop's own time
+    assert S["unattributed"] < 0.2, S["unattributed"]
 
 
 def test_teams_does_nothing_without_a_capture(tmp_path):

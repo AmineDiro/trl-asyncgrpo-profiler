@@ -73,7 +73,35 @@ def build_teams(raw, rollout, done, T0, END, ts, proc_series):
     tok_name = lambda n: "apply_chat_template" in n  # noqa: E731
 
     seg = {c: [] for c in ("team", "sub", "t0", "t1", "kind", "ref")}
-    calls = {c: [] for c in ("team", "sub", "t0", "t1", "p", "c", "st")}
+    calls = {c: [] for c in ("team", "sub", "t0", "t1", "p", "c", "st", "open")}
+    # model calls per (rollout, agent). A finished rollout lists its calls (`reqs`); a rollout still running when the
+    # capture ended has no record yet, so its calls come from the request records: their `ro`, or for captures made
+    # before requests carried it, the chat-template render (a `tool` record with `ro` and `sub`) that ended last in the
+    # half second before the call started, since an agent renders its prompt right before each call
+    t_cap = max((r.get("t1") or r.get("t0") or 0 for r in rollout if r["k"] in ("req", "req0", "tround", "tool")), default=0)
+    claimed = {rid for r in ros.values() for rid in r.get("reqs") or ()}
+    started = {r["id"]: r for r in rollout if r["k"] == "req0"}
+    open_ros = {ro for ro in by_ro if ro is not None and ro not in ros and by_ro[ro]["tround"]}
+    open_calls = collections.defaultdict(list)  # ro -> [req, with t1 None when it never finished]
+    tok_recs = sorted((r for o in open_ros for r in by_ro[o]["tool"] if (r.get("a") or {}).get("src") == "thread"
+                       and "apply_chat_template" in r["name"] and r.get("sub") is not None), key=lambda r: r["t1"])  # fmt: skip
+    tok_t1 = [r["t1"] for r in tok_recs]
+    for rid in sorted(set(started) | set(done)):
+        if rid in claimed:
+            continue
+        q = {**started.get(rid, {}), **done.get(rid, {})}
+        ro, sub = q.get("ro"), q.get("sub")
+        if ro is None:  # only when one open rollout's agent rendered a prompt then; else it stays unattributed
+            j, cand = bisect.bisect_right(tok_t1, q["t0"]) - 1, set()
+            while j >= 0 and tok_t1[j] >= q["t0"] - 0.5:
+                tr = tok_recs[j]
+                if sub is None or tr["sub"] == sub:
+                    cand.add((tr["ro"], tr["sub"]))
+                j -= 1
+            if len(cand) == 1:
+                ro, sub = cand.pop()
+        if ro in open_ros and sub is not None:
+            open_calls[ro].append(q)
     hold_split, hold_to = collections.Counter(), [0.0]  # what the agents that held the barriers did in their rounds
     toks = {c: [] for c in ("team", "sub", "tq", "t0", "t1")}
     execs = {c: [] for c in ("team", "sub", "t0", "t1", "kind", "name", "rc", "ok", "sh", "rt_err", "board", "infl", "txt", "to")}
@@ -96,7 +124,10 @@ def build_teams(raw, rollout, done, T0, END, ts, proc_series):
     def in_flight(t):
         return bisect.bisect_right(ex_t0, t) - bisect.bisect_right(ex_t1, t)
 
-    for ro in sorted((x for x in by_ro if x is not None), key=lambda x: (ros.get(x) or {}).get("t0", 0)):
+    def ro_start(x):
+        return (ros.get(x) or {}).get("t0") or min([r["t0"] for r in by_ro[x]["tool"] + by_ro[x]["tround"]] or [0])
+
+    for ro in sorted((x for x in by_ro if x is not None), key=ro_start):
         recs = by_ro[ro]
         if not recs["tround"] and not recs["tteam"]:
             continue
@@ -107,7 +138,8 @@ def build_teams(raw, rollout, done, T0, END, ts, proc_series):
         subs = sorted({r["sub"] for r in recs["tround"]} | {v for v in (tt.get("names") or {}).values() if v is not None} | set(names[ro]))
         nm = {s: names[ro].get(s) or f"agent {s}" for s in subs}
         t_start = rr.get("t0") or min(r["t0"] for r in recs["tool"] or recs["tround"])
-        t_end = rr.get("t1") or max([r["t1"] for r in recs["tool"] or recs["tround"]] + [tt.get("t") or 0])
+        # a team still running at the end of the capture ends there
+        t_end = rr.get("t1") or (t_cap if ro in open_ros else max([r["t1"] for r in recs["tool"] or recs["tround"]] + [tt.get("t") or 0]))
         # rounds: per round index, each agent's (t0, t1), the barrier and who held it
         R = collections.defaultdict(dict)
         for r in recs["tround"]:
@@ -120,18 +152,22 @@ def build_teams(raw, rollout, done, T0, END, ts, proc_series):
             crit = max(per, key=lambda s: per[s][1])
             ends = sorted(b for _, b in per.values())
             second = ends[-2] if len(ends) > 1 else ends[-1]
-            rounds_out.append({"r": i, "t0": t0, "t1": bar, "crit": crit, "second": second, "per": per})
+            # a team still running at the end: a round some agents never finished is held by one of them up to the end
+            running = [x for x in subs if x not in per] if ro in open_ros else []
+            if running:
+                bar, crit, second = t_end, running[0], t_end
+            rounds_out.append({"r": i, "t0": t0, "t1": bar, "crit": crit, "second": second, "per": per, "open": bool(running)})
         # each agent's records
         per_agent = collections.defaultdict(list)  # sub -> [(t0, t1, kind, ref)]
-        for rid in rr.get("reqs") or ():
-            q = done.get(rid)
-            if q is None or q.get("t1") is None:
+        for q in [done.get(rid) for rid in rr.get("reqs") or ()] + open_calls.get(ro, []):
+            if q is None or (q.get("t1") is None and ro not in open_ros):
                 continue
             s = q.get("sub")
             ci = len(calls["t0"])
-            for c, v in (("team", team), ("sub", s), ("t0", _r(rel(q["t0"]))), ("t1", _r(rel(q["t1"]))), ("p", q.get("p")), ("c", q.get("c")), ("st", q.get("st"))):
+            q1 = q.get("t1") if q.get("t1") is not None else t_end
+            for c, v in (("team", team), ("sub", s), ("t0", _r(rel(q["t0"]))), ("t1", _r(rel(q1))), ("p", q.get("p")), ("c", q.get("c")), ("st", q.get("st")), ("open", q.get("t1") is None)):
                 calls[c].append(v)
-            per_agent[s].append((q["t0"], q["t1"], "model", ci))
+            per_agent[s].append((q["t0"], q1, "model", ci))
         sh = collections.defaultdict(list)
         for r in recs["tsh"]:
             sh[r["sub"]].append(r["t"])
@@ -270,11 +306,11 @@ def build_teams(raw, rollout, done, T0, END, ts, proc_series):
         hold_split.update(crit_split)
         teams.append({
             "i": team, "ro": ro, "t0": _r(rel(t_start)), "t1": _r(rel(t_end)), "wall": _r(t_end - t_start, 2), "ok": rr.get("ok"),
-            "error": tt.get("error"), "err_class": tt.get("err_class"), "grades": tt.get("grades"),
+            "error": tt.get("error"), "err_class": tt.get("err_class"), "grades": tt.get("grades"), "open": ro in open_ros,
             "board": os.path.basename(tt.get("board") or "").rstrip("/") or None,
             "rounds_s": _r(last - first, 2), "setup_s": _r(first - t_start, 2), "after_s": _r(t_end - last, 2),
             "agents": agents_out, "path": path, "tail": {k: _r(v, 2) for k, v in tail_split.items()},
-            "rounds": [{"r": rd["r"], "t0": _r(rel(rd["t0"])), "t1": _r(rel(rd["t1"])), "crit": rd["crit"], "wait_tail": _r(rd["t1"] - rd["second"], 2),
+            "rounds": [{"r": rd["r"], "t0": _r(rel(rd["t0"])), "t1": _r(rel(rd["t1"])), "crit": rd["crit"], "open": rd["open"], "wait_tail": _r(rd["t1"] - rd["second"], 2),
                         "per": {str(s): [_r(rel(a)), _r(rel(b))] for s, (a, b) in rd["per"].items()}, "split": rd.get("split", {}), "tail": rd.get("tail", {})}
                        for rd in rounds_out],
             "n_board": len(recs["tboard"]), "n_sh": len(recs["tsh"]),
@@ -354,6 +390,10 @@ def build_teams(raw, rollout, done, T0, END, ts, proc_series):
         "holder": {k: _r(v, 1) for k, v in hold_split.most_common()}, "holder_timeouts": _r(hold_to[0], 1),
         "barrier_wait": _q([rd["wait_tail"] for t in teams for rd in t["rounds"]]),
     }  # fmt: skip
+    # time no record covers, over every agent's time outside barrier waits: near 1% when model calls, tokenize and
+    # execs are all joined (between two of them an agent only runs a few ms of its loop)
+    busy = sum(v for k, v in agent_time.items() if k != "team_wait")
+    summary["unattributed"] = _r(agent_time.get("other", 0) / busy, 4) if busy else None
     summary["findings"] = findings(summary, teams)
     return {"kinds": KINDS, "teams": teams, "seg": seg, "calls": calls, "toks": toks, "execs": execs, "cmds": cmds, "board": board,
             "summary": summary, "cpu": build_cpu(raw, rollout, T0, ts, proc_series), "stacks": build_stacks(raw, T0),
@@ -389,7 +429,7 @@ def findings(S, teams):
         ex = sum(v for k, v in h.items() if k not in ("model", "tokenize", "tok_queue", "team_wait", "other"))
         out.append({"h": f"The agent the others wait for spends {_pct(h.get('model', 0), tot_h)}% of its round in model calls, {_pct(ex, tot_h)}% in tool execs",
                     "p": f"Summed over every round's slowest agent: tool execs {ex:.0f} s, of which {S['holder_timeouts']:.0f} s ({_pct(S['holder_timeouts'], tot_h)}% of the rounds) in calls that hit their timeout; "
-                         f"tokenize {_pct(h.get('tokenize', 0) + h.get('tok_queue', 0), tot_h)}%, the rest (agent loop, event loop) {_pct(h.get('other', 0), tot_h)}%."})  # fmt: skip
+                         f"tokenize {_pct(h.get('tokenize', 0) + h.get('tok_queue', 0), tot_h)}%, unattributed (capture gap) {_pct(h.get('other', 0), tot_h)}%."})  # fmt: skip
     d = S["decode_by_running"]
     if len(d) > 1:
         out.append({"h": "Decode rate per call falls with the model calls in flight: " + ", ".join(f"{k}: {v['p50']:.0f} tok/s" for k, v in d.items()),

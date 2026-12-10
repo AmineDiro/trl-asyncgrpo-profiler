@@ -13,7 +13,7 @@ const TM_KIND = {
   exec_start: ["podman exec start", "var(--k-host)"], bash: ["bash", "var(--k-cmd)"], file: ["file tool", "#7fa3ec"],
   board: ["board (script)", "#14865a"], board_lock: ["board lock wait", "#d1372c"], board_io: ["board file I/O", "#3fcf8e"], board_poll: ["board wait (polling)", "#a8d8bd"],
   exec_end: ["podman exec end", "#a89c90"], team_wait: ["waiting for teammates", "url(#tm-hatch)"], start: ["box start", "#7a4fd0"], grade: ["verifier", "#a87900"],
-  stop: ["box stop", "#b28cff"], other: ["other (agent loop, event loop, queues)", "#c9d2d6"], setup: ["before the first round", "#9aa7b8"], after: ["after the last round", "#c9c9c9"],
+  stop: ["box stop", "#b28cff"], other: ["unattributed (capture gap)", "#c9d2d6"], setup: ["before the first round", "#9aa7b8"], after: ["after the last round", "#c9c9c9"],
 };
 const tmL = (k) => (TM_KIND[k] || [k])[0];
 const tmC = (k) => { const c = (TM_KIND[k] || [null, "#aab6bd"])[1]; return c.startsWith("url(") ? "#c9d2d6" : c; };
@@ -55,7 +55,6 @@ function tmAll(el) {
   const D = R.teams, S = D.summary, teams = D.teams;
   let h = `<div class="tm">`;
   h += `<div class="sbx-head"><span class="small">${teams.length} team${teams.length === 1 ? "" : "s"} (${S.teams_with_rounds} with rounds) · team wall p50 <b class="mono">${fmtS(S.wall.p50)}</b> · p90 <b class="mono">${fmtS(S.wall.p90)}</b> · ${fmtI(S.model.n)} model calls · ${fmtI(Object.values(S.exec_count).reduce((a, b) => a + b, 0))} exec calls</span></div>`;
-  h += `<h3 class="sbx-h">Bottlenecks <span class="small">largest first; every number is from this capture</span></h3><ol class="tm-find">${S.findings.map((f) => `<li><b>${esc(f.h)}</b>${f.p ? `<br><span class="small">${esc(f.p)}</span>` : ""}</li>`).join("")}</ol>`;
   const pt = S.path_time, at = S.agent_time, ptot = tmSum(pt), atot = tmSum(at), nT = S.teams_with_rounds || 1;
   h += `<h3 class="sbx-h">Where team wall time goes <span class="small">along each team's critical path: before the first round, each round as the agent that held its barrier spent it, after the last round. Summed over ${nT} teams.</span></h3>`;
   h += tmBar(tmParts(pt), ptot);
@@ -65,39 +64,43 @@ function tmAll(el) {
     const nA = teams.reduce((a, t) => a + (t.rounds.length ? t.agents.length : 0), 0) || 1;
     return `<tr><td><i class="kd ${k === "team_wait" ? "tm-hw" : ""}" style="background:${tmC(k)}"></i>${esc(tmL(k))}</td><td class="n mono">${pt[k] ? fmtS(pt[k] / nT) : "–"}</td><td class="n mono">${pt[k] ? pct(pt[k] / ptot, 1) : "–"}</td><td class="n mono">${at[k] ? fmtS(at[k] / nA) : "–"}</td><td class="n mono">${at[k] ? pct(at[k] / atot, 1) : "–"}</td></tr>`;
   }).join("")}</tbody></table></div>`;
-  // the list
-  const mx = arrMax(teams.map((t) => t.wall), 1e-9);
-  h += `<h3 class="sbx-h">Teams <span class="small">one row per team, its critical path on one axis; click a row to open it</span></h3><div class="sbx-scroll"><table class="ttab calls tm-list"><thead><tr><th>Rollout</th><th class="axis">critical path</th><th class="n">wall</th><th class="n">setup</th><th class="n">rounds</th><th class="n">after</th><th class="n">barrier tails</th><th class="n">model calls</th><th class="n">board calls</th><th>grades / error</th></tr></thead><tbody>`;
-  for (const t of teams.slice().sort((a, b) => b.wall - a.wall)) {
-    const tails = t.rounds.reduce((a, r) => a + (r.wait_tail || 0), 0), nm = t.agents.reduce((a, x) => a + x.n_model, 0);
-    h += `<tr data-t="${t.i}"><td class="mono">${t.ro}</td><td class="axis"><div style="width:${(100 * t.wall) / mx}%">${tmBar(tmParts(t.path), t.wall, "thin")}</div></td><td class="n mono">${fmtS(t.wall)}</td><td class="n mono">${fmtS(t.setup_s)}</td><td class="n mono">${fmtS(t.rounds_s)}</td><td class="n mono">${fmtS(t.after_s)}</td><td class="n mono">${fmtS(tails)}</td><td class="n mono">${nm}</td><td class="n mono">${t.n_board}</td><td class="small">${t.error ? `<b class="fl">${esc(t.err_class || t.error)}</b>` : t.grades?.length ? esc(t.grades.join(" ")) : '<span class="faint">no grades (still running when the capture ended?)</span>'}</td></tr>`;
+  // the list, sortable like All rollouts
+  const mx = arrMax(teams.map((t) => t.wall), 1e-9), tails = (t) => t.rounds.reduce((a, r) => a + (r.wait_tail || 0), 0), nmod = (t) => t.agents.reduce((a, x) => a + x.n_model, 0);
+  const grade = (t) => (t.error ? -1 : t.open ? -0.5 : (t.grades || []).reduce((a, g) => a + (+g || 0), 0));
+  const SK = { ro: (t) => t.ro, path: (t) => (t.path.model || 0) / Math.max(1e-9, t.wall), wall: (t) => t.wall, setup: (t) => t.setup_s, rounds: (t) => t.rounds.length, rounds_s: (t) => t.rounds_s, after: (t) => t.after_s, tails, model: nmod, board: (t) => t.n_board, grade };
+  const so = TMV.sort || (TMV.sort = { k: "wall", desc: true }), th = (k, l, cls = "n", tip = "") => `<th class="${cls} srt" data-s="${k}"${tip ? ` data-tip="${esc(tip)}"` : ""}>${l}${so.k === k ? (so.desc ? " ▾" : " ▴") : ""}</th>`;
+  const rows = teams.slice().sort((a, b) => (so.desc ? -1 : 1) * (SK[so.k](a) - SK[so.k](b)));
+  h += `<h3 class="sbx-h">Teams <span class="small">one row per team, its critical path on one axis; click a header to sort, a row to open the team</span></h3><div class="sbx-scroll"><table class="ttab calls tm-list"><thead><tr>${th("ro", "Rollout", "")}${th("path", "critical path", "axis", "sorts by the model calls' share of the critical path")}${th("wall", "wall")}${th("setup", "setup")}${th("rounds", "rounds")}${th("rounds_s", "in rounds")}${th("after", "after")}${th("tails", "waits", "n", "barrier tails: per round, the slowest agent's end minus the second slowest's, summed")}${th("model", "model calls")}${th("board", "board calls")}${th("grade", "grades / error", "", "sorts by the sum of the grades")}</tr></thead><tbody>`;
+  for (const t of rows) {
+    h += `<tr data-t="${t.i}"><td class="mono">${t.ro}</td><td class="axis"><div style="width:${(100 * t.wall) / mx}%">${tmBar(tmParts(t.path), t.wall, "thin")}</div></td><td class="n mono">${fmtS(t.wall)}</td><td class="n mono">${fmtS(t.setup_s)}</td><td class="n mono">${t.rounds.length}</td><td class="n mono">${fmtS(t.rounds_s)}</td><td class="n mono">${fmtS(t.after_s)}</td><td class="n mono">${fmtS(tails(t))}</td><td class="n mono">${nmod(t)}</td><td class="n mono">${t.n_board}</td><td class="small">${t.error ? `<b class="fl">${esc(t.err_class || t.error)}</b>` : t.open ? '<span class="faint">still running at the end</span>' : esc((t.grades || []).join(" "))}</td></tr>`;
   }
   h += `</tbody></table></div>`;
-  // the board
-  const B = S.board;
+  // the board: one bar per subcommand, its mean call cut by where the time goes
+  const B = S.board, BP = [["start", "podman exec start", tmC("exec_start")], ["py_start", "python start", "#7fa7c9"], ["lock_wait", "lock wait", tmC("board_lock")], ["io", "file I/O", tmC("board_io")], ["poll", "wait polling", tmC("board_poll")], ["script", "rest of the script", tmC("board")], ["end", "podman exec end", tmC("exec_end")]];
+  const mean = (q) => (q && q.n ? q.sum / q.n : 0), bmx = arrMax(Object.values(B).map((v) => BP.reduce((a, [k]) => a + mean(v[k]), 0)), 1e-9);
   if (Object.keys(B).length) {
-    h += `<h3 class="sbx-h">Board calls <span class="small">each <code>legion-tool</code> call, timed by the script itself inside the box; p50 / p90 / max</span></h3><div class="sbx-scroll"><table class="ttab"><thead><tr><th>Call</th><th class="n">calls</th><th class="n">host exec</th><th class="n">exec start (podman + bash)</th><th class="n">python start</th><th class="n">script</th><th class="n">lock wait</th><th class="n">lock held</th><th class="n">file I/O</th><th class="n">board read (KB)</th><th class="n">wait polling</th><th class="n">exec end</th><th>errors</th></tr></thead><tbody>${Object.entries(B).map(([k, v]) =>
-      `<tr><td class="mono">${esc(k)}</td><td class="n mono">${v.wall.n}</td><td class="n mono">${tmQ(v.wall)}</td><td class="n mono">${tmQ(v.start)}</td><td class="n mono">${tmQ(v.py_start)}</td><td class="n mono">${tmQ(v.script)}</td><td class="n mono">${tmQ(v.lock_wait)}</td><td class="n mono">${tmQ(v.lock_held)}</td><td class="n mono">${tmQ(v.io)}</td><td class="n mono">${tmQ(v.read_kb, (x) => (x == null ? "–" : x.toFixed(1)))}</td><td class="n mono">${tmQ(v.poll)}</td><td class="n mono">${tmQ(v.end)}</td><td class="small">${esc(Object.entries(v.errors || {}).map(([e, n]) => `${e} x${n}`).join(", "))}</td></tr>`).join("")}</tbody></table></div>`;
+    h += `<h3 class="sbx-h">Board calls <span class="small">each <code>legion-tool</code> subcommand's mean call, from the host's exec to its end, timed by the script inside the box; hover a part</span></h3><div class="tm-bc">${Object.entries(B).sort((x, y) => y[1].wall.n - x[1].wall.n).map(([k, v]) => {
+      const parts = BP.map(([q, l, c]) => [q, l, c, mean(v[q]) - (q === "script" ? mean(v.lock_wait) + mean(v.io) + mean(v.poll) : 0)]).filter((p) => p[3] > 1e-5), tot = parts.reduce((a, p) => a + p[3], 0);
+      const err = Object.entries(v.errors || {}).map(([e, n]) => `${e} ×${n}`).join(", ");
+      return `<div class="tm-bcr"><span class="mono">${esc(k)}</span><span class="small mono">${v.wall.n}×</span><div class="tm-bcb"><div style="width:${(100 * tot) / bmx}%" class="tm-bar thin">${parts.map(([q, l, c, x]) => `<i style="flex:${x};background:${c}" data-tip="${esc(`${k}: ${l} ${fmtS(x)} mean (p90 ${fmtS(v[q]?.p90)}, max ${fmtS(v[q]?.max)})`)}"></i>`).join("")}</div></div><span class="small mono">${fmtS(tot)}${err ? ` · <span class="fl">${esc(err)}</span>` : ""}</span></div>`;
+    }).join("")}</div><div class="legend sbx-leg">${BP.map(([, l, c]) => `<span><i style="background:${c}"></i>${l}</span>`).join("")}</div>`;
   }
   // exec overhead
   const ES = S.exec_start, EB = S.exec_start_by_inflight;
-  h += `<h3 class="sbx-h">podman exec start <span class="small">from the host's exec call to the command's bash starting in the box (its BASH_ENV stamp); p50 / p90 / max</span></h3><div class="tm-two"><table class="ttab"><thead><tr><th>Exec</th><th class="n">calls</th><th class="n">start</th><th class="n">all calls</th></tr></thead><tbody>${Object.entries(ES).map(([k, v]) => `<tr><td><i class="kd" style="background:${tmC(k)}"></i>${esc(tmL(k))}</td><td class="n mono">${v.n}</td><td class="n mono">${tmQ(v)}</td><td class="n mono">${S.exec_count[k] ?? "–"}</td></tr>`).join("")}</tbody></table>`
+  h += `<h3 class="sbx-h">podman exec start <span class="small">from the host's exec call to the command's bash starting in the box (its BASH_ENV stamp); p50 / p90 / max</span></h3><div class="tm-two"><table class="ttab"><thead><tr><th>Exec</th><th class="n">calls</th><th class="n">start</th></tr></thead><tbody>${Object.entries(ES).map(([k, v]) => `<tr><td><i class="kd" style="background:${tmC(k)}"></i>${esc(tmL(k))}</td><td class="n mono">${v.n}</td><td class="n mono">${tmQ(v)}</td></tr>`).join("")}</tbody></table>`
     + `<table class="ttab"><thead><tr><th>Execs in flight on the node</th><th class="n">calls</th><th class="n">start</th></tr></thead><tbody>${Object.entries(EB).map(([k, v]) => `<tr><td class="mono">${esc(k)}</td><td class="n mono">${v.n}</td><td class="n mono">${tmQ(v)}</td></tr>`).join("")}</tbody></table></div>`;
-  const M = S.model, TK = S.tokenize;
-  h += `<h3 class="sbx-h">Model calls and tokenization <span class="small">p50 / p90 / max</span></h3><table class="ttab"><tbody>`
-    + `<tr><td>model call wall</td><td class="mono">${tmQ(M)}</td><td class="small">${fmtI(M.n)} calls, ${fmtS(M.sum)} in all</td></tr>`
-    + `<tr><td>decode rate per call</td><td class="mono">${tmQ(M.tok_s, (x) => (x == null ? "–" : x.toFixed(0) + " tok/s"))}</td><td class="small">completion tokens / call wall (prefill included: calls are not streamed)</td></tr>`
-    + `<tr><td>completion / prompt tokens</td><td class="mono">${tmQ(M.c, fmtI)} · ${tmQ(M.p, fmtI)}</td><td></td></tr>`
-    + `<tr><td>tokenize (chat template) run</td><td class="mono">${tmQ(TK.run)}</td><td class="small">${fmtI(TK.run.n)} renders, ${fmtS(TK.run.sum)} in all</td></tr>`
-    + `<tr><td>tokenize queue (one thread)</td><td class="mono">${tmQ(TK.queue)}</td><td class="small">${fmtS(TK.queue.sum)} in all</td></tr>`
-    + `<tr><td>barrier tail</td><td class="mono">${tmQ(S.barrier_wait)}</td><td class="small">per round: the slowest agent's end minus the second slowest's</td></tr></tbody></table>`;
+  // where the rollout worker's CPU goes, over the capture
+  h += `<h3 class="sbx-h">The rollout worker's CPU stacks <span class="small">py-spy over the whole capture; pick a segment on a team's lanes for its own stacks and those of the box process it ran</span></h3>`;
+  for (const c of ["MainThread", "tokenize"]) h += tmStackTable(c, -1e9, 1e9, `<b>${c}</b>`);
   const TO = S.timeouts;
   if (TO?.n) h += `<h3 class="sbx-h"><span class="fl">Timed-out tool calls</span> <span class="small">${TO.n} calls, ${fmtS(TO.s)} (${pct(TO.s / Math.max(1e-9, TO.exec_s))} of all exec time) in ${TO.teams} teams; click a row to open its team</span></h3><table class="ttab calls tm-to"><thead><tr><th>Rollout</th><th>Agent</th><th>Exec</th><th class="n">wall</th><th>Command</th></tr></thead><tbody>${TO.list.map((x) => { const t = teams[x.team]; return `<tr data-t="${x.team}"><td class="mono">${t.ro}</td><td>${esc(t.agents.find((a) => a.sub === x.sub)?.name || x.sub)}</td><td class="mono">${esc(x.name)}</td><td class="n mono fl">${fmtS(x.s)}</td><td class="mono small">${x.cmd != null ? esc(x.cmd.slice(0, 200)) : '<span class="faint">not recorded (AGPROF_SANDBOX_ARGS=1 records it)</span>'}</td></tr>`; }).join("")}</tbody></table>`;
   const errs = [...Object.entries(S.rt_errors).map(([k, v]) => [`container runtime: ${k}`, v]), ...Object.entries(S.team_errors).map(([k, v]) => [`team lost: ${k}`, v]), ...Object.entries(S.http_errors).map(([k, v]) => [`vLLM call retried: ${k}`, v])];
   if (errs.length) h += `<h3 class="sbx-h">Failures</h3><table class="ttab"><tbody>${errs.map(([k, v]) => `<tr><td>${esc(k)}</td><td class="n mono">${v}</td></tr>`).join("")}</tbody></table>`;
   h += tmLegend([...keys]);
+  h += `<details class="tm-findd"><summary class="sbx-h">Bottlenecks in words <span class="small">${S.findings.length} findings, largest first</span></summary><ol class="tm-find">${S.findings.map((f) => `<li><b>${esc(f.h)}</b>${f.p ? `<br><span class="small">${esc(f.p)}</span>` : ""}</li>`).join("")}</ol></details>`;
   el.innerHTML = h + `</div>`;
   $$(".tm-list tr[data-t], .tm-to tr[data-t]", el).forEach((tr) => (tr.onclick = () => tmOpen(+tr.dataset.t)));
+  $$(".tm-list th[data-s]", el).forEach((x) => (x.onclick = () => { const k = x.dataset.s; TMV.sort = { k, desc: TMV.sort.k === k ? !TMV.sort.desc : k !== "ro" }; renderDrill(true); }));
   tipify(el);
 }
 
@@ -111,14 +114,14 @@ function tmTeam(el) {
   let h = `<div class="tm"><div class="tm-nav"><button data-d="-1">← previous</button> <span class="small">team ${TMV.cur + 1} of ${D.teams.length}, by start</span> <button data-d="1">next →</button></div>`;
   h += `<p class="small tm-sum">Rollout ${t.ro}: ${b(t.wall)} team = ${b(t.setup_s)} before the first round (boxes start, board CLI install) + ${b(t.rounds_s)} in ${t.rounds.length} rounds + ${b(t.after_s)} after the last round (verifier, stop). `
     + (t.rounds.length ? `The barriers were held by ${t.rounds.map((r, i) => `${esc(crit[i])} (round ${r.r + 1}, others waited ${fmtS(r.wait_tail)} on it)`).join(", ")}.` : "No round was recorded.")
-    + `${t.error ? ` <b class="fl">Lost: ${esc(t.err_class || t.error)}</b>.` : ` Grades ${esc((t.grades || []).join(", "))}.`}</p>`;
+    + `${t.error ? ` <b class="fl">Lost: ${esc(t.err_class || t.error)}</b>.` : t.open ? ` <b>Still running when the capture ended</b>: its wall, last round and the model calls in flight are cut at the capture's end.` : ` Grades ${esc((t.grades || []).join(", "))}.`}</p>`;
   h += `<h4 class="th">Critical path <span class="small">the team's wall: before the first round, each round as the agent that held its barrier spent it, after the last round</span></h4>` + tmBar(tmParts(t.path), t.wall);
   h += `<div class="tm-zoom small">${TMV.zoom ? `<button id="tm-unzoom">whole team</button> ` : ""}drag across the lanes to zoom in; click a segment for its details</div><div id="tm-lanes"></div>`;
   h += tmLegend(["model", "tokenize", "tok_queue", "exec_start", "bash", "file", "board", "board_lock", "board_io", "board_poll", "exec_end", "team_wait", "start", "grade", "stop", "other"]);
   h += `<div id="tm-det"></div>`;
   // rounds
   h += `<h4 class="th">Rounds <span class="small">who held each barrier, what that agent did in the round, and in the tail (after the second-slowest agent was done)</span></h4><div class="sbx-scroll"><table class="ttab tm-rounds"><thead><tr><th>Round</th><th class="n">length</th><th>held by</th><th class="n">tail</th><th>its round, by state</th><th>its tail, by state</th>${t.agents.map((a) => `<th class="n">${esc(a.name)} done at</th>`).join("")}</tr></thead><tbody>${t.rounds.map((r, i) =>
-    `<tr><td class="mono">${r.r + 1}</td><td class="n mono">${fmtS(r.t1 - r.t0)}</td><td>${esc(crit[i])}</td><td class="n mono">${fmtS(r.wait_tail)}</td><td style="min-width:180px">${tmBar(tmParts(r.split), tmSum(r.split), "thin")}</td><td style="min-width:140px">${tmBar(tmParts(r.tail), tmSum(r.tail), "thin")}</td>${t.agents.map((a) => { const p = r.per[a.sub]; return `<td class="n mono${a.sub === r.crit ? " fl" : ""}">${p ? "+" + fmtS(p[1] - r.t0) : "–"}</td>`; }).join("")}</tr>`).join("")}</tbody></table></div>`;
+    `<tr><td class="mono">${r.r + 1}</td><td class="n mono">${fmtS(r.t1 - r.t0)}</td><td>${esc(crit[i])}${r.open ? ' <span class="faint">(still running at the end)</span>' : ""}</td><td class="n mono">${fmtS(r.wait_tail)}</td><td style="min-width:180px">${tmBar(tmParts(r.split), tmSum(r.split), "thin")}</td><td style="min-width:140px">${tmBar(tmParts(r.tail), tmSum(r.tail), "thin")}</td>${t.agents.map((a) => { const p = r.per[a.sub]; return `<td class="n mono${a.sub === r.crit ? " fl" : ""}">${p ? "+" + fmtS(p[1] - r.t0) : "–"}</td>`; }).join("")}</tr>`).join("")}</tbody></table></div>`;
   // agents
   h += `<h4 class="th">Agents <span class="small">each agent's time in the team, by state (the parts add up to the team's wall)</span></h4><div class="sbx-scroll"><table class="ttab tm-ag"><thead><tr><th>Agent</th><th style="min-width:340px">by state</th><th class="n">model calls</th><th class="n">model</th><th class="n">bash</th><th class="n">board</th><th class="n">exec start</th><th class="n">waiting</th><th class="n">other</th></tr></thead><tbody>${t.agents.map((a) => {
     const s = a.split, bd = ["board", "board_lock", "board_io", "board_poll"].reduce((x, k) => x + (s[k] || 0), 0);
@@ -216,10 +219,9 @@ function tmBoxProcs(t, agent, a, b) {
   return P.filter((p) => p.team === t.board && p.agent === agent && p.t0 <= b && (p.t1 ?? p.t0) >= a);
 }
 function tmBoxProc(p) {
-  const r = R.teams.box_spy.rate, tot = Math.max(1, p.n);
+  const r = R.teams.box_spy.rate;
   return `<h4 class="th">Inside the box: <span class="mono">${esc((p.cmd || "").slice(0, 160))}</span> <span class="small">pid ${p.pid}, ${fmtI(p.n)} samples at ${r} Hz (${fmtS(p.n / r)})</span></h4>`
-    + (p.top.length ? `<table class="ttab calls tm-stk"><thead><tr><th>Stack (innermost last)</th><th class="n">samples</th><th class="n">share</th></tr></thead><tbody>${p.top.map(([k, n]) => `<tr><td class="mono">${esc(k.split(";").slice(-6).join(" → "))}</td><td class="n mono">${fmtI(n)}</td><td class="n mono">${pct(n / tot)}</td></tr>`).join("")}</tbody></table>`
-      : `<p class="small faint">no samples: ${esc(p.why || "")}</p>`);
+    + (p.top.length ? tmIcicle(p.top.map(([k, n]) => [k.split(";"), n])) : `<p class="small faint">no samples: ${esc(p.why || "")}</p>`);
 }
 function tmTip(i) {
   const D = R.teams, S = D.seg, k = D.kinds[S.kind[i]], t = D.teams[S.team[i]], ag = t.agents.find((a) => a.sub === S.sub[i]);
@@ -229,7 +231,7 @@ function tmTip(i) {
 function tmRefLine(i) {
   const D = R.teams, S = D.seg, k = D.kinds[S.kind[i]], ref = S.ref[i];
   if (ref == null) return "";
-  if (k === "model") { const C = D.calls; return `<br>${fmtI(C.p[ref])} prompt → ${fmtI(C.c[ref])} completion tokens`; }
+  if (k === "model") { const C = D.calls; return C.open?.[ref] ? `<br>${fmtI(C.p[ref])} prompt tokens · still running when the capture ended` : `<br>${fmtI(C.p[ref])} prompt → ${fmtI(C.c[ref])} completion tokens`; }
   if (k === "tokenize" || k === "tok_queue") { const T = D.toks; return `<br>queued ${fmtS(T.t0[ref] - T.tq[ref])}, ran ${fmtS(T.t1[ref] - T.t0[ref])}`; }
   if (k === "team_wait") return `<br>round ${ref + 1}`;
   const X = D.execs; if (X.t0[ref] == null) return "";
@@ -245,7 +247,7 @@ function tmDetail(i) {
   let h = `<div class="sbx-detail tm-detail" style="border-left-color:${tmC(k)}"><b>${esc(tmL(k))}</b> · ${esc(ag?.name || "")} · ${fmtS(b - a)} at +${fmtS(a - t.t0)}<table class="tlp-t small"><tbody>`;
   if (k === "model" && ref != null) {
     const C = D.calls, w = C.t1[ref] - C.t0[ref];
-    h += row("request", `${fmtS(w)} wall, ${fmtI(C.p[ref])} prompt tokens, ${fmtI(C.c[ref])} completion tokens`) + row("decode rate", C.c[ref] && w > 0 ? `${(C.c[ref] / w).toFixed(0)} tok/s (completion / wall; prefill not split: the call is not streamed)` : "–") + row("status", esc(C.st[ref] ?? "ok"));
+    h += row("request", `${fmtS(w)} wall, ${fmtI(C.p[ref])} prompt tokens, ${fmtI(C.c[ref])} completion tokens`) + row("decode rate", C.c[ref] && w > 0 ? `${(C.c[ref] / w).toFixed(0)} tok/s (completion / wall; prefill not split: the call is not streamed)` : "–") + row("status", C.open?.[ref] ? "still running when the capture ended (its wall is cut there)" : esc(C.st[ref] ?? "ok"));
   } else if ((k === "tokenize" || k === "tok_queue") && ref != null) {
     const T = D.toks; h += row("chat template render", `queued ${fmtS(T.t0[ref] - T.tq[ref])} for the tokenize thread, ran ${fmtS(T.t1[ref] - T.t0[ref])}`);
   } else if (k === "team_wait") {
@@ -287,21 +289,41 @@ function tmDetail(i) {
   el.innerHTML = h + `</div>`;
 }
 // the top stacks of one thread class between a and b (seconds from the run's start), busy ones first
-function tmStackTable(cls, a, b, title, top = 8) {
+// an icicle of stacks (root on top, each frame's width = its samples): [[frames root first, samples], ...]
+function tmIcicle(paths, H = 15) {
+  const root = { n: 0, kids: new Map() };
+  for (const [fr, n] of paths) { root.n += n; let node = root; for (const f of fr) { let c = node.kids.get(f); if (!c) node.kids.set(f, (c = { f, n: 0, kids: new Map() })); c.n += n; node = c; } }
+  if (!root.n) return "";
+  const W = 1000, out = []; let depth = 0;
+  const col = (f) => /async_grpo_teams|trl\/|trl_asyncgrpo/.test(f) ? "#e8a35c" : /transformers|tokenizers|jinja2/.test(f) ? "#d9c065" : /aiohttp|asyncio|selectors/.test(f) ? "#9fc3a8" : /\(<|grader|\.py/.test(f) ? "#e7b98d" : "#cfd8dc";
+  const walk = (node, x, d) => {
+    let cx = x;
+    for (const c of [...node.kids.values()].sort((p, q) => q.n - p.n)) {
+      const w = (c.n / root.n) * W;
+      if (w < 0.8) { cx += w; continue; }
+      depth = Math.max(depth, d + 1);
+      const name = c.f.split(" (")[0], lbl = w > 40 ? name.slice(0, Math.floor(w / 6.2)) : "";
+      out.push(`<g data-tip="${esc(`${c.f} · ${fmtI(c.n)} samples, ${pct(c.n / root.n, 1)}`)}"><rect x="${f1(cx)}" y="${d * H}" width="${f1(Math.max(0.5, w - 0.4))}" height="${H - 1}" fill="${col(c.f)}"/>${lbl ? `<text x="${f1(cx + 3)}" y="${d * H + H - 4}" class="s10">${esc(lbl)}</text>` : ""}</g>`);
+      if (d < 40) walk(c, cx, d + 1);
+      cx += w;
+    }
+  };
+  walk(root, 0, 0);
+  return `<svg class="tm-ice" viewBox="0 0 ${W} ${depth * H}" preserveAspectRatio="none" style="height:${depth * H}px">${out.join("")}</svg>`;
+}
+// the rollout worker's stacks of one thread class in [a, b], as an icicle of its running samples
+function tmStackTable(cls, a, b, title) {
   const K = R.teams.stacks;
   if (!K || !K.rows) return `<p class="small faint">No stacks of the rollout worker: ${esc(K?.why || "py-spy did not run")}.</p>`;
   const th = K.threads.indexOf(cls), Rw = K.rows, acc = new Map();
   let busy = 0, idle = 0;
   for (let j = 0; j < Rw.t.length; j++) {
     if (Rw.th[j] !== th || Rw.t[j] + 1 <= Math.floor(a) || Rw.t[j] >= Math.ceil(b)) continue;
-    const s = Rw.stack[j]; acc.set(s, (acc.get(s) || 0) + Rw.n[j]); if (K.idle[s]) idle += Rw.n[j]; else busy += Rw.n[j];
+    const s = Rw.stack[j]; if (K.idle[s]) { idle += Rw.n[j]; continue; } busy += Rw.n[j]; acc.set(s, (acc.get(s) || 0) + Rw.n[j]);
   }
-  if (!acc.size) return `<p class="small faint">No py-spy sample of the ${esc(cls)} thread in this time.</p>`;
-  const list = [...acc].sort((x, y) => (K.idle[x[0]] - K.idle[y[0]]) || y[1] - x[1]).slice(0, top), tot = busy + idle;
-  return `<div class="small" style="margin-top:8px">${title}: ${pct(busy / tot)} of samples running, ${pct(idle / tot)} waiting</div><table class="ttab tm-stk"><thead><tr><th>Innermost frames (leaf last)</th><th class="n">samples</th><th class="n">share</th></tr></thead><tbody>${list.map(([s, n]) => {
-    const fr = K.stacks[s].map((f) => K.frames[f]), tail = fr.slice(-4).join(" → ");
-    return `<tr title="${esc(fr.join("\n"))}"><td class="mono">${K.idle[s] ? '<span class="faint">waiting · </span>' : ""}${esc(tail)}</td><td class="n mono">${n}</td><td class="n mono">${pct(n / tot, 1)}</td></tr>`;
-  }).join("")}</tbody></table>`;
+  if (!busy && !idle) return `<p class="small faint">No py-spy sample of the ${esc(cls)} thread in this time.</p>`;
+  const head = `<div class="small" style="margin-top:8px">${title}: ${pct(busy / (busy + idle))} of samples running (${fmtS(busy / (K.rate || 1))}), ${pct(idle / (busy + idle))} waiting. Running samples, root on top; hover a frame.</div>`;
+  return head + (busy ? tmIcicle([...acc].map(([s, n]) => [K.stacks[s].map((f) => K.frames[f]), n])) : "");
 }
 // this team's boxes' CPU over its time
 function tmBoxCpu(t) {

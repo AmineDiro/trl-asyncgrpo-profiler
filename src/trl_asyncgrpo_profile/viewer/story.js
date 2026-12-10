@@ -273,9 +273,9 @@ async function showRun(file) {
   W = [a, b]; VIEW = [a, b];
   $("#winlabel").textContent = `map shows ${fmtS(a)} → ${fmtS(b)} (${fmtS(b - a)})`;
   refresh();
-  select(R.trainers[0] || "rollout");
+  select(R.teams ? "teams" : R.trainers[0] || "rollout");   // a teams run opens on its Teams section
   // no trainer (an OpenEnv server profiled on its own): the drilldown opens on its sandboxes, else on its tool calls
-  if (!R.trainers.length && R.sbx) sbxShow("all", false);
+  if (!R.trainers.length && R.sbx && !R.teams) sbxShow("all", false);
   else if (!R.trainers.length && R.tl) { DRILL.tab = "tools"; renderDrill(); }
   renderCapture(run.meta.capture_status, run.meta.load_problems);
   CURRENT = file;
