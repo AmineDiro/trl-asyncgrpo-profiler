@@ -1,10 +1,10 @@
 """Profile a TRL AsyncGRPOTrainer run: `with profile(trainer, "profiles/my-run"): trainer.train()`."""
 
-from .capture.tools import capture_active, record_tool, set_tool_limit, tool_span, traced
+from .capture.tools import actor, capture_active, record_tool, set_tool_limit, tool_span, traced
 
 
 __version__ = "0.1.0"
-__all__ = ["Steps", "profile", "tool_span", "traced", "record_tool", "set_tool_limit", "capture_active"]
+__all__ = ["Steps", "profile", "tool_span", "traced", "record_tool", "set_tool_limit", "capture_active", "actor", "track"]
 
 
 def __getattr__(name):
@@ -14,4 +14,8 @@ def __getattr__(name):
         from .capture import context
 
         return getattr(context, name)
+    if name == "track":
+        from .capture.sandbox import track
+
+        return track
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

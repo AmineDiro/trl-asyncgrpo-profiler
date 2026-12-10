@@ -17,7 +17,7 @@ const SB_PH_LABEL = { start: "start", setup: "agent install", agent: "agent run"
 const LEVEL_TXT = { full: "everything", "no-cgroup": "commands and processes, no per-sandbox CPU and memory counters (no cgroup of its own)", durations: "commands and processes with true lengths; where they sit in time is a guess",
   host: "commands seen from outside the box: the host's exec calls into it, as the in-box kit was not installed", open: "still running when the capture ended", partial: "inside records cut", lost: "inside records lost" };
 const LEVEL_ICON = { full: "●", "no-cgroup": "◐", durations: "◌", partial: "◔", lost: "○", host: "▫", open: "◑" };
-const SBV_DEFAULT = () => ({ sub: "all", sort: "wall", desc: true, lvl: null, at: null, page: 0, cur: null, rows: null, sel: null, range: null, showSrv: false, fpath: null, pend: null, tz: "agent", turn: null, trange: null, blocks: null });
+const SBV_DEFAULT = () => ({ sub: "all", sort: "wall", desc: true, lvl: null, at: null, page: 0, cur: null, rows: null, sel: null, range: null, showSrv: false, fpath: null, pend: null, tz: "agent", turn: null, trange: null, blocks: null, lane: 0 });
 let SBV = SBV_DEFAULT();
 const SB_PAGE = 50;   // All rollouts lists this many a page
 
@@ -54,17 +54,29 @@ function prepSandbox() {
   // no inside records: the host's exec calls into a sandbox are its commands, seen from outside the box
   const hostCmds = (g) => (X.calls.get(g) || []).filter((j) => R.tl.T.names[R.tl.T.name[j]].startsWith("exec"));
   X.hostCmds = !C && R.tl ? hostCmds : null;
+  // a phase of several sandboxes runs from the first one's start of it to the last one's end
+  const extOf = (gs) => { const e = {}; for (const g of gs) for (const [p, v] of Object.entries(X.ext.get(g) || {})) { const w = (e[p] ||= [Infinity, -Infinity]); w[0] = Math.min(w[0], v[0]); w[1] = Math.max(w[1], v[1]); } return e; };
+  const phOf = (r) => { r.ph = { wait: 0, out: 0, ...Object.fromEntries(SB_PH.map((p) => [p, 0])) }; for (const s of sbPhaseSegs(r, sbTrack(r))) r.ph[SB_GAP[s.k] && s.k !== "wait" ? "out" : s.k] += s.v; };
   if (Ro?.id) for (let k = 0; k < Ro.id.length; k++) {
-    const g = (Ro.sb?.[k] || []).find((x) => X.row.has(x)); if (g == null) continue;
-    const i = X.row.get(g), cm = X.all.get(g) || [], gen = Ro.gen?.[k] || [];
+    const gs = (Ro.sb?.[k] || []).filter((x) => X.row.has(x)), g = gs[0]; if (g == null) continue;
+    const i = X.row.get(g), cm = gs.flatMap((x) => X.all.get(x) || []), gen = Ro.gen?.[k] || [];
     let modelS = 0; for (let q = 0; q + 1 < gen.length; q += 2) modelS += gen[q + 1] - gen[q];
-    const base = Math.min(Ro.t0[k], S.t_ask[i] ?? Ro.t0[k]), end = Math.max(Ro.t1[k], S.t_down1[i] ?? Ro.t1[k]);
-    const r = { k, id: Ro.id[k], g, i, t0: Ro.t0[k], t1: Ro.t1[k], base, end, wall: Ro.t1[k] - Ro.t0[k], gen, modelS,
+    const base = Math.min(Ro.t0[k], ...gs.map((x) => S.t_ask[X.row.get(x)] ?? Ro.t0[k])), end = Math.max(Ro.t1[k], ...gs.map((x) => S.t_down1[X.row.get(x)] ?? Ro.t1[k]));
+    const r = { k, id: Ro.id[k], g, i, gs, ext: extOf(gs), t0: Ro.t0[k], t1: Ro.t1[k], base, end, wall: Ro.t1[k] - Ro.t0[k], gen, modelS,
       nCmd: C ? cm.filter((c) => !C.run[c]).length : null, nFail: C && cm.some((c) => C.rc[c] != null) ? cm.filter((c) => C.rc[c] !== 0 && C.rc[c] != null).length : null, nOpen: C ? cm.filter((c) => C.t1[c] == null).length : 0,
-      nModel: gen.length / 2, level: S.level[i], trial: Ro.trial?.[k] };
-    if (X.hostCmds) { const hs = X.hostCmds(g); r.nCmd = hs.length; r.nFail = hs.filter((j) => sbHostFail(j)).length; }
-    r.ph = { wait: 0, out: 0, ...Object.fromEntries(SB_PH.map((p) => [p, 0])) };
-    for (const s of sbPhaseSegs(r, sbTrack(r))) r.ph[SB_GAP[s.k] && s.k !== "wait" ? "out" : s.k] += s.v;
+      nModel: gen.length / 2, level: S.level[i], trial: Ro.trial?.[k], lanes: null };
+    if (X.hostCmds) { const hs = gs.flatMap(X.hostCmds); r.nCmd = hs.length; r.nFail = hs.filter((j) => sbHostFail(j)).length; }
+    phOf(r);
+    // sandboxes of two or more agents (capture `actor`): one lane per agent, with its sandboxes and its model calls
+    const subs = [...new Set(gs.map((x) => S.sub?.[X.row.get(x)]).filter((v) => v != null))].sort((a, b) => a - b), gsub = Ro.gen_sub?.[k] || [];
+    if (subs.length > 1) r.lanes = subs.map((sub, ln) => {
+      const mine = gs.filter((x) => S.sub[X.row.get(x)] === sub), lg = [];
+      for (let q = 0; q < gsub.length; q++) if (gsub[q] === sub) lg.push(gen[2 * q], gen[2 * q + 1]);
+      const l = { ...r, key: `${r.id}:${sub}`, ln, sub, name: String(Ro.names?.[k]?.[sub] ?? `agent ${sub + 1}`), g: mine[0], i: X.row.get(mine[0]), gs: mine, ext: extOf(mine), gen: lg, nModel: lg.length / 2, lanes: null };
+      if (X.hostCmds) { const hs = mine.flatMap(X.hostCmds); l.nCmd = hs.length; l.nFail = hs.filter((j) => sbHostFail(j)).length; }
+      phOf(l);
+      return l;
+    });
     X.ros.push(r); X.byRo.set(r.id, r);
   }
   X.caps = R.meta?.summary?.sandbox?.caps || {};
@@ -172,7 +184,7 @@ function sbxAll(el) {
   if (SBV.at != null || SBV.lvl) h += `<div class="small" style="margin:2px 0 6px">Showing ${list.length} of ${n}: ${SBV.at != null ? `rollouts alive at <b class="mono">${fmtS(SBV.at)}</b> into the run` : ""}${SBV.at != null && SBV.lvl ? " and " : ""}${SBV.lvl ? `level <b>${esc(SBV.lvl)}</b>` : ""} <button class="sbx-clear">show all</button></div>`;
   h += `<div class="sbx-scroll"><table class="ttab sbx-ro"><thead><tr>${th("id", "Rollout", "")}<th>Sandbox</th><th class="axis"><div class="pax">${ticks.map((t) => `<span style="left:${(100 * t) / mx}%">${t ? fmtAxis(t, step) : "0 s"}</span>`).join("")}</div></th>${th("wall", "wall")}${th("start", "start")}${th("setup", "install")}${th("agent", "agent")}${aft ? th("after", "after model", "n", SB_PH_LABEL.after + ": no verification event was recorded, so these calls may be the agent's or the verifier's") : ""}${th("grade", "verifier")}${th("out", "outside", "n", "the rollout's time outside its sandbox's phases: before the sandbox, between phases and after the last one")}${th("cmd", "cmds", "n", X.C ? "commands inside the box, at every level" : "the host's exec calls into the box: no inside records, so these are the commands, seen from outside")}${th("fail", "exit ≠ 0")}${th("model", "model calls")}</tr></thead><tbody>`;
   for (const r of shown) {
-    h += `<tr data-ro="${r.id}" tabindex="0"><td class="mono">${r.id}</td><td class="nowrap">${LEVEL_ICON[r.level] || "·"} <span class="mono small">sb ${r.g}</span></td><td class="pb">${sbxPhaseBar(r, mx)}<i class="p50" style="left:${p50x}%"></i></td>`
+    h += `<tr data-ro="${r.id}" tabindex="0"><td class="mono">${r.id}</td><td class="nowrap">${LEVEL_ICON[r.level] || "·"} <span class="mono small">${r.lanes ? `${r.lanes.length} agents` : `sb ${r.g}`}</span></td><td class="pb">${sbxPhaseBar(r, mx)}<i class="p50" style="left:${p50x}%"></i></td>`
       + `<td${shade("wall", r.wall)}><b>${fmtS(r.wall)}</b></td><td${shade("start", r.ph.start + r.ph.wait)}>${fmtS(r.ph.start + r.ph.wait)}</td><td${shade("setup", r.ph.setup)}>${fmtS(r.ph.setup)}</td><td${shade("agent", r.ph.agent)}>${fmtS(r.ph.agent)}</td>${aft ? `<td${shade("after", r.ph.after)}>${fmtS(r.ph.after)}</td>` : ""}<td${shade("grade", r.ph.grade)}>${fmtS(r.ph.grade)}</td><td${shade("out", r.ph.out)}>${fmtS(r.ph.out)}</td>`
       + `<td${shade("cmd", r.nCmd)}>${r.nCmd ?? "–"}</td><td class="n">${r.nFail == null ? "–" : r.nFail ? `<b class="fl">${r.nFail}</b>` : `<span class="faint">0</span>`}${r.nOpen ? ` <span class="small" data-tip="${r.nOpen} command(s) with no end recorded">+${r.nOpen}?</span>` : ""}</td><td${shade("model", r.nModel)}>${r.nModel}</td></tr>`;
   }
@@ -201,7 +213,7 @@ function sbxCapNote() {
 const fmtAxis = (t, step) => (step >= 1 ? t.toFixed(0) : t.toFixed(Math.min(3, Math.ceil(-Math.log10(step) - 1e-9)))) + " s";
 // one rollout's phases at their real places on [r.base, r.base + mx], as positioned spans (no layout math in JS)
 function sbxPhaseBar(r, mx) {
-  const S = R.sbx.S, e = R.sbx.ext.get(r.g) || {}, L = (t) => (100 * (t - r.base)) / mx;
+  const S = R.sbx.S, e = r.ext, L = (t) => (100 * (t - r.base)) / mx;
   let h = `<div class="pbar"><i class="wl" style="left:${L(r.t0)}%;width:${Math.max(0.2, L(r.t1) - L(r.t0))}%"></i>`;
   const sw = S.start_wait[r.i] || 0;
   if (sw > 0.01) h += `<i class="hw" style="left:${L(S.t_ask[r.i])}%;width:${Math.max(0.3, (100 * sw) / mx)}%" data-tip="waiting for a start slot: ${fmtS(sw)}"></i>`;
@@ -236,7 +248,7 @@ function sbxWhere(ros) {
 // run-wide: the commands that never ended, the longest ones, and the ones that exited non-zero (did a tool hang?)
 function sbxCommands() {
   const X = R.sbx, C = X.C; if (!C) return `<h3 class="sbx-h">Commands</h3><p class="small">No command was recorded inside any sandbox: ${X.S.level.every((l) => l === "host" || l === "open") ? "the in-box kit was not installed (level host), so only the host's calls to each sandbox are known" : "the sandboxes reported none"}.${X.hostCmds ? " Each rollout's exec calls count as its commands, seen from outside the box: the cmds column above, One rollout's lane and turns, and Details below by name." : ""}</p>`;
-  const roOf = (c) => X.ros.find((r) => r.g === C.sb[c]);
+  const roOf = (c) => X.ros.find((r) => r.gs.includes(C.sb[c]));
   const wall = sbWall;
   const cpu = (c) => { const w = wall(c), u = C.u[c] != null || C.s[c] != null ? (C.u[c] || 0) + (C.s[c] || 0) : null; return w && u != null ? pct(clamp(u / w, 0, 9.99)) : "–"; };
   const ids = C.sb.map((_, i) => i);
@@ -314,12 +326,18 @@ function countBy(arr) { const o = {}; for (const x of arr) o[x] = (o[x] || 0) + 
 // ---------------------------------------------------------------- one rollout: rows of the waterfall
 // row: {id, depth, kind, label, note, t0, t1, children, open, sel, ...}; kinds: life, phase, host, ticks, state, cmd, proc, model
 function sbSlow(key, wall) { const u = R.sbx.usual.get(key); return u && u.n >= 4 && wall != null && wall > 0.1 && wall > 2 * u.p50 ? wall / u.p50 : null; }
+// the waterfall's rows: per sandbox of the rollout (of each agent's lane, in lane order), then numbered in order
 function sbRows(r) {
+  const rows = r.lanes ? r.lanes.flatMap((l) => l.gs.map((g) => sbBoxRows(l, g))) : r.gs.map((g) => sbBoxRows(r, g));
+  let id = 0; const num = (x) => { x.id = id++; x.children.forEach(num); }; rows.forEach(num);
+  return rows;
+}
+function sbBoxRows(r, g) {
   const X = R.sbx, S = X.S, C = X.C, P = X.P, tl = R.tl, T = tl?.T, A = tl?.A;
-  let id = 0; const mk = (o) => ({ id: id++, depth: 0, children: [], open: true, ...o });
-  const g = r.g, i = r.i, ext = X.ext.get(g) || {}, calls = (X.calls.get(g) || []).slice().sort((a, b) => T.tq[a] - T.tq[b]);
+  const mk = (o) => ({ id: 0, depth: 0, children: [], open: true, ln: r.ln, ...o });
+  const i = X.row.get(g), ext = X.ext.get(g) || {}, calls = (X.calls.get(g) || []).slice().sort((a, b) => T.tq[a] - T.tq[b]);
   const life0 = S.t_ask[i] ?? r.base, life1 = S.t_down1[i] ?? r.end, durs = S.clk[i] === "dur";
-  const life = mk({ kind: "life", label: `sandbox ${g}`, note: `${S.backend[i] || "?"} · ${S.level[i]}`, t0: life0, t1: life1, sel: { type: "all" } });
+  const life = mk({ kind: "life", label: `sandbox ${g}${r.name ? ` · ${r.name}` : ""}`, note: `${S.backend[i] || "?"} · ${S.level[i]}`, t0: life0, t1: life1, g, sel: { type: "all", g } });
   const cm = X.all.get(g) || [], run = C ? cm.find((c) => C.run[c]) : null;
   const phs = SB_PH.filter((p) => ext[p]);
   // the phase a span belongs to: the one holding its middle, else the nearest
@@ -336,7 +354,7 @@ function sbRows(r) {
     return row;
   };
   const hostRow = (j) => { const nm = T.names[T.name[j]], a = A(j), w = T.t1[j] - T.t0[j]; return mk({ kind: "host", label: nm === "exec ?" ? "exec (unnamed)" : nm, note: "host call", t0: T.t0[j], tq: T.tq[j], t1: T.t1[j], rc: a.rc ?? null, fail: !T.ok[j] || (a.rc ?? 0) !== 0, slow: sbSlow("host:" + nm, w), sel: { type: "host", j } }); };
-  const gen = r.gen;
+  const gen = g === r.gs[0] ? r.gen : [];   // an agent's model calls go under its first sandbox
   const modelRow = gen.length ? mk({ kind: "model", label: "model calls", note: `${gen.length / 2} call${gen.length === 2 ? "" : "s"}`, t0: gen[0], t1: gen[gen.length - 1], gen, dur: r.modelS, sel: { type: "model" } }) : null;
   let modelPlaced = false;
   const loose = (X.loose.get(g) || []).slice(), roots = (X.cmds.get(g) || []).filter((c) => c !== run);
@@ -344,7 +362,7 @@ function sbRows(r) {
   const runPh = run == null ? null : ext.agent ? "agent" : phaseOf(C.t0[run], C.t1[run] ?? C.t0[run]);
   for (const ph of phs) {
     // its wall: its seconds in the rollout's wall cut (r.ph), as in All rollouts' columns (start with its wait for a slot)
-    const e = ext[ph], pr = mk({ kind: "phase", ph, label: SB_PH_LABEL[ph], t0: e[0], t1: e[1], dur: r.ph[ph] + (ph === "start" ? r.ph.wait : 0), sel: { type: "span", a: e[0], b: e[1] } });
+    const e = ext[ph], pr = mk({ kind: "phase", ph, label: SB_PH_LABEL[ph], t0: e[0], t1: e[1], dur: r.gs.length > 1 ? e[1] - e[0] : r.ph[ph] + (ph === "start" ? r.ph.wait : 0), g, sel: { type: "span", a: e[0], b: e[1] } });
     life.children.push(pr);
     // the host exec that ran the agent is the agent run command's own row
     const mine = calls.filter((j) => A(j).phase === ph && !(run != null && T.names[T.name[j]] === "exec " + C.name[run]));
@@ -373,7 +391,7 @@ function sbRows(r) {
   const nf = sbProcsFolded(g); if (nf) life.children.push(mk({ kind: "note", label: `${nf} shorter processes folded by name`, note: "the bundle keeps the 64 longest per sandbox", sel: null }));
   const bubble = (row) => { let f = row.kind === "ticks" ? row.failIn || 0 : row.fail ? 1 : 0; for (const c of row.children) f += bubble(c); if (row.kind !== "ticks") row.failIn = f - (row.fail ? 1 : 0); return f; };
   bubble(life);
-  return [life];
+  return life;
 }
 // ---------------------------------------------------------------- one rollout: the agent's loop
 // The agent run (the host's exec of the agent, asked → done) second by second: a model call in flight, else a tool
@@ -389,17 +407,19 @@ const OWN_TXT = { startup: "before its first model call: the exec into the box, 
   noend: "after its last model call or command, and the agent run has no recorded end (still running when the sandbox stopped, or cut by the end of the capture): counted to the end of the rollout",
   rest: "no model call in flight; with no inside records, tool commands and the agent's own time are not split" };
 function sbTrack(r) {
-  const X = R.sbx; if (X.trk.has(r.id)) return X.trk.get(r.id);
-  const C = X.C, ext = X.ext.get(r.g) || {}, run = C ? (X.all.get(r.g) || []).find((c) => C.run[c]) : null, gen = r.gen;
+  const X = R.sbx, key = r.key ?? r.id; if (X.trk.has(key)) return X.trk.get(key);
+  const C = X.C, ext = r.ext, run = C ? (X.all.get(r.g) || []).find((c) => C.run[c]) : null, gen = r.gen;
   const tok = (R.rollouts.gen_tok?.[r.k] || []).map(numOnly), st = R.rollouts.gen_st?.[r.k] || [];
   // the agent-phase host calls, else the agent run command (to the rollout's end when it has none), else the model calls
-  const w = ext.agent || (run != null ? [C.t0[run], C.t1[run] ?? Math.max(r.end, C.t0[run])] : gen.length ? [gen[0], gen[gen.length - 1]] : null), noEnd = !ext.agent && run != null && C.t1[run] == null;
-  if (!w || !(w[1] > w[0])) { X.trk.set(r.id, null); return null; }
+  let w = ext.agent || (run != null ? [C.t0[run], C.t1[run] ?? Math.max(r.end, C.t0[run])] : gen.length ? [gen[0], gen[gen.length - 1]] : null), noEnd = !ext.agent && run != null && C.t1[run] == null;
+  // an agent on the host (no command inside holds it) runs from its first model call, which comes before its calls
+  if (w && run == null && gen.length) w = [Math.min(w[0], gen[0]), Math.max(w[1], gen[gen.length - 1])];
+  if (!w || !(w[1] > w[0])) { X.trk.set(key, null); return null; }
   const [w0, w1] = w, cl = (t) => clamp(t, w0, w1), items = [];
   for (let q = 0; q + 1 < gen.length; q += 2) items.push({ kind: "model", n: q / 2 + 1, t0: gen[q], t1: gen[q + 1], p: tok[q] ?? null, c: tok[q + 1] ?? null, st: st[q / 2] ?? null });
   const starts = items.map((m) => m.t0);
   const top = run != null ? (X.kids.get(run) || []).filter((c) => C.t0[c] != null).sort((a, b) => C.t0[a] - C.t0[b]) : null;
-  const host = !top && X.hostCmds ? X.hostCmds(r.g).filter((j) => R.tl.A(j).phase === "agent") : null;
+  const host = !top && X.hostCmds ? r.gs.flatMap(X.hostCmds).filter((j) => R.tl.A(j).phase === "agent") : null;
   for (const j of host || []) { const T = R.tl.T, nm = T.names[T.name[j]]; items.push({ kind: "cmd", host: true, j, name: nm === "exec ?" ? "exec (unnamed)" : nm.slice(5), t0: T.t0[j], t1: T.t1[j], t1r: T.t1[j], tail: null, noEnd: false, fail: sbHostFail(j) }); }
   for (const c of top || []) {
     const t0 = C.t0[c], nx = arrMin(starts.filter((t) => t >= t0), Infinity), t1 = C.t1[c], hi = C.t1_hi[c];
@@ -420,12 +440,15 @@ function sbTrack(r) {
   const seq = [...items, ...own].sort((a, b) => a.t0 - b.t0 || (a.kind === "own") - (b.kind === "own"));
   seq.forEach((x, k) => (x.i = k));
   const T = { w0, w1, noEnd, run, items, own, seq, tot, nM: gen.length / 2, nT: top ? top.length : host ? host.length : null, nFail: top ? top.filter((c) => sbFail(c)).length : host ? host.filter((j) => sbHostFail(j)).length : null, host: !!host };
-  X.trk.set(r.id, T);
+  X.trk.set(key, T);
   return T;
 }
 function sbFlat(rows, out = [], d = 0) { for (const r of rows) { r.vd = d; out.push(r); if (r.open) sbFlat(r.children, out, d + 1); } return out; }
 
 // ---------------------------------------------------------------- one rollout: the view
+// A rollout with several agents: the agent Turn by turn and the detail panel show (SBV.lane), and that agent's track
+const sbView = () => (SBV.cur.lanes ? SBV.cur.lanes[SBV.lane] || SBV.cur.lanes[0] : SBV.cur);
+function sbLane(ln) { if (!SBV.cur?.lanes || ln == null || ln === SBV.lane) return; SBV.lane = ln; SBV.track = sbTrack(sbView()); SBV.turn = null; SBV.trange = null; }
 function sbxRollout(el) {
   const X = R.sbx, S = X.S, r = SBV.cur, i = r.i;
   if (!SBV.rows) {
@@ -435,15 +458,17 @@ function sbxRollout(el) {
     let sel = null;
     if (SBV.pend != null) { sel = all.find((x) => x.kind === "cmd" && x.sel.c === SBV.pend); if (sel) for (const a of sel.anc) a.open = true; }
     SBV.sel = sel || all.find((x) => x.kind === "cmd" && X.C.run[x.sel.c]) || all[0]; SBV.pend = null;
+    SBV.lane = SBV.sel?.ln ?? 0;
   }
-  SBV.track = sbTrack(r);
+  const RT = sbTrack(r);   // the whole rollout's: the headline counts every agent's calls on one clock
+  SBV.track = r.lanes ? sbTrack(sbView()) : RT;
   const list = sbxList(), pos = list.findIndex((x) => x.id === r.id);
-  const nCmd = r.nCmd, ro = R.rollouts, T = SBV.track;
+  const nCmd = r.nCmd, ro = R.rollouts, T = RT, many = !!r.lanes;
   el.innerHTML = `<div class="sbx">
     <div class="sbx-nav"><button class="sbx-back">← All rollouts</button><span class="seg"><button class="sbx-prev" ${pos > 0 ? "" : "disabled"} title="the rollout before this one in the list's order">‹ previous</button><button class="sbx-next" ${pos >= 0 && pos < list.length - 1 ? "" : "disabled"} title="the rollout after this one in the list's order">next ›</button></span>${pos >= 0 ? `<span class="small">${pos + 1} of ${list.length} in the list, sorted by ${SBV.sort}</span>` : ""}<span class="grow"></span><button class="sbx-tl">Show on the timeline</button></div>
-    <div class="sbx-head"><h3>Rollout ${r.id} <span class="mono">· ${fmtS(r.wall)}</span></h3>${lvlChip(r.level)}<span class="small">trial ${esc(r.trial || "?")} · sandbox ${r.g} (${esc(S.backend[i] || "?")}) · ${r.nModel} model call${r.nModel === 1 ? "" : "s"} · ${X.hostCmds ? `${nCmd} exec call${nCmd === 1 ? "" : "s"} into the box (commands seen from outside)${T?.nT != null ? `, ${T.nT} of them in the agent run` : ""}` : `${nCmd ?? 0} command${nCmd === 1 ? "" : "s"} inside the box${T?.nT != null ? `, ${T.nT} of them tool commands the agent ran` : ""}`}${r.nFail ? `, <b class="fl">${r.nFail} exit ≠ 0</b>` : ""}${r.nOpen ? `, ${r.nOpen} with no end` : ""} · starts ${fmtS(r.t0)} into the run${ro.join?.[r.k] === "time" ? " · joined to its trial by time" : ""}${S.clk[i] === "dur" ? ` · <b>positions inside are approximate</b> (durations only)` : ""}</span></div>
-    ${sbxSplit(r, T)}
-    <h3 class="sbx-h">The agent run on one lane <span class="small">${T ? `the axis is seconds into the rollout: <i class="kd" style="background:var(--k-model)"></i>waiting on the model · <i class="kd" style="background:var(--k-cmd)"></i>${T.host ? "an exec call into the box (seen from outside)" : "a tool command running in the box"} · <i class="kd hw-own"></i>the agent's own time. Hover a segment for its details, click it for its CPU stacks below; ←/→ step through them.` : ""}</span></h3>
+    <div class="sbx-head"><h3>Rollout ${r.id} <span class="mono">· ${fmtS(r.wall)}</span></h3>${lvlChip(r.level)}<span class="small">trial ${esc(r.trial || "?")} · ${many ? `${r.lanes.length} agents, ${r.gs.length} sandboxes` : r.gs.length > 1 ? `${r.gs.length} sandboxes` : `sandbox ${r.g}`} (${esc(S.backend[i] || "?")}) · ${r.nModel} model call${r.nModel === 1 ? "" : "s"} · ${X.hostCmds ? `${nCmd} exec call${nCmd === 1 ? "" : "s"} into the box (commands seen from outside)${T?.nT != null ? `, ${T.nT} of them in the agent run` : ""}` : `${nCmd ?? 0} command${nCmd === 1 ? "" : "s"} inside the box${T?.nT != null ? `, ${T.nT} of them tool commands the agent ran` : ""}`}${r.nFail ? `, <b class="fl">${r.nFail} exit ≠ 0</b>` : ""}${r.nOpen ? `, ${r.nOpen} with no end` : ""} · starts ${fmtS(r.t0)} into the run${ro.join?.[r.k] === "time" ? " · joined to its trial by time" : ""}${S.clk[i] === "dur" ? ` · <b>positions inside are approximate</b> (durations only)` : ""}</span></div>
+    ${sbxSplit(r, T)}${many ? sbxAgents(r) : ""}
+    <h3 class="sbx-h">${many ? "The agents, one lane each" : "The agent run on one lane"} <span class="small">${T ? `the axis is seconds into the rollout: <i class="kd" style="background:var(--k-model)"></i>waiting on the model · <i class="kd" style="background:var(--k-cmd)"></i>${T.host ? "an exec call into the box (seen from outside)" : "a tool command running in the box"} · <i class="kd hw-own"></i>the agent's own time. Hover a segment for its details, click it for its CPU stacks below; ←/→ step through them.` : ""}</span></h3>
     ${T ? `<div class="sbx-zoom"><span class="seg"><button data-tz="agent" aria-pressed="${SBV.tz === "agent"}">Agent run</button><button data-tz="all" aria-pressed="${SBV.tz === "all"}">Whole rollout</button></span></div>` : ""}
     <div class="trkwrap" id="sbt"></div>
     ${T ? `<div class="legend sbx-leg"><span><i style="background:var(--k-model)"></i>model call (T3 = turn 3)</span><span><i style="background:var(--k-cmd)"></i>tool command</span><span><i style="background:var(--fail)"></i>exit code ≠ 0</span>${T.items.some((i) => i.kind === "cmd" && i.t1r != null && (i.t1 > i.t1r + 1e-6 || i.tail != null)) ? `<span><i style="background:var(--k-cmd);opacity:.3"></i>end known to one poller tick (bash alone)</span>` : ""}<span><i class="hw-own"></i>agent's own time</span><span>a run of the same command under one label: <b class="mono">echo ×5</b></span></div>` : ""}
@@ -451,7 +476,7 @@ function sbxRollout(el) {
     <div id="sbturns"></div>
     <div id="sbwd" class="sbx-sec"><h3 class="sbx-h">Processes and host calls <span class="small">the whole rollout, phase by phase: the host's calls into the sandbox, every command and process inside, with CPU and exit codes. The axis is seconds into the rollout.</span></h3>
     ${sbxHostSummary()}
-    <div class="sbx-zoom"><span class="seg"><button data-z="all" aria-pressed="${!SBV.range}">Whole rollout</button>${X.ext.get(r.g)?.agent ? `<button data-z="agent">Agent run</button>` : ""}</span><span class="small">${SBV.range ? `showing +${fmtS(SBV.range[0] - r.base)} → +${fmtS(SBV.range[1] - r.base)} · ` : ""}drag across the time track to zoom in, double-click it to reset · click a row for its details and CPU stacks, its ▸ to fold</span></div>
+    <div class="sbx-zoom"><span class="seg"><button data-z="all" aria-pressed="${!SBV.range}">Whole rollout</button>${r.ext.agent ? `<button data-z="agent">Agent run</button>` : ""}</span><span class="small">${SBV.range ? `showing +${fmtS(SBV.range[0] - r.base)} → +${fmtS(SBV.range[1] - r.base)} · ` : ""}drag across the time track to zoom in, double-click it to reset · click a row for its details and CPU stacks, its ▸ to fold</span></div>
     <div class="wfwrap" id="sbw"></div>
     <div class="legend sbx-leg" id="sbw-leg"></div></div></div>`;
   $(".sbx-back", el).onclick = () => { if (pos >= 0) SBV.page = Math.floor(pos / SB_PAGE); sbxShow("all", false); };   // back to the page that holds this rollout
@@ -459,8 +484,9 @@ function sbxRollout(el) {
   $(".sbx-prev", el).onclick = () => go(pos - 1);
   $(".sbx-next", el).onclick = () => go(pos + 1);
   $(".sbx-tl", el).onclick = () => { TOOLS.pin = { tq: r.base, t0: r.t0, t1: r.end, ro: r.id }; const pad = Math.max(2, (r.end - r.base) * 0.3); setView(r.base - pad, r.end + pad, true); $("#tlcard").scrollIntoView({ block: "start" }); };
-  $$(".sbx-zoom button[data-z]", el).forEach((b) => (b.onclick = () => { const e = X.ext.get(r.g)?.agent; SBV.range = b.dataset.z === "agent" && e ? [e[0] - (e[1] - e[0]) * 0.02, e[1] + (e[1] - e[0]) * 0.02] : null; sbxRollout(el); }));
+  $$(".sbx-zoom button[data-z]", el).forEach((b) => (b.onclick = () => { const e = r.ext.agent; SBV.range = b.dataset.z === "agent" && e ? [e[0] - (e[1] - e[0]) * 0.02, e[1] + (e[1] - e[0]) * 0.02] : null; sbxRollout(el); }));
   $$(".sbx-zoom button[data-tz]", el).forEach((b) => (b.onclick = () => { SBV.tz = b.dataset.tz; $$(".sbx-zoom button[data-tz]", el).forEach((x) => x.setAttribute("aria-pressed", String(x === b))); sbxTrack(); }));
+  $$(".sbx-agents tr[data-ln]", el).forEach((tr) => (tr.onclick = () => { sbLane(+tr.dataset.ln); $$(".sbx-agents tr", el).forEach((x) => x.classList.toggle("cur", x === tr)); sbxTrack(); sbxDetail(); sbxTurns(); }));
   tipify(el);
   sbFitLabels(el);
   sbxTrack();
@@ -486,7 +512,7 @@ const SB_GAP = { wait: ["waiting for a start slot", "wait", "asked for a sandbox
   alive: ["still running at the end", "running", "the sandbox was still up when the capture ended, with no call running"], gap: ["between phases", "gap", "no sandbox call running"] };
 const SB_SHORT = { start: "start", setup: "install", agent: "agent", after: "after model", download: "download", grade: "verifier", teardown: "stop" };
 function sbPhaseSegs(r, T) {
-  const S = R.sbx.S, ext = R.sbx.ext.get(r.g) || {}, a = r.t0, b = r.t1, sw = S.start_wait[r.i] || 0, iv = [];
+  const S = R.sbx.S, ext = r.ext, a = r.t0, b = r.t1, sw = S.start_wait[r.i] || 0, iv = [];
   if (sw > 0.0005 && S.t_ask[r.i] != null) iv.push([S.t_ask[r.i], S.t_ask[r.i] + sw, "wait"]);
   if (T) iv.push([T.w0, T.w1, "agent"]);
   for (const p of SB_PH) if (ext[p] && !(p === "agent" && T)) iv.push([ext[p][0], ext[p][1], p]);
@@ -521,6 +547,14 @@ function sbxSplit(r, T) {
   }
   return h + `</div>`;
 }
+// one row per agent: where its agent run went (each agent on its own clock: the parts add up to its run)
+function sbxAgents(r) {
+  const h = (T) => (k) => (T ? fmtS(T.tot[k] ?? 0) : "–");
+  return `<table class="sbx-agents small"><thead><tr><th>agent</th><th>sandbox</th><th>agent run</th><th>model calls</th><th>${R.sbx.hostCmds ? "exec calls" : "tool commands"}</th><th>own time</th><th>calls / commands</th></tr></thead><tbody>${r.lanes.map((l) => {
+    const T = sbTrack(l), f = h(T);
+    return `<tr data-ln="${l.ln}"${l.ln === SBV.lane ? ' class="cur"' : ""}><td><b>${esc(l.name)}</b></td><td class="mono">${l.gs.join(", ")}</td><td class="mono">${f("win")}</td><td class="mono">${f("model")}</td><td class="mono">${T?.tot.tools != null ? f("tools") : "–"}</td><td class="mono">${f("own")}</td><td class="mono">${l.nModel} / ${T?.nT ?? "–"}${T?.nFail ? ` <b class="fl">${T.nFail} exit ≠ 0</b>` : ""}</td></tr>`;
+  }).join("")}</tbody></table>`;
+}
 // the agent's own time by part: "start-up 9.84 s, between calls 139 ms, wrap-up 1.19 s"
 const sbOwnParts = (t) => [["start-up", t.startup], ["between calls", t.between], ["wrap-up", t.wrapup], ["no end recorded", t.noend]].filter(([k, v]) => k === "between calls" || v > 0.0005).map(([k, v]) => `${k} ${fmtS(v)}`).join(", ");
 // "35.0 s rollout = 12.1 s start + 11.0 s agent install + ...", then the agent run's three parts
@@ -545,66 +579,77 @@ function sbTrackLabel(it) {
 }
 function sbxTrack() {
   const box = $("#sbt"); if (!box) return;
-  const r = SBV.cur, T = SBV.track, ext = R.sbx.ext.get(r.g) || {};
-  if (!T) { box.innerHTML = `<p class="small" style="padding:8px">No agent run recorded for this rollout: no host call in the agent phase, no command inside that holds the agent, and no model call.</p>`; return; }
-  const W = Math.max(300, box.clientWidth || 860), L = 10, RW = W - 10, axisH = 22, ly = axisH + 2, lh = 40, by = ly + lh + 4, bl = 15, H = by + 2 * bl + 8;
-  const all = SBV.tz === "all", pad = (T.w1 - T.w0) * 0.015, [va, vb] = all ? [Math.min(r.base, T.w0), Math.max(r.end, T.w1)] : [T.w0 - pad, T.w1 + pad];
+  const r = SBV.cur, many = !!r.lanes, lanes = many ? r.lanes.map((l) => [l, sbTrack(l)]) : [[r, SBV.track]], Ts = lanes.map((x) => x[1]).filter(Boolean);
+  if (!Ts.length) { box.innerHTML = `<p class="small" style="padding:8px">No agent run recorded for this rollout: no host call in the agent phase, no command inside that holds the agent, and no model call.</p>`; return; }
+  const w0 = arrMin(Ts.map((T) => T.w0)), w1 = arrMax(Ts.map((T) => T.w1));
+  // one lane per agent (named on the left), else the agent run on one lane with a label band under it
+  const W = Math.max(300, box.clientWidth || 860), L = many ? 104 : 10, RW = W - 10, axisH = 22, lh = many ? 30 : 40, gap = many ? 6 : 0, ly0 = axisH + 2;
+  const by = ly0 + lanes.length * (lh + gap) - gap + 4, bl = 15, H = many ? by + 4 : by + 2 * bl + 8;
+  const all = SBV.tz === "all", pad = (w1 - w0) * 0.015, [va, vb] = all ? [Math.min(r.base, w0), Math.max(r.end, w1)] : [w0 - pad, w1 + pad];
   const x = (t) => L + ((t - va) / (vb - va)) * (RW - L);
-  const out = [`<svg class="wf trk" width="${W}" height="${H}" xmlns="${SVGNS}" tabindex="0" role="img" aria-label="the agent run, turn by turn">`];
+  const out = [`<svg class="wf trk" width="${W}" height="${H}" xmlns="${SVGNS}" tabindex="0" role="img" aria-label="${many ? "each agent's run, turn by turn" : "the agent run, turn by turn"}">`];
   const text = (x0, y, s, cls = "", extra = "") => out.push(`<text x="${f1(x0)}" y="${f1(y)}" class="${cls}" ${extra}>${esc(s)}</text>`);
   const step = niceStep(vb - va, RW - L);
   for (let t = Math.ceil((va - r.base) / step) * step; t <= vb - r.base + 1e-9; t += step) {
-    const xx = x(r.base + t); out.push(`<line x1="${f1(xx)}" x2="${f1(xx)}" y1="${axisH - 6}" y2="${ly + lh}" class="grid"/>`);
+    const xx = x(r.base + t); out.push(`<line x1="${f1(xx)}" x2="${f1(xx)}" y1="${axisH - 6}" y2="${by - 4}" class="grid"/>`);
     if (xx > L + 16 && xx < RW - 16) text(xx, axisH - 9, (t >= 0 ? "+" : "−") + fmtAxis(Math.abs(t) < 1e-9 ? 0 : Math.abs(t), step), "mu m s11", 'text-anchor="middle"');
   }
-  out.push(`<defs><clipPath id="trkclip"><rect x="${L}" y="0" width="${f1(RW - L)}" height="${H}"/></clipPath></defs><rect x="${L}" y="${ly}" width="${f1(RW - L)}" height="${lh}" rx="3" class="tlane"/><g clip-path="url(#trkclip)">`);
-  // the whole rollout: the other phases, muted, at their places
-  if (all) for (const p of SB_PH) {
-    const e = ext[p]; if (!e || p === "agent") continue;
-    const a = x(e[0]), w = x(e[1]) - a; if (w <= 0) continue;
-    out.push(`<g data-ph="${p}" data-tip="${esc(`${SB_PH_LABEL[p]}: ${fmtS(e[1] - e[0])} (+${fmtS(e[0] - r.base)} → +${fmtS(e[1] - r.base)})`)}"><rect x="${f1(a)}" y="${ly + 6}" width="${f1(Math.max(1, w))}" height="${lh - 12}" rx="2" style="fill:var(--ph-${p})" opacity=".75"/>`);
-    if (w > twS(SB_PH_LABEL[p], 11) + 8) text(a + 4, ly + lh / 2 + 4, clipT(`${SB_PH_LABEL[p]} ${fmtS(e[1] - e[0])}`, w - 8, 11, false), "s11 phl");
+  out.push(`<defs><clipPath id="trkclip"><rect x="${L}" y="0" width="${f1(RW - L)}" height="${H}"/></clipPath></defs>`);
+  const geo = [], sel = sbTrackSel(), inBar = new Set();
+  lanes.forEach(([lr, T], n) => {
+    const ly = ly0 + n * (lh + gap), ext = lr.ext;
+    if (many) text(L - 8, ly + lh / 2 + 4, clipT(lr.name, L - 14, 11.5, false), `s115 b${n === SBV.lane ? "" : " mu"}`, 'text-anchor="end"');
+    out.push(`<rect x="${L}" y="${ly}" width="${f1(RW - L)}" height="${lh}" rx="3" class="tlane"/><g clip-path="url(#trkclip)">`);
+    // the whole rollout: the other phases, muted, at their places
+    if (all) for (const p of SB_PH) {
+      const e = ext[p]; if (!e || p === "agent") continue;
+      const a = x(e[0]), w = x(e[1]) - a; if (w <= 0) continue;
+      out.push(`<g data-ph="${p}" data-tip="${esc(`${SB_PH_LABEL[p]}: ${fmtS(e[1] - e[0])} (+${fmtS(e[0] - r.base)} → +${fmtS(e[1] - r.base)})`)}"><rect x="${f1(a)}" y="${ly + 6}" width="${f1(Math.max(1, w))}" height="${lh - 12}" rx="2" style="fill:var(--ph-${p})" opacity=".75"/>`);
+      if (w > twS(SB_PH_LABEL[p], 11) + 8) text(a + 4, ly + lh / 2 + 4, clipT(`${SB_PH_LABEL[p]} ${fmtS(e[1] - e[0])}`, w - 8, 11, false), "s11 phl");
+      out.push(`</g>`);
+    }
+    if (!T) { out.push(`</g>`); text(L + 6, ly + lh / 2 + 4, "no agent run recorded", "mu s11"); return; }
+    // own time under everything, then commands, then model calls on top; every segment at least 3 px wide
+    const order = [...T.own, ...T.items.filter((i) => i.kind === "cmd"), ...T.items.filter((i) => i.kind === "model")];
+    for (const it of order) {
+      if (many) it.ln = n;
+      const a = x(it.t0), b = x(it.t1), w = Math.max(it.kind === "own" ? 1 : 3, b - a), k = sbTk(it);
+      const fill = k === "own" ? "url(#sbh-own)" : k === "model" ? "var(--k-model)" : k === "fail" ? "var(--fail)" : it.noEnd ? "url(#sbg-open)" : "var(--k-cmd)";
+      // a command whose end is known to one poller tick: solid to its last sighting, pale with a dashed midline over the
+      // uncertain end (the part counted, and any of the tick past the next model call)
+      const unc = it.kind === "cmd" && it.t1r != null && (it.t1 > it.t1r + 1e-6 || it.tail != null), ws = unc ? Math.max(3, x(it.t1r) - a) : w;
+      out.push(`<g class="ts ts-${k}${sel === it ? " sel" : ""}" data-i="${it.i}"><rect x="${f1(a)}" y="${ly + 3}" width="${f1(ws)}" height="${lh - 6}" rx="2" style="fill:${fill}"/>`);
+      if (unc) { const e = x(Math.max(it.t1, it.tail ?? it.t1)), c = k === "fail" ? "var(--fail)" : "var(--k-cmd)"; if (e > a + ws + 0.5) out.push(`<rect x="${f1(a + ws)}" y="${ly + 3}" width="${f1(e - a - ws)}" height="${lh - 6}" style="fill:${c}" opacity=".3"/><line x1="${f1(a + ws)}" x2="${f1(e)}" y1="${ly + lh / 2}" y2="${ly + lh / 2}" style="stroke:${c}" stroke-dasharray="3 2"/>`); }
+      const lbl = sbTrackLabel(it).find((s) => s && (k === "own" ? twS(s, 11.5) : twM(s, 11)) + 8 <= w);
+      if (lbl) { inBar.add(it); text(a + 4, ly + lh / 2 + 4, lbl, k === "own" ? "s115 own b" : "m s11 onbar b"); }
+      if (sel === it) out.push(`<rect x="${f1(a - 1.5)}" y="${ly + 1}" width="${f1(w + 3)}" height="${lh - 2}" rx="3" class="tsel"/>`);
+      out.push(`</g>`);
+      geo.push([a, a + w, it, ly]);
+    }
     out.push(`</g>`);
-  }
-  // own time under everything, then commands, then model calls on top; every segment at least 3 px wide
-  const geo = [], sel = sbTrackSel();
-  const order = [...T.own, ...T.items.filter((i) => i.kind === "cmd"), ...T.items.filter((i) => i.kind === "model")];
-  const inBar = new Set();
-  for (const it of order) {
-    const a = x(it.t0), b = x(it.t1), w = Math.max(it.kind === "own" ? 1 : 3, b - a), k = sbTk(it);
-    const fill = k === "own" ? "url(#sbh-own)" : k === "model" ? "var(--k-model)" : k === "fail" ? "var(--fail)" : it.noEnd ? "url(#sbg-open)" : "var(--k-cmd)";
-    // a command whose end is known to one poller tick: solid to its last sighting, pale with a dashed midline over the
-    // uncertain end (the part counted, and any of the tick past the next model call)
-    const unc = it.kind === "cmd" && it.t1r != null && (it.t1 > it.t1r + 1e-6 || it.tail != null), ws = unc ? Math.max(3, x(it.t1r) - a) : w;
-    out.push(`<g class="ts ts-${k}${sel === it ? " sel" : ""}" data-i="${it.i}"><rect x="${f1(a)}" y="${ly + 3}" width="${f1(ws)}" height="${lh - 6}" rx="2" style="fill:${fill}"/>`);
-    if (unc) { const e = x(Math.max(it.t1, it.tail ?? it.t1)), c = k === "fail" ? "var(--fail)" : "var(--k-cmd)"; if (e > a + ws + 0.5) out.push(`<rect x="${f1(a + ws)}" y="${ly + 3}" width="${f1(e - a - ws)}" height="${lh - 6}" style="fill:${c}" opacity=".3"/><line x1="${f1(a + ws)}" x2="${f1(e)}" y1="${ly + lh / 2}" y2="${ly + lh / 2}" style="stroke:${c}" stroke-dasharray="3 2"/>`); }
-    const lbl = sbTrackLabel(it).find((s) => s && (k === "own" ? twS(s, 11.5) : twM(s, 11)) + 8 <= w);
-    if (lbl) { inBar.add(it); text(a + 4, ly + lh / 2 + 4, lbl, k === "own" ? "s115 own b" : "m s11 onbar b"); }
-    if (sel === it) out.push(`<rect x="${f1(a - 1.5)}" y="${ly + 1}" width="${f1(w + 3)}" height="${lh - 2}" rx="3" class="tsel"/>`);
-    out.push(`</g>`);
-    geo.push([a, a + w, it]);
-  }
-  out.push(`</g>`);
+    if (all) for (const t of [T.w0, T.w1]) out.push(`<line x1="${f1(x(t))}" x2="${f1(x(t))}" y1="${ly - 3}" y2="${ly + lh + 3}" class="wedge"/>`);
+  });
   // the label band: what a segment too narrow for its own label was (a run of the same command folded into one label)
-  const lines = [[], []], cand = [];
-  for (const it of T.items) {
-    if (inBar.has(it)) continue;
-    const xc = (x(it.t0) + Math.max(x(it.t1), x(it.t0) + 3)) / 2, prev = cand[cand.length - 1];
-    if (prev && it.kind === "cmd" && prev.kind === "cmd" && prev.name === it.name && xc - prev.xc < 14) { prev.n++; prev.fail ||= it.fail; continue; }
-    cand.push({ kind: it.kind, name: it.kind === "cmd" ? it.name : `T${it.n}`, xc, n: 1, fail: it.fail, i: it.i });
+  if (!many) {
+    const T = lanes[0][1], ly = ly0, lines = [[], []], cand = [];
+    for (const it of T.items) {
+      if (inBar.has(it)) continue;
+      const xc = (x(it.t0) + Math.max(x(it.t1), x(it.t0) + 3)) / 2, prev = cand[cand.length - 1];
+      if (prev && it.kind === "cmd" && prev.kind === "cmd" && prev.name === it.name && xc - prev.xc < 14) { prev.n++; prev.fail ||= it.fail; continue; }
+      cand.push({ kind: it.kind, name: it.kind === "cmd" ? it.name : `T${it.n}`, xc, n: 1, fail: it.fail, i: it.i });
+    }
+    for (const c of cand) {
+      const s = c.n > 1 ? `${c.name} ×${c.n}` : c.name, tw = twM(s, 10.5), x0 = clamp(c.xc - tw / 2, L, RW - tw);
+      const ln = lines.findIndex((li) => li.every(([p, q]) => x0 > q + 6 || x0 + tw < p - 6)); if (ln < 0) continue;
+      lines[ln].push([x0, x0 + tw]);
+      const y = by + ln * bl + 10;
+      out.push(`<line x1="${f1(c.xc)}" x2="${f1(c.xc)}" y1="${ly + lh - 2}" y2="${y - 9}" class="tick"/>`);
+      text(x0, y, s, `m s105 ${c.kind === "model" ? "tm" : c.fail ? "fl" : "tc"}`, `data-i="${c.i}"`);
+    }
   }
-  for (const c of cand) {
-    const s = c.n > 1 ? `${c.name} ×${c.n}` : c.name, tw = twM(s, 10.5), x0 = clamp(c.xc - tw / 2, L, RW - tw);
-    const ln = lines.findIndex((li) => li.every(([p, q]) => x0 > q + 6 || x0 + tw < p - 6)); if (ln < 0) continue;
-    lines[ln].push([x0, x0 + tw]);
-    const y = by + ln * bl + 10;
-    out.push(`<line x1="${f1(c.xc)}" x2="${f1(c.xc)}" y1="${ly + lh - 2}" y2="${y - 9}" class="tick"/>`);
-    text(x0, y, s, `m s105 ${c.kind === "model" ? "tm" : c.fail ? "fl" : "tc"}`, `data-i="${c.i}"`);
-  }
-  if (all) for (const t of [T.w0, T.w1]) out.push(`<line x1="${f1(x(t))}" x2="${f1(x(t))}" y1="${ly - 3}" y2="${ly + lh + 3}" class="wedge"/>`);
   out.push(`</svg>`);
   box.innerHTML = out.join("");
-  SBV.tgeo = { geo, ly, lh, x };
+  SBV.tgeo = { geo, lh, x };
   sbxWireTrack(box);
 }
 // the track item behind the selection (a command's row, a model call, a stretch of own time)
@@ -628,9 +673,9 @@ function sbxWireTrack(box) {
   // the item under the pointer: a labelled one, else the narrowest segment within 3 px (a 2 ms command beside a long gap)
   const hit = (e) => {
     const lab = e.target.closest?.("text[data-i]"); if (lab) return T.seq[+lab.dataset.i];
-    const px = pxOf(e), py = pyOf(e); if (py < G.ly - 4 || py > G.ly + G.lh + 4) return null;
+    const px = pxOf(e), py = pyOf(e);
     let best = null, bw = Infinity;
-    for (const [a, b, it] of G.geo) { const pad = it.kind === "own" ? 0 : 3; if (px >= a - pad && px <= b + pad) { const w = (it.kind === "own" ? 1e6 : 0) + (b - a); if (w < bw) { bw = w; best = it; } } }
+    for (const [a, b, it, ly] of G.geo) { if (py < ly - 4 || py > ly + G.lh + 4) continue; const pad = it.kind === "own" ? 0 : 3; if (px >= a - pad && px <= b + pad) { const w = (it.kind === "own" ? 1e6 : 0) + (b - a); if (w < bw) { bw = w; best = it; } } }
     return best;
   };
   svg.onpointermove = (e) => { const it = hit(e); if (it) showTip(e, sbTrackTip(it)); else { const p = e.target.closest?.("[data-tip]"); if (p) showTip(e, esc(p.getAttribute("data-tip"))); else hideTip(); } };
@@ -646,6 +691,7 @@ function sbxWireTrack(box) {
 // select a track item: a command selects its row (the waterfall and the detail panel follow), a model call or a stretch
 // of own time gets a row of its own for the detail panel
 function sbxPick(it) {
+  sbLane(it.ln);
   if (it.kind === "cmd") {
     // a host exec is its own row, or one of a row of short host calls
     const row = it.host ? SBV.allRows.find((x) => (x.kind === "host" && x.sel.j === it.j) || (x.kind === "ticks" && x.ticks.includes(it.j))) : SBV.allRows.find((x) => x.kind === "cmd" && x.sel.c === it.c);
@@ -662,7 +708,7 @@ const twM = (s, px) => s.length * px * 0.61, twS = (s, px) => s.length * px * 0.
 const clipT = (s, w, px, mono) => { const n = Math.floor(w / (px * (mono ? 0.61 : 0.56))); return s.length <= n ? s : n <= 1 ? "" : s.slice(0, n - 1) + "…"; };
 function sbxWaterfall() {
   const box = $("#sbw"); if (!box) return;
-  const r = SBV.cur, X = R.sbx, S = X.S, ext = X.ext.get(r.g) || {}, T = R.tl?.T;
+  const r = SBV.cur, X = R.sbx, S = X.S, ext = r.ext, T = R.tl?.T;
   let vis = sbFlat(SBV.rows); const cut = vis.length > 400 ? vis.length - 400 : 0; if (cut) vis = vis.slice(0, 400);
   // a narrow window (a phone) keeps the bars on screen: a shorter label column, and no CPU or status column
   const narrow = box.clientWidth < 640, W = narrow ? Math.max(320, box.clientWidth) : Math.max(860, box.clientWidth), LBL = narrow ? 116 : 300, DUR = narrow ? 56 : 72, CPU = narrow ? 0 : 64, ST = narrow ? 0 : 74;
@@ -729,9 +775,9 @@ function sbBar(out, row, y, rh, x, xc, RW, r) {
   const lab = (t0, t1, s, cls = "") => { const tw = twM(s, 10.5), b = x(t1), a = x(t0); if (b + 4 + tw < RW) out.push(`<text x="${f1(b + 4)}" y="${y + rh / 2 + 4}" class="mu m s105 ${cls}">${esc(s)}</text>`); else if (a - 4 - tw > SBV.geo.X0) out.push(`<text x="${f1(a - 4)}" y="${y + rh / 2 + 4}" class="mu m s105 ${cls}" text-anchor="end">${esc(s)}</text>`); };
   const S = R.sbx.S, T = R.tl?.T;
   if (row.kind === "life") {
-    const ext = R.sbx.ext.get(r.g) || {};
+    const ext = R.sbx.ext.get(row.g) || {}, i = R.sbx.row.get(row.g);
     for (const p of SB_PH) if (ext[p]) bar(ext[p][0], ext[p][1], `var(--ph-${p})`);
-    const sw = S.start_wait[r.i]; if (sw > 0.01) bar(S.t_ask[r.i], S.t_ask[r.i] + sw, "url(#sbh-wait)");
+    const sw = S.start_wait[i]; if (sw > 0.01) bar(S.t_ask[i], S.t_ask[i] + sw, "url(#sbh-wait)");
     return;
   }
   if (row.kind === "phase") { bar(row.t0, row.t1, `var(--ph-${row.ph})`, 'opacity=".9"'); lab(row.t0, row.t1, fmtS(row.dur)); return; }
@@ -789,12 +835,12 @@ function sbxWireWaterfall(box) {
     const row = byId.get(+g.dataset.r);
     if (!row.sel) return;
     if (pxOf(e) < 8 + row.vd * 14 + 8 && row.children.length) { row.open = !row.open; sbxWaterfall(); return; }
-    SBV.sel = row; SBV.fpath = null; sbxWaterfall(); sbxDetail(); sbxTrack(); sbxTurns();
+    SBV.sel = row; SBV.fpath = null; sbLane(row.ln); sbxWaterfall(); sbxDetail(); sbxTrack(); sbxTurns();
   };
   // a row has the focus: Enter selects it, ←/→ fold and unfold it
   svg.onkeydown = (e) => {
     const g = e.target.closest?.("g.wr"), row = g && byId.get(+g.dataset.r); if (!row) return;
-    if (e.key === "Enter") { SBV.sel = row; SBV.fpath = null; sbxWaterfall(); sbxDetail(); sbxTrack(); sbxTurns(); }
+    if (e.key === "Enter") { SBV.sel = row; SBV.fpath = null; sbLane(row.ln); sbxWaterfall(); sbxDetail(); sbxTrack(); sbxTurns(); }
     else if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && row.children.length && row.open !== (e.key === "ArrowRight")) { row.open = e.key === "ArrowRight"; sbxWaterfall(); }
     else return;
     e.preventDefault(); $(`#sbw g.wr[data-r="${row.id}"]`)?.focus();
@@ -825,7 +871,7 @@ function sbServerPids(g) {
 }
 function sbxDetail() {
   const el = $("#sbd"); if (!el) return;
-  const X = R.sbx, S = X.S, C = X.C, P = X.P, r = SBV.cur, i = r.i, row = SBV.sel, s = row?.sel;
+  const X = R.sbx, S = X.S, C = X.C, P = X.P, r = SBV.cur, row = SBV.sel, s = row?.sel, g = row?.g ?? sbView().g, i = X.row.get(g);
   if (!s) { el.innerHTML = ""; return; }
   const rel = (t) => (t == null ? "–" : `+${fmtS(t - r.base)}`);
   let title = row.label, kv = [], q = { type: s.type }, scope = "", wallOf = null;
@@ -848,7 +894,7 @@ function sbxDetail() {
     scope = "samples taken while this call ran";
   } else if (s.type === "span") {
     q.a = s.a; q.b = s.b; title = `phase: ${row.label}`;
-    kv = [["from", rel(s.a)], ["to", rel(s.b)], ["first call asked → last done", fmtS(s.b - s.a)], ["its seconds of the rollout", `${fmtS(row.dur)} (${pct(row.dur / Math.max(1e-9, r.wall))}) <span class="small">each instant of the rollout counted once, to one phase</span>`], ["host calls", (X.calls.get(r.g) || []).filter((j) => R.tl.A(j).phase === row.ph).length]];
+    kv = [["from", rel(s.a)], ["to", rel(s.b)], ["first call asked → last done", fmtS(s.b - s.a)], ["its seconds of the rollout", `${fmtS(row.dur)} (${pct(row.dur / Math.max(1e-9, r.wall))}) <span class="small">each instant of the rollout counted once, to one phase</span>`], ["host calls", (X.calls.get(g) || []).filter((j) => R.tl.A(j).phase === row.ph).length]];
     scope = "samples taken during this phase";
   } else if (s.type === "ticks") {
     q.type = "span"; q.a = row.t0; q.b = row.t1; const { T } = R.tl;
@@ -872,8 +918,8 @@ function sbxDetail() {
     kv = [["calls", d.length], ["in flight, total", fmtS(d.reduce((a, b) => a + b, 0))], ["p50 / longest", `${fmtS(quant(d, 0.5))} / ${fmtS(arrMax(d))}`], ["first / last", `${rel(g[0])} / ${rel(g[g.length - 1])}`]];
     scope = "samples taken between the first and the last model call";
   } else {
-    q.type = "all"; title = `sandbox ${r.g}`;
-    kv = [["backend", esc(S.backend[i] || "?")], ["capture level", `${esc(S.level[i])}${S.why[i] ? ` (${esc(S.why[i])})` : ""}`], ["clock", sbClock(i)], ["asked → ready", fmtS(S.ready_s[i])], ["cold start", S.cold[i] ? "yes (first start of this image)" : "no"], R.sbx.hostCmds ? ["exec calls / exit ≠ 0", `${r.nCmd} / ${r.nFail ? `<b class="fl">${r.nFail}</b>` : 0} <span class="kvn">seen from outside the box</span>`] : ["commands / exit ≠ 0", `${S.n_cmd[i] ?? "–"} / ${S.n_cmd_failed[i] ? `<b class="fl">${S.n_cmd_failed[i]}</b>` : 0}`], ["processes", S.n_proc[i] ?? "–"]];
+    q.type = "all"; title = `sandbox ${g}${sbView().name ? ` · ${sbView().name}` : ""}`;
+    kv = [["backend", esc(S.backend[i] || "?")], ["capture level", `${esc(S.level[i])}${S.why[i] ? ` (${esc(S.why[i])})` : ""}`], ["clock", sbClock(i)], ["asked → ready", fmtS(S.ready_s[i])], ["cold start", S.cold[i] ? "yes (first start of this image)" : "no"], R.sbx.hostCmds ? ["exec calls / exit ≠ 0", (() => { const hs = R.sbx.hostCmds(g), nf = hs.filter((j) => sbHostFail(j)).length; return `${hs.length} / ${nf ? `<b class="fl">${nf}</b>` : 0} <span class="kvn">seen from outside the box</span>`; })()] : ["commands / exit ≠ 0", `${S.n_cmd[i] ?? "–"} / ${S.n_cmd_failed[i] ? `<b class="fl">${S.n_cmd_failed[i]}</b>` : 0}`], ["processes", S.n_proc[i] ?? "–"]];
     scope = "every sample of this sandbox";
   }
   const stk = S.stk?.[i];
@@ -884,11 +930,11 @@ function sbxDetail() {
   el.dataset.k = row.kind;
   el.innerHTML = `<div class="sbx-dh"><h3>${esc(title)}</h3>${row.fail ? `<span class="chip fl">exit ${row.rc ?? "failed"}</span>` : ""}${row.t0 != null && row.t1 != null ? `<span class="small"><span class="mono">${rel(row.tq ?? row.t0)} → ${rel(row.t1)}</span> into the rollout</span>` : ""}</div>
     <div class="sbx-dgrid"><dl class="kv"><dt class="kvn" style="grid-column:1/-1">times: seconds into the rollout</dt>${kv.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl><div>${fl}</div></div>`;
-  if (stk && S.stk_n[i]) sbxFlame(q, scope, wallOf);
+  if (stk && S.stk_n[i]) sbxFlame(q, scope, wallOf, g);
 }
-function sbxFlame(q, scope, wallOf) {
+function sbxFlame(q, scope, wallOf, g = SBV.cur.g) {
   const box = $("#sbflame"); if (!box) return;
-  const X = R.sbx, K = X.K, P = X.P, S = X.S, r = SBV.cur, g = r.g, i = r.i, rate = S.stk_rate[i] || 20, srv = sbServerPids(g);
+  const X = R.sbx, K = X.K, P = X.P, S = X.S, i = X.row.get(g), rate = S.stk_rate[i] || 20, srv = sbServerPids(g);
   const C = X.C, run = C ? (X.all.get(g) || []).find((c) => C.run[c]) : null, agentPkg = run != null ? C.name[run].replace(/[-_.]/g, "").toLowerCase() : null;
   const names = new Map(); if (P) for (let p = 0; p < P.sb.length; p++) if (P.sb[p] === g) names.set(P.pid[p], `${P.comm[p] || "?"} ${P.pid[p]}${P.agent[p] ? " (the agent)" : srv.has(P.pid[p]) ? " (the box's exec server)" : ""}`);
   let srvN = 0; const stacks = new Map(); let tot = 0;
@@ -904,7 +950,7 @@ function sbxFlame(q, scope, wallOf) {
   const skip = (S.stk_skip?.[i] || S.stk_miss?.[i]) && ((q.type === "cmd" && run != null && q.set.has(run)) || (q.type === "proc" && P && [...Array(P.sb.length).keys()].some((p) => P.sb[p] === g && P.agent[p] && P.pid[p] === q.pid)));
   const skipNote = skip ? `<div class="small sbx-cov">${S.stk_skip?.[i] ? `The agent process (<b>${esc(S.stk_skip[i])}</b>) is not a Python process: py-spy samples Python processes only, so` : "The agent process was not sampled, so"} ${q.type === "proc" ? "it has no stacks" : "only the Python tools it ran appear here"}.</div>` : "";
   const tog = srvN ? `<label class="small sbx-tog"><input type="checkbox" ${SBV.showSrv ? "checked" : ""}> show the box's exec server (${fmtI(srvN)} samples, mostly waiting for the agent)</label>` : "";
-  if (!tot) { box.innerHTML = `<div class="small"><b>CPU stacks</b>: no py-spy sample of ${scope}${srvN && !SBV.showSrv ? " outside the exec server" : ""}. A Python process is sampled once it has run about 1 s; shell tools have no Python stacks.</div>${skipNote}${tog}`; sbxWireTog(box, q, scope, wallOf); return; }
+  if (!tot) { box.innerHTML = `<div class="small"><b>CPU stacks</b>: no py-spy sample of ${scope}${srvN && !SBV.showSrv ? " outside the exec server" : ""}. A Python process is sampled once it has run about 1 s; shell tools have no Python stacks.</div>${skipNote}${tog}`; sbxWireTog(box, q, scope, wallOf, g); return; }
   const root = { name: "all", v: 0, kids: new Map() };
   for (const [k, n] of stacks) { let nd = root; root.v += n; for (const f of k.split("\u0001")) { if (!nd.kids.has(f)) nd.kids.set(f, { name: f, v: 0, kids: new Map(), d: nd === root ? "proc" : null }); nd = nd.kids.get(f); nd.v += n; } }
   let path = SBV.fpath && SBV.fpath[0] === root ? SBV.fpath : [root];
@@ -936,11 +982,11 @@ function sbxFlame(q, scope, wallOf) {
     <svg class="sbfl" width="${W}" height="${(deepest + 1) * fh + 2}">${out.join("")}</svg>
     <table class="ttab sbx-self"><thead><tr><th>Where the samples end (self time), top ${top.length}</th><th class="n">time</th><th class="n">share</th></tr></thead><tbody>${top.map(([f, v]) => { const w = sbFrameKind(f, agentPkg) === "wait"; return `<tr><td class="mono" title="${esc(f)}">${esc(f)}${w ? ' <span class="small">· waiting</span>' : ""}</td><td class="n">${fmtS(v / rate)}</td><td class="n nowrap"><i class="meter" style="width:${Math.round((v / cur.v) * 44)}px;${w ? "background:var(--muted)" : ""}"></i> ${pct(v / cur.v, 1)}</td></tr>`; }).join("")}</tbody></table>
     <div class="legend sbx-leg"><b>Frames</b><span><i style="background:var(--f-proc)"></i>process</span><span><i style="background:var(--f-agent)"></i>agent code</span><span><i style="background:var(--f-import)"></i>importing</span><span><i style="background:var(--f-lib)"></i>library</span><span><i style="background:var(--f-std)"></i>stdlib</span><span><i class="hw-f"></i>waiting (blocked or idle)</span></div>`;
-  $$(".crumbs a", box).forEach((a) => (a.onclick = () => { SBV.fpath = path.slice(0, +a.dataset.k + 1); sbxFlame(q, scope, wallOf); }));
-  $$("g.fr", box).forEach((gEl, k) => (gEl.onclick = () => { const n = nodes[k]; if (n === cur) { if (path.length > 1) SBV.fpath = path.slice(0, -1); } else { const p = []; const find = (x, acc) => { if (x === n) { p.push(...acc, x); return true; } for (const c of x.kids.values()) if (find(c, [...acc, x])) return true; return false; }; find(cur, []); SBV.fpath = [...path.slice(0, -1), ...p]; } sbxFlame(q, scope, wallOf); }));
-  sbxWireTog(box, q, scope, wallOf);
+  $$(".crumbs a", box).forEach((a) => (a.onclick = () => { SBV.fpath = path.slice(0, +a.dataset.k + 1); sbxFlame(q, scope, wallOf, g); }));
+  $$("g.fr", box).forEach((gEl, k) => (gEl.onclick = () => { const n = nodes[k]; if (n === cur) { if (path.length > 1) SBV.fpath = path.slice(0, -1); } else { const p = []; const find = (x, acc) => { if (x === n) { p.push(...acc, x); return true; } for (const c of x.kids.values()) if (find(c, [...acc, x])) return true; return false; }; find(cur, []); SBV.fpath = [...path.slice(0, -1), ...p]; } sbxFlame(q, scope, wallOf, g); }));
+  sbxWireTog(box, q, scope, wallOf, g);
 }
-function sbxWireTog(box, q, scope, wallOf) { const t = $(".sbx-tog input", box); if (t) t.onchange = () => { SBV.showSrv = t.checked; SBV.fpath = null; sbxFlame(q, scope, wallOf); }; }
+function sbxWireTog(box, q, scope, wallOf, g) { const t = $(".sbx-tog input", box); if (t) t.onchange = () => { SBV.showSrv = t.checked; SBV.fpath = null; sbxFlame(q, scope, wallOf, g); }; }
 
 // ---------------------------------------------------------------- turn by turn: the agent's turns on one time axis
 // A row per turn, each at its real start on the agent run's clock, so the turns step down the axis: the model call, the
@@ -1086,7 +1132,7 @@ function sbxTurnPanel() {
 // host calls folded per phase: how many, how long in all, the longest
 function sbxHostSummary() {
   if (!R.tl) return "";
-  const { T, A } = R.tl, r = SBV.cur, js = R.sbx.calls.get(r.g) || [];
+  const { T, A } = R.tl, r = SBV.cur, js = r.gs.flatMap((g) => R.sbx.calls.get(g) || []);
   const parts = SB_PH.map((p) => { const mine = js.filter((j) => A(j).phase === p); if (!mine.length) return ""; const L = mine.reduce((a, j) => (T.t1[j] - T.t0[j] > T.t1[a] - T.t0[a] ? j : a), mine[0]); const bad = mine.filter((j) => !T.ok[j] || (A(j).rc ?? 0) !== 0).length;
     return `<span><i class="kd" style="background:var(--ph-${p})"></i><b>${SB_PH_LABEL[p]}</b> ${mine.length} host call${mine.length === 1 ? "" : "s"}, ${fmtS(mine.reduce((a, j) => a + T.t1[j] - T.t0[j], 0))} in all, longest <span class="mono">${esc(T.names[T.name[L]])}</span> ${fmtS(T.t1[L] - T.t0[L])}${bad ? `, <b class="fl">${bad} failed</b>` : ""}</span>`; }).filter(Boolean);
   return parts.length ? `<div class="small sbx-hosts">${parts.join("")}</div>` : "";
@@ -1143,7 +1189,7 @@ function drawSandboxLane(ctx, X, r, v0, v1, clipL, w) {
   // a rollout shown from its sandbox view: its phases and its agent loop as a strip along the bottom of the lane
   const pr = TOOLS.pin?.ro != null ? Sx.byRo.get(TOOLS.pin.ro) : null, tk = pr ? sbTrack(pr) : null;
   if (tk) {
-    const y = base - 11, ext = Sx.ext.get(pr.g) || {}, bar = (a, b, f, mw = 1) => { ctx.fillStyle = f; ctx.fillRect(X(a), y, Math.max(mw, X(b) - X(a)), 10); };
+    const y = base - 11, ext = pr.ext, bar = (a, b, f, mw = 1) => { ctx.fillStyle = f; ctx.fillRect(X(a), y, Math.max(mw, X(b) - X(a)), 10); };
     ctx.fillStyle = cssv("--panel"); ctx.fillRect(X(pr.base), y - 2, X(pr.end) - X(pr.base), 14);
     for (const p of SB_PH) if (p !== "agent" && ext[p]) bar(ext[p][0], ext[p][1], cssv(`--ph-${p}`));
     for (const o of tk.own) bar(o.t0, o.t1, hatch(ctx, cssv("--k-own")));
@@ -1160,7 +1206,7 @@ function sandboxLaneTip(card, t) {
   const pr = TOOLS.pin?.ro != null ? R.sbx.byRo.get(TOOLS.pin.ro) : null, tk = pr && pr.base <= t && t <= pr.end ? sbTrack(pr) : null;
   let pin = "";
   if (tk) {
-    const it = tk.items.find((x) => x.t0 <= t && t <= x.t1) || tk.own.find((x) => x.t0 <= t && t <= x.t1), ext = R.sbx.ext.get(pr.g) || {}, ph = SB_PH.find((p) => ext[p] && ext[p][0] <= t && t <= ext[p][1]);
+    const it = tk.items.find((x) => x.t0 <= t && t <= x.t1) || tk.own.find((x) => x.t0 <= t && t <= x.t1), ext = pr.ext, ph = SB_PH.find((p) => ext[p] && ext[p][0] <= t && t <= ext[p][1]);
     const what = !it ? (ph ? SB_PH_LABEL[ph] : "between phases") : it.kind === "model" ? `model call, turn ${it.n} (${fmtS(it.t1 - it.t0)})` : it.kind === "cmd" ? `tool command ${esc(it.name)} (${fmtS(it.t1 - it.t0)})` : `${OWN_LBL[it.sub]} (${fmtS(it.t1 - it.t0)})`;
     pin = `<br><b>Rollout ${pr.id}</b> <span class="muted">(the strip along the bottom)</span>: ${what}`;
   }

@@ -53,6 +53,7 @@ import contextvars
 import functools
 import hashlib
 import importlib.util
+import inspect
 import itertools
 import json
 import os
@@ -454,10 +455,10 @@ class Box:
     """One sandbox (one environment object)."""
 
     __slots__ = ("sb", "trial", "role", "phase", "t_ask", "t_up", "t_ready", "t_down0", "n_exec", "in_state", "in_bytes",
-                 "closed", "kit")  # fmt: skip
+                 "closed", "kit", "sub")  # fmt: skip
 
-    def __init__(self, sb, trial, role):
-        self.sb, self.trial, self.role = sb, trial, role
+    def __init__(self, sb, trial, role, sub=None):
+        self.sb, self.trial, self.role, self.sub = sb, trial, role, sub  # sub: its agent's index in the rollout
         self.phase = "grade" if role.startswith("verifier") else "setup" if trial else "exec"
         self.t_ask = self.t_up = self.t_ready = self.t_down0 = None
         self.n_exec = self.in_bytes = 0
@@ -631,7 +632,8 @@ def adopt(env):
 def _write(name, tq, t0, t1, ok, attrs, box):
     ctx = auto._ctx()
     ro = ctx[0] if ctx[0] is not None else box.trial
-    _rec("tool", name=name, tq=tq, t0=t0, t1=t1, ok=bool(ok), ro=ro, g=ctx[1], turn=ctx[2], sub=ctx[3], a=attrs)
+    sub = box.sub if box.sub is not None else ctx[3]  # a sandbox of one agent: its calls are that agent's, from any task
+    _rec("tool", name=name, tq=tq, t0=t0, t1=t1, ok=bool(ok), ro=ro, g=ctx[1], turn=ctx[2], sub=sub, a=attrs)
 
 
 def _call_attrs(box, phase, rc, ms, err):
@@ -663,7 +665,7 @@ async def _timed(box, name, phase, orig, a, kw, tq=None):
     ok, rc, err = False, None, None
     try:
         out = await orig(*a, **kw)
-        rc = getattr(out, "return_code", None)
+        rc = _rc(out)
         ok = rc is None or rc == 0
         return out
     except BaseException as e:
@@ -950,7 +952,17 @@ def _cmd_program(cmd):
     return program(cmd)
 
 
-def _direct_of(create=False):
+def _rc(out):
+    """A command result's exit code, by the names Harbor (`return_code`), huggingface_hub (`exit_code`) and
+    subprocess (`returncode`) give it; None for anything else."""
+    for k in ("return_code", "exit_code", "returncode"):
+        rc = getattr(out, k, None)
+        if isinstance(rc, int):
+            return rc
+    return None
+
+
+def _direct_of(create=False, agent=DIRECT_AGENT):
     """The direct trial of the rollout running here, or None; with `create`, a new one when there is none or (no TRL
     rollout id: a context that runs one rollout after another) when every sandbox of the last one is gone."""
     ro = T.rollout_of.get()
@@ -968,7 +980,7 @@ def _direct_of(create=False):
         else:
             _direct.set(d)
     _STATE.counts["trials"] += 1
-    _rec("trial", trial=th, task=None, agent=DIRECT_AGENT, installed=False, keys=[d["cap"]], ro=ro, t=t)
+    _rec("trial", trial=th, task=None, agent=agent, installed=False, keys=[d["cap"]], ro=ro, t=t)
     _rec("tev", ev="environment-start", t=t, ro=th)
     return d
 
@@ -980,7 +992,7 @@ def _direct_call(box, name, fn, a, kw, phase=None):
     tok = _hub_ms.set([None])
     try:
         out = fn(*a, **kw)
-        rc, ms = getattr(out, "exit_code", None), getattr(out, "duration_ms", None)
+        rc, ms = _rc(out), getattr(out, "duration_ms", None)
         ok = rc is None or rc == 0
         return out
     except BaseException as e:
@@ -1009,7 +1021,7 @@ def _patch_hub_direct(mod):
                 return create0(owner, *a, **kw)
             try:
                 d = _direct_of(create=True)
-                box = Box(next(_SB), d["trial"], "env")
+                box = Box(next(_SB), d["trial"], "env", T.sub_index() if T.actor_of.get() is not None else None)
                 box.phase, box.t_ask = "agent" if d["agent"] else "setup", time.time()
             except Exception:
                 _err()
@@ -1025,7 +1037,7 @@ def _patch_hub_direct(mod):
                 try:
                     _STATE.counts["sandboxes"] += 1
                     _rec("sbx0", sb=box.sb, trial=box.trial, role="env", backend="hf-sandbox", image=h8(sbx.image if sbx is not None else None),
-                         t=box.t_ask)  # fmt: skip
+                         sub=box.sub, t=box.t_ask)  # fmt: skip
                     if sbx is None:
                         _sbx_done(box, False, err)
                     else:
@@ -1072,6 +1084,127 @@ def _patch_hub_direct(mod):
             return _direct_call(box, _name, _orig, (self, *a), kw)
 
         _replace(mod.SandboxFiles, meth, functools.update_wrapper(call, orig))
+
+
+# ---------------------------------------------------------------------------------- sandboxes tracked by the user
+# `track(box)`: a sandbox that rollout code drives itself, of any kind (a Podman or Docker container through its CLI, a
+# local process box, a client of a remote service). Its `start`, `exec`, `stop` and Harbor's file methods, sync or
+# async, are wrapped on the instance, and it joins its rollout's direct trial (agent `direct`) exactly as an HF Sandbox
+# driven directly does: the same `trial`, `sbx0`/`sbx` and `tool` records and the same phases. No in-box kit: each
+# command already is a host call.
+TRACK_AGENT = "direct"
+_in_track: contextvars.ContextVar = contextvars.ContextVar("agprof_sbx_in_track", default=None)  # the box a call runs in
+
+
+def track(box, backend=None, image=None, actor=None):
+    """Profile a sandbox your rollout code drives itself, and return it. `box` is any object with Harbor's
+    environment method names: `start()`, `exec(command, ...)`, `stop()`, and optionally `upload_file`, `upload_dir`,
+    `download_file`, `download_dir`; each may be sync or async, and any it lacks is skipped. Call it inside the
+    rollout (a custom `generate_one`, or code it runs), before `start`. `backend` (`"podman"`) and `image` describe the
+    sandbox (the image is hashed); `actor` puts it on the lane of one agent of a team (see `actor`), by default the
+    agent `actor` names around this call, if any. With no capture active it returns `box` untouched."""
+    st = _STATE
+    if st is None or not _active() or getattr(box, "__dict__", {}).get("_agprof_box") is not None:
+        return box
+    try:
+        tok = T.actor_of.set(str(actor)[: T.TASK_NAME_MAX]) if actor is not None else None
+        try:
+            sub = T.sub_index() if T.actor_of.get() is not None else None
+        finally:
+            if tok is not None:
+                T.actor_of.reset(tok)
+        d = _direct_of(create=True, agent=TRACK_AGENT)
+        b = Box(next(_SB), d["trial"], "env", sub)
+        b.phase = "agent" if d["agent"] else "setup"
+        for meth in SANDBOX_ENV_METHODS:
+            orig = getattr(box, meth, None)
+            if callable(orig):
+                wrap = _wrap_tracked_async if inspect.iscoroutinefunction(orig) else _wrap_tracked
+                setattr(box, meth, functools.update_wrapper(wrap(b, meth, orig), orig))
+        box.__dict__["_agprof_box"] = b
+        d["boxes"].append(b)
+        st.counts["sandboxes"] += 1
+        _rec("sbx0", sb=b.sb, trial=b.trial, role="env", backend=_label(backend, 40) if backend else None, image=h8(image), sub=sub, t=time.time())
+    except Exception:
+        _err()
+    return box
+
+
+def _tracked_begin(box, meth, a, kw):
+    """A call into a tracked sandbox starts: its record's name and phase."""
+    if meth == "start":
+        box.t_ask = time.time()
+        return "start", "start"
+    if meth == "stop":
+        box.t_down0 = time.time()
+        return "stop", "teardown"
+    if box.phase == "setup" and T.turn_reqs.get():  # the rollout has made a model call: the agent runs
+        box.phase = "agent"
+    if meth != "exec":
+        return meth, box.phase
+    box.n_exec += 1
+    return "exec " + _cmd_program(a[0] if a else kw.get("command", "")), box.phase
+
+
+def _tracked_end(box, meth, ok, err):
+    if meth == "start" and ok:
+        box.t_up = time.time()
+    elif meth == "stop" or meth == "start":  # a failed start ends the sandbox too
+        _sbx_done(box, ok, err)
+
+
+def _wrap_tracked(box, meth, orig):
+    def call(*a, **kw):
+        if not _active() or _in_track.get() is box:  # a call the sandbox makes into itself is part of the outer one
+            return orig(*a, **kw)
+        name, phase, ok, err = meth, box.phase, False, None
+        try:
+            name, phase = _tracked_begin(box, meth, a, kw)
+        except Exception:
+            _err()
+        tok = _in_track.set(box)
+        try:
+            out = _direct_call(box, name, orig, a, kw, phase=phase)
+            ok = True
+            return out
+        except BaseException as e:
+            err = type(e).__name__
+            raise
+        finally:
+            _in_track.reset(tok)
+            try:
+                _tracked_end(box, meth, ok, err)
+            except Exception:
+                _err()
+
+    return call
+
+
+def _wrap_tracked_async(box, meth, orig):
+    async def call(*a, **kw):
+        if not _active() or _in_track.get() is box:
+            return await orig(*a, **kw)
+        name, phase, ok, err = meth, box.phase, False, None
+        try:
+            name, phase = _tracked_begin(box, meth, a, kw)
+        except Exception:
+            _err()
+        tok = _in_track.set(box)
+        try:
+            out = await _timed(box, name, phase, orig, a, kw)
+            ok = True
+            return out
+        except BaseException as e:
+            err = type(e).__name__
+            raise
+        finally:
+            _in_track.reset(tok)
+            try:
+                _tracked_end(box, meth, ok, err)
+            except Exception:
+                _err()
+
+    return call
 
 
 def _bearer(headers):
@@ -1143,7 +1276,7 @@ def _preq(cap, t0, resp, status):
         usage = _usage(resp) if resp is not None and status == 200 else {}
         _STATE.counts["preq"] += 1
         _rec("preq", cap=cap, t0=t0, t1=time.time(), p=usage.get("prompt_tokens", usage.get("input_tokens")),
-             c=usage.get("completion_tokens", usage.get("output_tokens")), st=status, ro=T.rollout_of.get())  # fmt: skip
+             c=usage.get("completion_tokens", usage.get("output_tokens")), st=status, ro=T.rollout_of.get(), sub=T.sub_index())  # fmt: skip
     except Exception:
         _err()
 

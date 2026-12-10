@@ -41,7 +41,9 @@ LEVEL_WHY = {"no kit": "in-box kit not installed"}
 # Backends whose sandbox runs on another machine, so its clock is not the host's. Any other backend (Apptainer,
 # Podman, Docker, a local box) shares the host kernel's clock unless its pull brackets say otherwise.
 REMOTE_BACKENDS = ("hf-sandbox", "e2b", "daytona", "modal", "runloop", "gke", "islo", "tensorlake")
-DIRECT = "hf-direct"  # the agent of a trial whose harness drives HF Sandboxes itself (capture/sandbox.py DIRECT_AGENT)
+# the agents of a trial whose rollout drives its sandboxes itself: HF Sandboxes (capture/sandbox.py DIRECT_AGENT), or
+# any sandbox given to `track` (TRACK_AGENT)
+DIRECT = ("hf-direct", "direct")
 SLACK_S = 0.002  # a same-clock sandbox's brackets may miss 0 by this much (the stamps are rounded)
 WRAPPERS = ("cd", "export", "set", "timeout", "env")  # a command named by one of these is named by its longest child
 POLL_S = 0.6  # the poller sees a process up to one tick (0.5 s) after it started
@@ -227,6 +229,11 @@ class Model:
         for p in self.preqs:
             th = self.keys.get(p.get("cap"))
             (self.calls[th] if th else self.orphan_calls).append(p)
+        # a direct trial with no model call of its own samples through TRL's rollout loop: its model calls are its
+        # rollout's requests (already that rollout's, so they are not added to it again)
+        reqs = {r["id"]: r for r in files[0][1] if r["k"] == "req"}
+        ro_reqs = {r["id"]: [reqs[i] for i in r.get("reqs") or () if i in reqs] for r in files[0][1] if r["k"] == "rollout"}
+        self.own_calls = {th: ro_reqs.get(tr.get("ro"), []) for th, tr in self.trials.items() if tr.get("agent") in DIRECT and not self.calls.get(th)}
         # a harness that drives HF Sandboxes itself (agent `hf-direct`, capture/sandbox.py): the calls that start
         # during its OpenEnv session's `verify` are the verifier's; with no verification event, the calls after the
         # trial's last model call are only known to come after it (`after`), not whose they are
@@ -235,13 +242,13 @@ class Model:
             for t, ev in sorted(evs):
                 self.ev0.setdefault(th, {}).setdefault(ev, t)
         for th, tr in self.trials.items():
-            if tr.get("agent") != DIRECT:
+            if tr.get("agent") not in DIRECT:
                 continue
             ev = self.ev0.get(th, {})
             vs, ve = ev.get("verification-start"), ev.get("verification-end", float("inf"))
-            if vs is None and not self.calls.get(th):
+            if vs is None and not self.model_calls(th):
                 continue
-            last = max((p["t1"] for p in self.calls.get(th, ())), default=None)
+            last = max((p["t1"] for p in self.model_calls(th)), default=None)
             for g in self.by_trial.get(th, ()):
                 for r in self.rows[g]:
                     a = r.get("a") or {}
@@ -249,6 +256,9 @@ class Model:
                         a["phase"] = "grade"
                     elif vs is None and a.get("phase") == "agent" and r["t0"] >= last:
                         a["phase"] = "after"
+
+    def model_calls(self, th):
+        return self.calls.get(th) or self.own_calls.get(th) or []
 
     def trial_span(self, th):
         ts = [t for t, _ in self.tevs.get(th, ())]
@@ -785,7 +795,7 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
             continue
         for p in sorted(calls, key=lambda p: p["t0"]):
             rid = f"sbx{len(req_done)}"
-            req_done[rid] = {"k": "req", "id": rid, "t0": p["t0"], "t1": p["t1"], "p": p.get("p"), "c": p.get("c"), "st": p.get("st"), "sub": 0}
+            req_done[rid] = {"k": "req", "id": rid, "t0": p["t0"], "t1": p["t1"], "p": p.get("p"), "c": p.get("c"), "st": p.get("st"), "sub": p.get("sub") or 0}
             extra_reqs[ro].append(rid)
     out_rollout = []
     for r in rollout:
@@ -820,7 +830,7 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
     out_rollout += m.limits
 
     # sandboxes table
-    cols = {k: [] for k in ("sb", "ro", "trial", "role", "backend", "image", "t_ask", "t_up", "t_ready", "t_down0", "t_down1",
+    cols = {k: [] for k in ("sb", "ro", "sub", "trial", "role", "backend", "image", "t_ask", "t_up", "t_ready", "t_down0", "t_down1",
                             "ok", "err", "n_exec", "start_wait", "ask_up", "ask_box", "box_healthy", "up_setup", "setup_agent",
                             "ready_s", "ready_at", "cold", "phase_s", "clk", "clk_lo", "clk_hi", "clk_n", "level", "why",
                             "alive_at_end", "n_cmd", "n_cmd_failed", "n_proc", "n_pull", "t_last_pull")}  # fmt: skip
@@ -854,6 +864,7 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
         img = b.get("image")
         cols["sb"].append(g)
         cols["ro"].append(trial_ro.get(b.get("trial"), -1))
+        cols["sub"].append(b.get("sub"))  # its agent's index in the rollout (rollouts.json `names`), null when none
         cols["trial"].append(b.get("trial"))
         cols["role"].append(b.get("role"))
         cols["backend"].append(b.get("backend"))
@@ -983,11 +994,11 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
     split = {}
     for th, gs in m.by_trial.items():
         boxes = [ins[g] for g in gs]
-        if (m.trials.get(th) or {}).get("agent") == DIRECT:
+        if (m.trials.get(th) or {}).get("agent") in DIRECT:
             # the agent runs on the host: its run is its first model call to its end (OpenEnv's `wait_for_completion`
             # returning, else verification starting, else its last model call), and its tool calls are the
             # agent-phase host calls that start in it
-            calls, ev = m.calls.get(th, ()), m.ev0.get(th, {})
+            calls, ev = m.model_calls(th), m.ev0.get(th, {})
             if not calls:
                 continue
             w0 = min(p["t0"] for p in calls)

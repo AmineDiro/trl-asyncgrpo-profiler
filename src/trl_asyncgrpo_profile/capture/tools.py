@@ -32,6 +32,9 @@ subs: contextvars.ContextVar = contextvars.ContextVar("agprof_subs", default=Non
 # Names of those tasks, when the user gave them one: {index: name}. asyncio's own API is the whole interface
 # (`create_task(coro, name="agent 1")`, `task.set_name(...)`); a default name (`Task-12`) counts as no name.
 sub_names: contextvars.ContextVar = contextvars.ContextVar("agprof_sub_names", default=None)
+# The agent the code running here acts for, inside `actor(name)`: its records go to that agent's index of the rollout,
+# whichever task or worker thread makes them (an agent whose turns span several tasks, or whose tools run in threads).
+actor_of: contextvars.ContextVar = contextvars.ContextVar("agprof_actor", default=None)
 # True while the task is inside a generation request (set by the loop hook on generate_one_turn)
 in_turn: contextvars.ContextVar = contextvars.ContextVar("agprof_in_turn", default=False)
 # The innermost manual tool_span entered in this context. Automatic capture skips what an open span already covers.
@@ -45,10 +48,18 @@ cover: contextvars.ContextVar = contextvars.ContextVar("agprof_cover", default=N
 
 
 def sub_index():
-    """Index of the current task among the tasks of its rollout that made a record; None outside a rollout or a task."""
+    """Index of the current task among the tasks of its rollout that made a record (inside `actor(name)`: of that
+    agent, in any task or thread); None outside a rollout or a task."""
     seen = subs.get()
     if seen is None:
         return None
+    name = actor_of.get()
+    if name is not None:
+        i = seen.get(("actor", name))
+        if i is None:
+            i = seen.setdefault(("actor", name), len(seen))
+            _note_name(name, i, sub_names.get(), rollout_of.get())
+        return i
     try:
         import asyncio
 
@@ -81,9 +92,12 @@ def user_task_name(task):
 def note_task_name(task, i, names, ro):
     """Write the task's name once per (rollout, task index), and again only if it changes (`set_name` called after the
     task's first record)."""
+    _note_name(user_task_name(task), i, names, ro)
+
+
+def _note_name(name, i, names, ro):
     if names is None or _LOG is None:
         return
-    name = user_task_name(task)
     if name is not None and names.get(i) != name:
         names[i] = name
         try:
@@ -130,6 +144,23 @@ def manual_open() -> bool:
             return True
         sp = sp.parent
     return False
+
+
+@contextlib.contextmanager
+def actor(name):
+    """Name the agent the code inside acts for, in a rollout that runs several (a team of agents). Its model calls,
+    tool calls and sandboxes (`track`) go to that agent's lane of the rollout, in whichever task or worker thread
+    they run, and the lane is named `name`. Without it, each asyncio task of a rollout is a lane of its own. Works in
+    sync and async code; with no capture active it does nothing.
+
+        with actor(agent.name):
+            await run_turns(agent)
+    """
+    tok = actor_of.set(str(name)[:TASK_NAME_MAX])
+    try:
+        yield
+    finally:
+        actor_of.reset(tok)
 
 
 def _activate(log):
