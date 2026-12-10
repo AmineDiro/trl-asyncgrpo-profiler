@@ -123,7 +123,7 @@ function tmTeam(el) {
   h += `<h4 class="th">Rounds <span class="small">who held each barrier, what that agent did in the round, and in the tail (after the second-slowest agent was done)</span></h4><div class="sbx-scroll"><table class="ttab tm-rounds"><thead><tr><th>Round</th><th class="n">length</th><th>held by</th><th class="n">tail</th><th>its round, by state</th><th>its tail, by state</th>${t.agents.map((a) => `<th class="n">${esc(a.name)} done at</th>`).join("")}</tr></thead><tbody>${t.rounds.map((r, i) =>
     `<tr><td class="mono">${r.r + 1}</td><td class="n mono">${fmtS(r.t1 - r.t0)}</td><td>${esc(crit[i])}${r.open ? ' <span class="faint">(still running at the end)</span>' : ""}</td><td class="n mono">${fmtS(r.wait_tail)}</td><td style="min-width:180px">${tmBar(tmParts(r.split), tmSum(r.split), "thin")}</td><td style="min-width:140px">${tmBar(tmParts(r.tail), tmSum(r.tail), "thin")}</td>${t.agents.map((a) => { const p = r.per[a.sub]; return `<td class="n mono${a.sub === r.crit ? " fl" : ""}">${p ? "+" + fmtS(p[1] - r.t0) : "–"}</td>`; }).join("")}</tr>`).join("")}</tbody></table></div>`;
   // agents
-  h += `<h4 class="th">Agents <span class="small">each agent's time in the team, by state (the parts add up to the team's wall)</span></h4><div class="sbx-scroll"><table class="ttab tm-ag"><thead><tr><th>Agent</th><th style="min-width:340px">by state</th><th class="n">model calls</th><th class="n">model</th><th class="n">bash</th><th class="n">board</th><th class="n">exec start</th><th class="n">waiting</th><th class="n">other</th></tr></thead><tbody>${t.agents.map((a) => {
+  h += `<h4 class="th">Agents <span class="small">each agent's time in the team, by state (the parts add up to the team's wall)</span></h4><div class="sbx-scroll"><table class="ttab tm-ag"><thead><tr><th>Agent</th><th style="min-width:340px">by state</th><th class="n">model calls</th><th class="n">model</th><th class="n">bash</th><th class="n">board</th><th class="n">exec start</th><th class="n">waiting</th><th class="n">unattributed</th></tr></thead><tbody>${t.agents.map((a) => {
     const s = a.split, bd = ["board", "board_lock", "board_io", "board_poll"].reduce((x, k) => x + (s[k] || 0), 0);
     return `<tr><td><b>${esc(a.name)}</b></td><td>${tmBar(tmParts(s), tmSum(s), "thin")}</td><td class="n mono">${a.n_model}</td><td class="n mono">${fmtS(s.model || 0)}</td><td class="n mono">${fmtS(s.bash || 0)}</td><td class="n mono">${fmtS(bd)}</td><td class="n mono">${fmtS(s.exec_start || 0)}</td><td class="n mono">${fmtS(s.team_wait || 0)}</td><td class="n mono">${fmtS(s.other || 0)}</td></tr>`;
   }).join("")}</tbody></table></div>`;
@@ -302,14 +302,15 @@ function tmIcicle(paths, H = 15) {
       const w = (c.n / root.n) * W;
       if (w < 0.8) { cx += w; continue; }
       depth = Math.max(depth, d + 1);
-      const name = c.f.split(" (")[0], lbl = w > 40 ? name.slice(0, Math.floor(w / 6.2)) : "";
-      out.push(`<g data-tip="${esc(`${c.f} · ${fmtI(c.n)} samples, ${pct(c.n / root.n, 1)}`)}"><rect x="${f1(cx)}" y="${d * H}" width="${f1(Math.max(0.5, w - 0.4))}" height="${H - 1}" fill="${col(c.f)}"/>${lbl ? `<text x="${f1(cx + 3)}" y="${d * H + H - 4}" class="s10">${esc(lbl)}</text>` : ""}</g>`);
+      const name = c.f.split(" (")[0], lbl = w > 25;
+      // positions in percent of the width, so the labels keep their size at any width
+      out.push(`<g data-tip="${esc(`${c.f} · ${fmtI(c.n)} samples, ${pct(c.n / root.n, 1)}`)}"><rect x="${(cx / 10).toFixed(2)}%" y="${d * H}" width="${(Math.max(0.5, w - 0.3) / 10).toFixed(2)}%" height="${H - 1}" fill="${col(c.f)}"/>${lbl ? `<svg x="${(cx / 10).toFixed(2)}%" y="${d * H}" width="${(w / 10).toFixed(2)}%" height="${H}"><text x="3" y="${H - 4}" class="s10">${esc(name)}</text></svg>` : ""}</g>`);
       if (d < 40) walk(c, cx, d + 1);
       cx += w;
     }
   };
   walk(root, 0, 0);
-  return `<svg class="tm-ice" viewBox="0 0 ${W} ${depth * H}" preserveAspectRatio="none" style="height:${depth * H}px">${out.join("")}</svg>`;
+  return `<svg class="tm-ice" width="100%" height="${depth * H}">${out.join("")}</svg>`;
 }
 // the rollout worker's stacks of one thread class in [a, b], as an icicle of its running samples
 function tmStackTable(cls, a, b, title) {
