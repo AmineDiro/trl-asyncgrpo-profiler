@@ -347,6 +347,7 @@ class PySpy:
             by_role = {r: pid for pid, r in self.procs.roles.items()}
             targets = {lane: by_role.get(lane) for lane in self.LANES}
             targets.update(sorted((r, pid) for r, pid in by_role.items() if r.startswith("rollout_w")))  # capture/workers.py
+            targets.update(sorted((r, pid) for r, pid in by_role.items() if r.startswith("trainer_r")))  # every rank
             # one API server (vLLM's default without data parallelism) runs in the `vllm serve` process itself: there is
             # no VLLM::APIServer_0 child, so the launcher is the API server
             if targets["vllm_api_0"] is None and not any(r.startswith("vllm_api_") for r in by_role):

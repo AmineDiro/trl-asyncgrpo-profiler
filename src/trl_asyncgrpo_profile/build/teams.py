@@ -18,6 +18,7 @@ Every agent's time in its team is cut in time order into one state per instant:
   with other work, a thread-pool queue.
 """
 
+import bisect
 import collections
 import os
 import re
@@ -73,6 +74,7 @@ def build_teams(raw, rollout, done, T0, END, ts, proc_series):
 
     seg = {c: [] for c in ("team", "sub", "t0", "t1", "kind", "ref")}
     calls = {c: [] for c in ("team", "sub", "t0", "t1", "p", "c", "st")}
+    hold_split, hold_to = collections.Counter(), [0.0]  # what the agents that held the barriers did in their rounds
     toks = {c: [] for c in ("team", "sub", "tq", "t0", "t1")}
     execs = {c: [] for c in ("team", "sub", "t0", "t1", "kind", "name", "rc", "ok", "sh", "rt_err", "board", "infl", "txt", "to")}
     cmds = {c: [] for c in ("cmd", "head", "tail", "n_out")}  # AGPROF_SANDBOX_ARGS=1: each exec's command and output
@@ -90,7 +92,6 @@ def build_teams(raw, rollout, done, T0, END, ts, proc_series):
     ex_t0 = [a for a, _ in all_execs]
     ex_t1 = sorted(b for _, b in all_execs)
 
-    import bisect
 
     def in_flight(t):
         return bisect.bisect_right(ex_t0, t) - bisect.bisect_right(ex_t1, t)
@@ -249,6 +250,8 @@ def build_teams(raw, rollout, done, T0, END, ts, proc_series):
                     o = min(a1, rd["t1"]) - max(a0, rd["t0"])
                     if o > 0:
                         crit_split[k_] += o
+                        if k_ not in ("model", "tokenize", "tok_queue", "team_wait") and _ is not None and execs["to"][_]:
+                            hold_to[0] += o
                     o = min(a1, rd["t1"]) - max(a0, rd["second"])
                     if o > 0:
                         tail_split[k_] += o
@@ -264,9 +267,11 @@ def build_teams(raw, rollout, done, T0, END, ts, proc_series):
         # the team's wall along its critical path: before the first round, each round as its slowest agent spent it,
         # after the last barrier
         path = {"setup": _r(first - t_start, 2), **{k: _r(v, 2) for k, v in crit_split.items() if v}, "after": _r(t_end - last, 2)}
+        hold_split.update(crit_split)
         teams.append({
             "i": team, "ro": ro, "t0": _r(rel(t_start)), "t1": _r(rel(t_end)), "wall": _r(t_end - t_start, 2), "ok": rr.get("ok"),
             "error": tt.get("error"), "err_class": tt.get("err_class"), "grades": tt.get("grades"),
+            "board": os.path.basename(tt.get("board") or "").rstrip("/") or None,
             "rounds_s": _r(last - first, 2), "setup_s": _r(first - t_start, 2), "after_s": _r(t_end - last, 2),
             "agents": agents_out, "path": path, "tail": {k: _r(v, 2) for k, v in tail_split.items()},
             "rounds": [{"r": rd["r"], "t0": _r(rel(rd["t0"])), "t1": _r(rel(rd["t1"])), "crit": rd["crit"], "wait_tail": _r(rd["t1"] - rd["second"], 2),
@@ -321,6 +326,20 @@ def build_teams(raw, rollout, done, T0, END, ts, proc_series):
     http_err = collections.Counter(r.get("err") for r in rollout if r["k"] == "http_err")
     mw = [calls["t1"][i] - calls["t0"][i] for i in range(len(calls["t0"]))]
     rates = [calls["c"][i] / mw[i] for i in range(len(mw)) if calls["c"][i] and mw[i] > 0.05]
+    # decode rate by the model calls in flight at a call's midpoint (this client is the server's only one)
+    ev = sorted([(t, 1) for t in calls["t0"]] + [(t, -1) for t in calls["t1"]])
+    ts_ev, run_n, n_ = [], [], 0
+    for t, d in ev:
+        n_ += d
+        ts_ev.append(t)
+        run_n.append(n_)
+    by_run = collections.defaultdict(list)
+    for i in range(len(mw)):
+        if calls["c"][i] and mw[i] > 0.05:
+            k = run_n[max(0, bisect.bisect_right(ts_ev, (calls["t0"][i] + calls["t1"][i]) / 2) - 1)]
+            by_run["1-3" if k <= 3 else "4-15" if k <= 15 else "16-31" if k <= 31 else "32+"].append(calls["c"][i] / mw[i])
+    cap = max((c for c in calls["c"] if c), default=0)
+    at_cap = [i for i, c in enumerate(calls["c"]) if c and c == cap] if cap >= 1024 else []
     summary = {
         "teams": len(teams), "teams_with_rounds": len(walls), "wall": _q(walls),
         "agent_time": {k: _r(v, 1) for k, v in agent_time.most_common()}, "path_time": {k: _r(v, 1) for k, v in path_time.most_common()},
@@ -330,11 +349,15 @@ def build_teams(raw, rollout, done, T0, END, ts, proc_series):
         "exec_count": dict(collections.Counter(execs["kind"])), "board": bstats,
         "rt_errors": dict(rt_errs), "team_errors": dict(team_errs), "http_errors": dict(http_err),
         "timeouts": timeouts,
+        "decode_by_running": {k: _q(by_run[k]) for k in ("1-3", "4-15", "16-31", "32+") if by_run[k]},
+        "at_cap": {"cap": cap, "n": len(at_cap), "s": _r(sum(mw[i] for i in at_cap), 1), "model_s": _r(sum(mw), 1)},
+        "holder": {k: _r(v, 1) for k, v in hold_split.most_common()}, "holder_timeouts": _r(hold_to[0], 1),
         "barrier_wait": _q([rd["wait_tail"] for t in teams for rd in t["rounds"]]),
     }  # fmt: skip
     summary["findings"] = findings(summary, teams)
     return {"kinds": KINDS, "teams": teams, "seg": seg, "calls": calls, "toks": toks, "execs": execs, "cmds": cmds, "board": board,
-            "summary": summary, "cpu": build_cpu(raw, rollout, T0, ts, proc_series), "stacks": build_stacks(raw, T0)}  # fmt: skip
+            "summary": summary, "cpu": build_cpu(raw, rollout, T0, ts, proc_series), "stacks": build_stacks(raw, T0),
+            "box_spy": build_box_spy(raw, T0)}  # fmt: skip
 
 
 def _pct(a, b):
@@ -360,6 +383,22 @@ def findings(S, teams):
                          f"Over every agent's time: model calls {_pct(at.get('model', 0), tot_a)}%, bash {_pct(at.get('bash', 0), tot_a)}%, "
                          f"board {_pct(sum(at.get(k, 0) for k in ('board', 'board_lock', 'board_io', 'board_poll')), tot_a)}%, "
                          f"podman exec start {_pct(at.get('exec_start', 0), tot_a)}%, tokenize {_pct(at.get('tokenize', 0) + at.get('tok_queue', 0), tot_a)}%."})  # fmt: skip
+    h = S["holder"]
+    if h:
+        tot_h = sum(h.values()) or 1
+        ex = sum(v for k, v in h.items() if k not in ("model", "tokenize", "tok_queue", "team_wait", "other"))
+        out.append({"h": f"The agent the others wait for spends {_pct(h.get('model', 0), tot_h)}% of its round in model calls, {_pct(ex, tot_h)}% in tool execs",
+                    "p": f"Summed over every round's slowest agent: tool execs {ex:.0f} s, of which {S['holder_timeouts']:.0f} s ({_pct(S['holder_timeouts'], tot_h)}% of the rounds) in calls that hit their timeout; "
+                         f"tokenize {_pct(h.get('tokenize', 0) + h.get('tok_queue', 0), tot_h)}%, the rest (agent loop, event loop) {_pct(h.get('other', 0), tot_h)}%."})  # fmt: skip
+    d = S["decode_by_running"]
+    if len(d) > 1:
+        out.append({"h": "Decode rate per call falls with the model calls in flight: " + ", ".join(f"{k}: {v['p50']:.0f} tok/s" for k, v in d.items()),
+                    "p": "p50 of completion tokens over call wall, by how many model calls were in flight at the call's midpoint (n per bucket: "
+                         + ", ".join(f"{k} {v['n']}" for k, v in d.items()) + ")."})  # fmt: skip
+    c = S["at_cap"]
+    if c["n"]:
+        out.append({"h": f"{c['n']} model calls hit the {c['cap']}-token completion cap: {c['s']:.0f} s, {_pct(c['s'], c['model_s'])}% of all model-call time",
+                    "p": "Their completions stop at max_tokens; the agent then works from a cut-off answer."})
     m = S["model"]
     if m["n"]:
         out.append({"h": f"Model calls: {m['n']} calls, p50 {m['p50']:.1f} s, decode {m['tok_s']['p50'] or 0:.0f} tok/s per call (p50)",
@@ -443,6 +482,35 @@ def build_cpu(raw, rollout, T0, ts, proc_series):
         "box_how": dict(hows), "n_boxes": len(boxes), "proc": proc,
         "errors": [r.get("err") for r in recs if r["k"] == "tcpu_err"][:5],
     }
+
+
+def build_box_spy(raw, T0, top=12):
+    """py-spy of the Python processes inside the boxes (`tbspy`): one entry per process, its box, command, the time it
+    was seen and its sampler ended, the samples and its top innermost-last stacks."""
+    recs, d = [], os.path.join(raw, "ext")
+    for f in sorted(os.listdir(d)) if os.path.isdir(d) else ():
+        if f.startswith("teams-") and f.endswith(".jsonl") and not f.startswith("teams-sampler"):
+            recs += [r for r in jl(os.path.join(d, f)) if r["k"] in ("tbspy", "tbspy_end", "tbspy_skip")]
+    ends = {r["pid"]: r for r in recs if r["k"] == "tbspy_end"}
+    out = []
+    for r in recs:
+        if r["k"] != "tbspy":
+            continue
+        cnt = collections.Counter()
+        path = os.path.join(raw, r["file"])
+        for line in open(path, errors="replace") if os.path.exists(path) else ():
+            st, _, n = line.rstrip("\n").rpartition(" ")
+            if st and n.isdigit():
+                cnt[st] += int(n)
+        log = (open(path + ".log", errors="replace").read()[-300:] if os.path.exists(path + ".log") else "").strip()
+        e = ends.get(r["pid"], {})
+        team, _, agent = r["key"].partition("/")
+        out.append({"key": r["key"], "team": team, "agent": agent, "pid": r["pid"], "cmd": r.get("cmd"), "t0": _r(r["t"] - T0, 2),
+                    "t1": _r(e["t"] - T0, 2) if e else None, "rc": e.get("rc"), "n": sum(cnt.values()),
+                    "top": [[k, v] for k, v in cnt.most_common(top)], "why": None if cnt else (log or e.get("why") or "no samples")})  # fmt: skip
+    if not out:
+        return None
+    return {"procs": out, "rate": 50, "skipped": sum(r["k"] == "tbspy_skip" for r in recs)}
 
 
 def build_stacks(raw, T0):

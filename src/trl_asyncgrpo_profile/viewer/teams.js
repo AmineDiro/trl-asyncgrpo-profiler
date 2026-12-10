@@ -70,7 +70,7 @@ function tmAll(el) {
   h += `<h3 class="sbx-h">Teams <span class="small">one row per team, its critical path on one axis; click a row to open it</span></h3><div class="sbx-scroll"><table class="ttab calls tm-list"><thead><tr><th>Rollout</th><th class="axis">critical path</th><th class="n">wall</th><th class="n">setup</th><th class="n">rounds</th><th class="n">after</th><th class="n">barrier tails</th><th class="n">model calls</th><th class="n">board calls</th><th>grades / error</th></tr></thead><tbody>`;
   for (const t of teams.slice().sort((a, b) => b.wall - a.wall)) {
     const tails = t.rounds.reduce((a, r) => a + (r.wait_tail || 0), 0), nm = t.agents.reduce((a, x) => a + x.n_model, 0);
-    h += `<tr data-t="${t.i}"><td class="mono">${t.ro}</td><td class="axis"><div style="width:${(100 * t.wall) / mx}%">${tmBar(tmParts(t.path), t.wall, "thin")}</div></td><td class="n mono">${fmtS(t.wall)}</td><td class="n mono">${fmtS(t.setup_s)}</td><td class="n mono">${fmtS(t.rounds_s)}</td><td class="n mono">${fmtS(t.after_s)}</td><td class="n mono">${fmtS(tails)}</td><td class="n mono">${nm}</td><td class="n mono">${t.n_board}</td><td class="small">${t.error ? `<b class="fl">${esc(t.err_class || t.error)}</b>` : esc((t.grades || []).join(" "))}</td></tr>`;
+    h += `<tr data-t="${t.i}"><td class="mono">${t.ro}</td><td class="axis"><div style="width:${(100 * t.wall) / mx}%">${tmBar(tmParts(t.path), t.wall, "thin")}</div></td><td class="n mono">${fmtS(t.wall)}</td><td class="n mono">${fmtS(t.setup_s)}</td><td class="n mono">${fmtS(t.rounds_s)}</td><td class="n mono">${fmtS(t.after_s)}</td><td class="n mono">${fmtS(tails)}</td><td class="n mono">${nm}</td><td class="n mono">${t.n_board}</td><td class="small">${t.error ? `<b class="fl">${esc(t.err_class || t.error)}</b>` : t.grades?.length ? esc(t.grades.join(" ")) : '<span class="faint">no grades (still running when the capture ended?)</span>'}</td></tr>`;
   }
   h += `</tbody></table></div>`;
   // the board
@@ -210,6 +210,17 @@ function tmHolder(t, r, a, b) {
   const top = Object.entries(parts).sort((x, y) => y[1] - x[1])[0];
   return top ? `${name} (${tmL(top[0])} ${pct(top[1] / Math.max(1e-9, b - a))})` : name;
 }
+// Python processes py-spy sampled inside this agent's box during [a, b] (the teams sampler, from the host)
+function tmBoxProcs(t, agent, a, b) {
+  const P = R.teams.box_spy?.procs || [];
+  return P.filter((p) => p.team === t.board && p.agent === agent && p.t0 <= b && (p.t1 ?? p.t0) >= a);
+}
+function tmBoxProc(p) {
+  const r = R.teams.box_spy.rate, tot = Math.max(1, p.n);
+  return `<h4 class="th">Inside the box: <span class="mono">${esc((p.cmd || "").slice(0, 160))}</span> <span class="small">pid ${p.pid}, ${fmtI(p.n)} samples at ${r} Hz (${fmtS(p.n / r)})</span></h4>`
+    + (p.top.length ? `<table class="ttab calls tm-stk"><thead><tr><th>Stack (innermost last)</th><th class="n">samples</th><th class="n">share</th></tr></thead><tbody>${p.top.map(([k, n]) => `<tr><td class="mono">${esc(k.split(";").slice(-6).join(" → "))}</td><td class="n mono">${fmtI(n)}</td><td class="n mono">${pct(n / tot)}</td></tr>`).join("")}</tbody></table>`
+      : `<p class="small faint">no samples: ${esc(p.why || "")}</p>`);
+}
 function tmTip(i) {
   const D = R.teams, S = D.seg, k = D.kinds[S.kind[i]], t = D.teams[S.team[i]], ag = t.agents.find((a) => a.sub === S.sub[i]);
   const r = k === "team_wait" ? t.rounds.find((x) => x.r === S.ref[i]) : null;
@@ -257,6 +268,8 @@ function tmDetail(i) {
       const C = D.cmds;
       h += row("command", `<pre class="tm-pre">${esc(C.cmd[ci])}</pre>`) + row(`output (${fmtI(C.n_out[ci])} chars)`, `<pre class="tm-pre">${esc(C.head[ci] || "")}${C.tail[ci] ? `\n…\n${esc(C.tail[ci])}` : ""}</pre>`);
     } else h += row("command", '<span class="faint">not recorded (AGPROF_SANDBOX_ARGS=1 records it)</span>');
+    const ag = t.agents.find((x) => x.sub === S.sub[i]);
+    for (const p of tmBoxProcs(t, ag?.name, X.t0[ref] - 0.5, X.t1[ref] + 0.5)) h += tmBoxProc(p);
     const bi = X.board[ref];
     if (bi != null) {
       const B = D.board;
@@ -357,21 +370,31 @@ function tmStacks(el) {
   if (!K || !K.rows) { el.innerHTML = `<p class="small">No stacks of the rollout worker: ${esc(K?.why || "the teams sampler's py-spy did not run")}.</p>`; return; }
   const Rw = K.rows, per = K.threads.map(() => ({ busy: 0, idle: 0 }));
   for (let j = 0; j < Rw.t.length; j++) per[Rw.th[j]][K.idle[Rw.stack[j]] ? "idle" : "busy"] += Rw.n[j];
-  // agprof's own threads go last: they sleep in C (time.sleep), which py-spy shows as their Python frame, so "running"
-  const own = (c) => c.startsWith("agprof-");
-  const order = K.threads.map((c, i) => [c, i]).sort((a, b) => own(a[0]) - own(b[0]) || per[b[1]].busy - per[a[1]].busy);
+  // the kernel's CPU per thread class (the sampler's /proc ticks): a thread in time.sleep or a C wait looks "running" to
+  // py-spy when its innermost Python frame is the loop around the call, so the table sorts by CPU
+  const C = R.teams.cpu, cpuS = (c) => { const v = C?.threads?.[c]; if (!v) return null; let a = 0; for (let j = 0; j < v.length; j++) a += v[j] * ((C.t[j + 1] ?? C.t[j] + 1) - C.t[j]); return a; };
+  const order = K.threads.map((c, i) => [c, i]).sort((a, b) => (cpuS(b[0]) ?? -1) - (cpuS(a[0]) ?? -1) || per[b[1]].busy - per[a[1]].busy);
   if (!TMV.cls || !K.threads.includes(TMV.cls)) TMV.cls = order[0][0];
   const t0 = arrMin(Rw.t), t1 = arrMax(Rw.t) + 1;
-  let h = `<div class="tm"><p class="small">py-spy on the rollout worker over the whole capture (${K.runs} runs at ${K.rate} Hz, every thread, idle ones included${K.failed ? `; ${K.failed} runs gave nothing: ${esc(K.why || "")}` : ""}), cut into 1 s windows per thread class. A sample is "waiting" when its innermost frame is a wait (select, poll, a lock, a queue, sleep).</p>`;
-  h += `<table class="ttab calls tm-cls"><thead><tr><th>Thread class</th><th class="n">running, thread-seconds</th><th class="n">waiting, thread-seconds</th><th class="n">running share</th></tr></thead><tbody>${order.map(([c, i]) => {
+  let h = `<div class="tm"><p class="small">py-spy on the rollout worker over the whole capture (${K.runs} runs at ${K.rate} Hz, every thread, idle ones included${K.failed ? `; ${K.failed} runs gave nothing: ${esc(K.why || "")}` : ""}), cut into 1 s windows per thread class. A sample is "waiting" when its innermost frame is a wait (select, poll, a lock, a queue, sleep); a sleep in C under a Python loop still reads as running, so the last column gives the kernel's CPU time for each class.</p>`;
+  h += `<table class="ttab calls tm-cls"><thead><tr><th>Thread class</th><th class="n">running, thread-seconds</th><th class="n">waiting, thread-seconds</th><th class="n">running share</th><th class="n">CPU (kernel), seconds</th></tr></thead><tbody>${order.map(([c, i]) => {
     const p = per[i], r = K.rate || 1;
-    return `<tr data-c="${esc(c)}"${c === TMV.cls ? ' class="cur"' : ""}><td class="mono">${esc(c)}${own(c) ? ' <span class="faint small">profiler; its sleep counts as running</span>' : ""}</td><td class="n mono">${fmtS(p.busy / r)}</td><td class="n mono">${fmtS(p.idle / r)}</td><td class="n mono">${pct(p.busy / Math.max(1, p.busy + p.idle))}</td></tr>`;
+    return `<tr data-c="${esc(c)}"${c === TMV.cls ? ' class="cur"' : ""}><td class="mono">${esc(c)}</td><td class="n mono">${fmtS(p.busy / r)}</td><td class="n mono">${fmtS(p.idle / r)}</td><td class="n mono">${pct(p.busy / Math.max(1, p.busy + p.idle))}</td><td class="n mono">${cpuS(c) == null ? "–" : fmtS(cpuS(c))}</td></tr>`;
   }).join("")}</tbody></table>`;
   // the chosen class's running samples per 10 s
   const th = K.threads.indexOf(TMV.cls), bins = Math.ceil((t1 - t0) / 10), ts = Array.from({ length: bins }, (_, i) => t0 + i * 10), v = new Array(bins).fill(0);
   for (let j = 0; j < Rw.t.length; j++) if (Rw.th[j] === th && !K.idle[Rw.stack[j]]) v[Math.floor((Rw.t[j] - t0) / 10)] += Rw.n[j] / (K.rate || 1) / 10;
   h += `<h4 class="th">${esc(TMV.cls)}: running, threads busy on average per 10 s</h4>` + tmChart(ts, [{ name: TMV.cls + " running", v }], null, false, 120);
   h += tmStackTable(TMV.cls, t0, t1, `Top stacks of <b>${esc(TMV.cls)}</b> over the capture`, 15);
+  const B = R.teams.box_spy;
+  if (B) {
+    const P = [...B.procs].sort((x, y) => y.n - x.n);
+    h += `<h3 class="sbx-h">Python processes inside the boxes <span class="small">py-spy from the host on each box Python process a 1 s tick saw (${P.length} processes${B.skipped ? `, ${B.skipped} skipped at the cap` : ""}); shorter ones are not seen</span></h3>`
+      + `<table class="ttab calls"><thead><tr><th>Rollout</th><th>Agent</th><th>Command</th><th class="n">seen at</th><th class="n">sampled</th><th>Innermost frame</th></tr></thead><tbody>${P.slice(0, 40).map((p) => {
+        const t = R.teams.teams.find((x) => x.board === p.team), leaf = p.top[0]?.[0].split(";").pop() || p.why || "";
+        return `<tr><td class="mono">${t ? t.ro : "–"}</td><td>${esc(p.agent)}</td><td class="mono small">${esc((p.cmd || "").slice(0, 120))}</td><td class="n mono">${fmtS(p.t0)}</td><td class="n mono">${fmtS(p.n / B.rate)}</td><td class="mono small">${esc(leaf.slice(0, 140))}</td></tr>`;
+      }).join("")}</tbody></table>`;
+  }
   el.innerHTML = h + `</div>`;
   $$(".tm-cls tr[data-c]", el).forEach((tr) => (tr.onclick = () => { TMV.cls = tr.dataset.c; renderDrill(true); }));
 }

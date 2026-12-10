@@ -15,6 +15,11 @@ Writes `OUT/ext/teams-<host>-<pid>.jsonl` until the rollout worker (PID) exits o
 - `tstk`: one second of one thread class: `t` (window start), `th` (the thread's name with its pool number cut:
   `sandbox`, `tokenize`, `MainThread`), `i` (stack), `n` (samples, summed over the class's threads).
 
+- `tbspy`: py-spy on a Python process inside a box (an agent's `python3` script, a `legion-tool` call that lives long
+  enough), attached from the host when a tick first sees it: `t`, `pid`, `key` (box), `cmd`, `file` (raw collapsed
+  stacks in `ext/boxspy/`); `tbspy_end`: `pid`, `t`, `rc`. The host user owns the rootless Podman user namespace, so
+  Yama's ptrace_scope=1 lets it attach without PR_SET_PTRACER. A process that lives less than a tick is not seen.
+
 Processes that start and end between two ticks are counted only through their parent: the `podman` CLI's in `kids`,
 a box's short commands nowhere unless the box has a cgroup (they are reaped by conmon, outside the box).
 """
@@ -31,6 +36,7 @@ import time
 
 
 TICK_S = 1.0
+BOX_SPY_RATE, BOX_SPY_MAX = 50, 24  # per process; at most this many box processes sampled at once
 RATE = int(os.environ.get("AGPROF_TEAMS_PYSPY_RATE", "25"))
 CHUNK_S = int(os.environ.get("AGPROF_TEAMS_PYSPY_CHUNK_S", "30"))
 RUNTIME = ("conmon", "crun", "runc", "podman", "fuse-overlayfs", "slirp4netns", "catatonit", "pasta")
@@ -82,6 +88,8 @@ class Sampler:
             (p for p in (os.path.join(os.path.dirname(sys.executable), "py-spy"),) if os.path.exists(p)), "py-spy")
         self.tmp = tempfile.mkdtemp(prefix="agprof-teams-")
         self.self_ticks = None
+        self.box_spy = {}  # pid -> Popen, for Python processes inside boxes
+        self.box_seen = set()
 
     def rec(self, k, **f):
         f["k"] = k
@@ -111,7 +119,7 @@ class Sampler:
 
     def cpu(self, dt):
         t = time.time()
-        rt, box, seen, n, by_ns = {}, {}, {}, 0, {}
+        rt, box, seen, n, by_ns, py_new = {}, {}, {}, 0, {}, []
         for name in os.listdir("/proc"):
             if not name.isdigit():
                 continue
@@ -134,6 +142,8 @@ class Sampler:
             if ns != self.host_ns:
                 nsd = by_ns.setdefault(ns, [0, []])
                 nsd[1].append(pid)
+                if (comm.startswith("python") or comm == "legion-tool") and pid not in self.box_seen:
+                    py_new.append((ns, pid))
                 if d > 0:
                     nsd[0] += d
             elif pid != self.pid and d > 0 and (comm in RUNTIME or comm.startswith("conmon")):
@@ -148,6 +158,9 @@ class Sampler:
             if d > 0 and key not in self.cg:
                 box[key] = box.get(key, 0) + d / CLK
         self.last = seen
+        for ns, pid in py_new:
+            self._spy_box(self.boxes.get(ns) or f"ns{ns[5:-1]}", pid)
+        self._reap_box_spies()
         for key, path in self.cg.items():
             st = _read(path) or ""
             us = next((int(line.split()[1]) for line in st.splitlines() if line.startswith("usage_usec")), None)
@@ -176,6 +189,36 @@ class Sampler:
                      rt={k: round(v, 3) for k, v in rt.items()}, box={k: round(v, 3) for k, v in box.items()}, n_proc=n)  # fmt: skip
 
     # ----------------------------------------------------------------------------------------------- py-spy
+    def _spy_box(self, key, pid):
+        self.box_seen.add(pid)
+        if len(self.box_spy) >= BOX_SPY_MAX:
+            self.rec("tbspy_skip", t=time.time(), pid=pid, key=key)
+            return
+        cmd = (_read(f"/proc/{pid}/cmdline") or "").replace("\0", " ").strip()[:500]
+        d = os.path.join(self.out, "ext", "boxspy")
+        os.makedirs(d, exist_ok=True)
+        f = os.path.join(d, f"{key.replace('/', '__')}-{pid}.txt")
+        try:
+            p = subprocess.Popen([self.spy_bin, "record", "--pid", str(pid), "--rate", str(BOX_SPY_RATE), "--format", "raw", "--nonblocking",
+                                  "--duration", "900", "-o", f], stdout=subprocess.DEVNULL, stderr=open(f + ".log", "w"))  # fmt: skip
+        except OSError as e:
+            self.rec("tbspy_end", t=time.time(), pid=pid, rc=None, why=repr(e)[:200])
+            return
+        self.box_spy[pid] = p
+        self.rec("tbspy", t=time.time(), pid=pid, key=key, cmd=cmd, file=os.path.relpath(f, self.out))
+
+    def _reap_box_spies(self, wait=False):
+        for pid, p in list(self.box_spy.items()):
+            if wait and p.poll() is None:
+                p.send_signal(signal.SIGINT)
+                try:
+                    p.wait(10)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+            if p.poll() is not None:
+                del self.box_spy[pid]
+                self.rec("tbspy_end", t=time.time(), pid=pid, rc=p.returncode)
+
     def spy_start(self):
         self.spy_out = os.path.join(self.tmp, f"c{int(time.time())}.json")
         cmd = [self.spy_bin, "record", "--pid", str(self.pid), "--rate", str(RATE), "--duration", str(CHUNK_S + 30),
@@ -283,6 +326,7 @@ class Sampler:
                     self.spy_start()
             if done:
                 break
+        self._reap_box_spies(wait=True)
         self.f.close()
 
 
@@ -299,7 +343,10 @@ def main():
     s = Sampler(out, pid)
     s.t_start = time.time()
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
-    s.run()
+    try:
+        s.run()
+    finally:  # a SIGTERM still lets the box samplers write their stacks (py-spy writes on SIGINT)
+        s._reap_box_spies(wait=True)
 
 
 if __name__ == "__main__":
