@@ -91,14 +91,14 @@ function tmAll(el) {
     + `<table class="ttab"><thead><tr><th>Execs in flight on the node</th><th class="n">calls</th><th class="n">start</th></tr></thead><tbody>${Object.entries(EB).map(([k, v]) => `<tr><td class="mono">${esc(k)}</td><td class="n mono">${v.n}</td><td class="n mono">${tmQ(v)}</td></tr>`).join("")}</tbody></table></div>`;
   // where the rollout worker's CPU goes, over the capture
   h += `<h3 class="sbx-h">The rollout worker's CPU stacks <span class="small">py-spy over the whole capture; pick a segment on a team's lanes for its own stacks and those of the box process it ran</span></h3>`;
-  for (const c of ["MainThread", "tokenize"]) h += tmStackTable(c, -1e9, 1e9, `<b>${c}</b>`);
+  h += tmStackTable(["MainThread", "tokenize", "sandbox"], -1e9, 1e9, "The threads that do the agents' work, one root each; click a root to zoom on it");
   const TO = S.timeouts;
   if (TO?.n) h += `<h3 class="sbx-h"><span class="fl">Timed-out tool calls</span> <span class="small">${TO.n} calls, ${fmtS(TO.s)} (${pct(TO.s / Math.max(1e-9, TO.exec_s))} of all exec time) in ${TO.teams} teams; click a row to open its team</span></h3><table class="ttab calls tm-to"><thead><tr><th>Rollout</th><th>Agent</th><th>Exec</th><th class="n">wall</th><th>Command</th></tr></thead><tbody>${TO.list.map((x) => { const t = teams[x.team]; return `<tr data-t="${x.team}"><td class="mono">${t.ro}</td><td>${esc(t.agents.find((a) => a.sub === x.sub)?.name || x.sub)}</td><td class="mono">${esc(x.name)}</td><td class="n mono fl">${fmtS(x.s)}</td><td class="mono small">${x.cmd != null ? esc(x.cmd.slice(0, 200)) : '<span class="faint">not recorded (AGPROF_SANDBOX_ARGS=1 records it)</span>'}</td></tr>`; }).join("")}</tbody></table>`;
   const errs = [...Object.entries(S.rt_errors).map(([k, v]) => [`container runtime: ${k}`, v]), ...Object.entries(S.team_errors).map(([k, v]) => [`team lost: ${k}`, v]), ...Object.entries(S.http_errors).map(([k, v]) => [`vLLM call retried: ${k}`, v])];
   if (errs.length) h += `<h3 class="sbx-h">Failures</h3><table class="ttab"><tbody>${errs.map(([k, v]) => `<tr><td>${esc(k)}</td><td class="n mono">${v}</td></tr>`).join("")}</tbody></table>`;
   h += tmLegend([...keys]);
   h += `<details class="tm-findd"><summary class="sbx-h">Bottlenecks in words <span class="small">${S.findings.length} findings, largest first</span></summary><ol class="tm-find">${S.findings.map((f) => `<li><b>${esc(f.h)}</b>${f.p ? `<br><span class="small">${esc(f.p)}</span>` : ""}</li>`).join("")}</ol></details>`;
-  el.innerHTML = h + `</div>`;
+  el.innerHTML = h + `</div>`; tmFlames(el);
   $$(".tm-list tr[data-t], .tm-to tr[data-t]", el).forEach((tr) => (tr.onclick = () => tmOpen(+tr.dataset.t)));
   $$(".tm-list th[data-s]", el).forEach((x) => (x.onclick = () => { const k = x.dataset.s; TMV.sort = { k, desc: TMV.sort.k === k ? !TMV.sort.desc : k !== "ro" }; renderDrill(true); }));
   tipify(el);
@@ -128,7 +128,7 @@ function tmTeam(el) {
     return `<tr><td><b>${esc(a.name)}</b></td><td>${tmBar(tmParts(s), tmSum(s), "thin")}</td><td class="n mono">${a.n_model}</td><td class="n mono">${fmtS(s.model || 0)}</td><td class="n mono">${fmtS(s.bash || 0)}</td><td class="n mono">${fmtS(bd)}</td><td class="n mono">${fmtS(s.exec_start || 0)}</td><td class="n mono">${fmtS(s.team_wait || 0)}</td><td class="n mono">${fmtS(s.other || 0)}</td></tr>`;
   }).join("")}</tbody></table></div>`;
   h += tmBoxCpu(t);
-  el.innerHTML = h + `</div>`;
+  el.innerHTML = h + `</div>`; tmFlames(el);
   $$(".tm-nav button", el).forEach((x) => (x.onclick = () => { const n = clamp(TMV.cur + +x.dataset.d, 0, D.teams.length - 1); tmOpen(n); }));
   const uz = $("#tm-unzoom", el); if (uz) uz.onclick = () => { TMV.zoom = null; renderDrill(true); };
   tipify(el);
@@ -221,7 +221,7 @@ function tmBoxProcs(t, agent, a, b) {
 function tmBoxProc(p) {
   const r = R.teams.box_spy.rate;
   return `<h4 class="th">Inside the box: <span class="mono">${esc((p.cmd || "").slice(0, 160))}</span> <span class="small">pid ${p.pid}, ${fmtI(p.n)} samples at ${r} Hz (${fmtS(p.n / r)})</span></h4>`
-    + (p.top.length ? tmIcicle(p.top.map(([k, n]) => [k.split(";"), n])) : `<p class="small faint">no samples: ${esc(p.why || "")}</p>`);
+    + (p.top.length ? tmFlameBox(Object.fromEntries(p.top), r, `pid ${p.pid}`, null, `py-spy from the host at ${r} Hz, its top stacks.`) : `<p class="small faint">no samples: ${esc(p.why || "")}</p>`);
 }
 function tmTip(i) {
   const D = R.teams, S = D.seg, k = D.kinds[S.kind[i]], t = D.teams[S.team[i]], ag = t.agents.find((a) => a.sub === S.sub[i]);
@@ -286,45 +286,32 @@ function tmDetail(i) {
   // stacks of the thread class that ran this state, in the 1 s windows it overlaps
   const cls = k === "tokenize" ? "tokenize" : ["model", "other", "tok_queue", "team_wait"].includes(k) ? "MainThread" : "sandbox";
   h += tmStackTable(cls, a, b, `The rollout worker's <b>${esc(cls)}</b> thread${cls === "sandbox" ? "s" : ""} in this time (py-spy, 1 s windows from ${fmtS(Math.floor(a) - t.t0)} to ${fmtS(Math.ceil(b) - t.t0)} after the team's start)`);
-  el.innerHTML = h + `</div>`;
+  el.innerHTML = h + `</div>`; tmFlames(el);
 }
 // the top stacks of one thread class between a and b (seconds from the run's start), busy ones first
-// an icicle of stacks (root on top, each frame's width = its samples): [[frames root first, samples], ...]
-function tmIcicle(paths, H = 15) {
-  const root = { n: 0, kids: new Map() };
-  for (const [fr, n] of paths) { root.n += n; let node = root; for (const f of fr) { let c = node.kids.get(f); if (!c) node.kids.set(f, (c = { f, n: 0, kids: new Map() })); c.n += n; node = c; } }
-  if (!root.n) return "";
-  const W = 1000, out = []; let depth = 0;
-  const col = (f) => /async_grpo_teams|trl\/|trl_asyncgrpo/.test(f) ? "#e8a35c" : /transformers|tokenizers|jinja2/.test(f) ? "#d9c065" : /aiohttp|asyncio|selectors/.test(f) ? "#9fc3a8" : /\(<|grader|\.py/.test(f) ? "#e7b98d" : "#cfd8dc";
-  const walk = (node, x, d) => {
-    let cx = x;
-    for (const c of [...node.kids.values()].sort((p, q) => q.n - p.n)) {
-      const w = (c.n / root.n) * W;
-      if (w < 0.8) { cx += w; continue; }
-      depth = Math.max(depth, d + 1);
-      const name = c.f.split(" (")[0], lbl = w > 25;
-      // positions in percent of the width, so the labels keep their size at any width
-      out.push(`<g data-tip="${esc(`${c.f} · ${fmtI(c.n)} samples, ${pct(c.n / root.n, 1)}`)}"><rect x="${(cx / 10).toFixed(2)}%" y="${d * H}" width="${(Math.max(0.5, w - 0.3) / 10).toFixed(2)}%" height="${H - 1}" fill="${col(c.f)}"/>${lbl ? `<svg x="${(cx / 10).toFixed(2)}%" y="${d * H}" width="${(w / 10).toFixed(2)}%" height="${H}"><text x="3" y="${H - 4}" class="s10">${esc(name)}</text></svg>` : ""}</g>`);
-      if (d < 40) walk(c, cx, d + 1);
-      cx += w;
-    }
-  };
-  walk(root, 0, 0);
-  return `<svg class="tm-ice" width="100%" height="${depth * H}">${out.join("")}</svg>`;
+// CPU stacks through the viewer's flame (cpuFlame): a placeholder now, drawn by tmFlames once it is in the page
+const TMF = [];
+function tmFlameBox(stacks, rate, rootName, thread, head) {
+  TMF.push({ stacks, rate, rootName, thread, head });
+  return `<div class="tm-fl" data-f="${TMF.length - 1}"></div>`;
 }
-// the rollout worker's stacks of one thread class in [a, b], as an icicle of its running samples
-function tmStackTable(cls, a, b, title) {
+function tmFlames(el) { $$(".tm-fl[data-f]", el).forEach((d) => { const f = TMF[+d.dataset.f]; if (f) cpuFlame(d, f.stacks, f.rate, f.rootName, f.thread, f.head); }); }
+// the rollout worker's py-spy samples of some thread classes in [a, b], one root per class (waiting samples
+// included, as in the other CPU flames: their blocking leaf frames are hatched)
+function tmStackTable(classes, a, b, title) {
   const K = R.teams.stacks;
   if (!K || !K.rows) return `<p class="small faint">No stacks of the rollout worker: ${esc(K?.why || "py-spy did not run")}.</p>`;
-  const th = K.threads.indexOf(cls), Rw = K.rows, acc = new Map();
+  const want = new Set((Array.isArray(classes) ? classes : [classes]).map((c) => K.threads.indexOf(c))), Rw = K.rows, stacks = {};
   let busy = 0, idle = 0;
   for (let j = 0; j < Rw.t.length; j++) {
-    if (Rw.th[j] !== th || Rw.t[j] + 1 <= Math.floor(a) || Rw.t[j] >= Math.ceil(b)) continue;
-    const s = Rw.stack[j]; if (K.idle[s]) { idle += Rw.n[j]; continue; } busy += Rw.n[j]; acc.set(s, (acc.get(s) || 0) + Rw.n[j]);
+    if (!want.has(Rw.th[j]) || Rw.t[j] + 1 <= Math.floor(a) || Rw.t[j] >= Math.ceil(b)) continue;
+    const s = Rw.stack[j], key = `thread: ${K.threads[Rw.th[j]]};` + K.stacks[s].map((f) => K.frames[f]).join(";");
+    stacks[key] = (stacks[key] || 0) + Rw.n[j];
+    if (K.idle[s]) idle += Rw.n[j]; else busy += Rw.n[j];
   }
-  if (!busy && !idle) return `<p class="small faint">No py-spy sample of the ${esc(cls)} thread in this time.</p>`;
-  const head = `<div class="small" style="margin-top:8px">${title}: ${pct(busy / (busy + idle))} of samples running (${fmtS(busy / (K.rate || 1))}), ${pct(idle / (busy + idle))} waiting. Running samples, root on top; hover a frame.</div>`;
-  return head + (busy ? tmIcicle([...acc].map(([s, n]) => [K.stacks[s].map((f) => K.frames[f]), n])) : "");
+  if (!busy && !idle) return `<p class="small faint">No py-spy sample of the ${esc([...want].map((i) => K.threads[i]).join(", "))} thread in this time.</p>`;
+  const one = want.size === 1 ? K.threads[[...want][0]] : null;
+  return tmFlameBox(stacks, K.rate || 25, "rollout worker", one, `${title}: py-spy at ${K.rate} Hz, ${fmtN(busy + idle)} samples, ${pct(busy / (busy + idle))} running, ${pct(idle / (busy + idle))} waiting.`);
 }
 // this team's boxes' CPU over its time
 function tmBoxCpu(t) {
@@ -384,7 +371,7 @@ function tmCpu(el) {
   const top = Object.entries(C.boxes).map(([k, b]) => [k, b, tmDense(b.cores, C.t.length).reduce((a, v) => a + v, 0)]).sort((a, b) => b[2] - a[2]).slice(0, 12);
   h += `<table class="ttab"><thead><tr><th>Box</th><th>Rollout</th><th class="n">CPU seconds</th></tr></thead><tbody>${top.map(([k, b, s]) => `<tr><td class="mono">${esc(b.agent || k)}</td><td class="mono">${b.ro ?? "–"}</td><td class="n mono">${s.toFixed(1)}</td></tr>`).join("")}</tbody></table>`;
   if (C.errors?.length) h += `<p class="small fl">Sampler errors: ${esc(C.errors.join("; "))}</p>`;
-  el.innerHTML = h + `</div>`;
+  el.innerHTML = h + `</div>`; tmFlames(el);
 }
 
 // ---------------------------------------------------------------- Rollout worker threads (py-spy)
@@ -418,7 +405,7 @@ function tmStacks(el) {
         return `<tr><td class="mono">${t ? t.ro : "–"}</td><td>${esc(p.agent)}</td><td class="mono small">${esc((p.cmd || "").slice(0, 120))}</td><td class="n mono">${fmtS(p.t0)}</td><td class="n mono">${fmtS(p.n / B.rate)}</td><td class="mono small">${esc(leaf.slice(0, 140))}</td></tr>`;
       }).join("")}</tbody></table>`;
   }
-  el.innerHTML = h + `</div>`;
+  el.innerHTML = h + `</div>`; tmFlames(el);
   $$(".tm-cls tr[data-c]", el).forEach((tr) => (tr.onclick = () => { TMV.cls = tr.dataset.c; renderDrill(true); }));
 }
 
