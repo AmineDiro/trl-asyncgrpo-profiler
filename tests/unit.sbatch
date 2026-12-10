@@ -10,6 +10,6 @@
 cd "${SLURM_SUBMIT_DIR:-.}"
 rc=0
 for PY in ${PYTHONS:-3.10 3.12}; do
-    uv run --no-project --python "$PY" --with pytest --with aiohttp --with numpy --with uvloop --with py-spy --with psutil env PYTHONPATH=src:tests python -m pytest -q -rA tests/test_auto.py tests/test_build.py tests/test_stalls.py tests/test_workers.py tests/test_sandbox_track.py || rc=1
+    uv run --no-project --python "$PY" --with pytest --with aiohttp --with numpy --with uvloop --with py-spy --with psutil env PYTHONPATH=src:tests python -m pytest -q -rA tests/test_auto.py tests/test_build.py tests/test_stalls.py tests/test_workers.py tests/test_sandbox_track.py tests/test_teams.py || rc=1
 done
 exit $rc

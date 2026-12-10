@@ -67,6 +67,7 @@ import threading
 import time
 
 from . import auto, sandbox_parse, sandbox_stacks
+from . import teams
 from . import tools as T
 from .compat import MODEL_ROUTES, SANDBOX_ENV_METHODS, SANDBOX_MODULES, SANDBOX_READS, resolves
 
@@ -985,24 +986,53 @@ def _direct_of(create=False, agent=DIRECT_AGENT):
     return d
 
 
+ARGS = os.environ.get("AGPROF_SANDBOX_ARGS") == "1"  # record command text (see docs/SANDBOX.md, Privacy)
+CMD_MAX, OUT_MAX = 2048, 600
+
+
+def _cmd_text(box, a, kw, rc, out, t0):
+    """With AGPROF_SANDBOX_ARGS=1: one `tcmd` record per exec into a tracked box: the command (first 2 KB), its exit
+    code, whether `timeout` killed it (124, or 137 after `-k`), and the head and tail of its output."""
+    cmd = a[0] if a else kw.get("command", "")
+    text = ""
+    for k in ("stdout", "stderr"):
+        v = getattr(out, k, None)
+        if isinstance(v, bytes):
+            v = v.decode(errors="replace")
+        if isinstance(v, str) and v:
+            text += (("\n[stderr]\n" if k == "stderr" and text else "") + v)
+    ctx = auto._ctx()
+    _rec("tcmd", sb=box.sb, ro=ctx[0] if ctx[0] is not None else box.trial, sub=box.sub if box.sub is not None else ctx[3], t0=t0,
+         cmd=(cmd if isinstance(cmd, str) else " ".join(map(str, cmd)))[:CMD_MAX], rc=rc, to=rc in (124, 137),
+         head=text[:OUT_MAX], tail=text[-OUT_MAX:] if len(text) > OUT_MAX else "", n_out=len(text))  # fmt: skip
+
+
 def _direct_call(box, name, fn, a, kw, phase=None):
     """Run one call into a sandbox the harness drives and write its `tool` record. Hub calls made inside this one
     (`upload` writes through `write`) pass through: the cell marks them, as Harbor's calls do."""
     t0, ok, rc, ms, err, phase = time.time(), False, None, None, None, phase or box.phase  # the phase it started in
+    rt = None  # the container runtime's own failure (capture/teams.py runtime_error), not the command's
     tok = _hub_ms.set([None])
     try:
         out = fn(*a, **kw)
         rc, ms = _rc(out), getattr(out, "duration_ms", None)
         ok = rc is None or rc == 0
+        if rc == 125 and isinstance(getattr(out, "stderr", None), str):  # `podman exec`/`docker exec`: the CLI failed
+            rt = teams.runtime_error(out.stderr)
         return out
     except BaseException as e:
         err = type(e).__name__
         rc = getattr(getattr(e, "result", None), "exit_code", None)  # `run(check=True)`: SandboxCommandError
+        rt = teams.runtime_error(str(e))
         raise
     finally:
         _hub_ms.reset(tok)
         try:
             attrs = _call_attrs(box, phase, rc if isinstance(rc, int) else None, ms if isinstance(ms, (int, float)) else None, err)
+            if rt:
+                attrs["rt_err"] = rt
+            if ARGS and name.startswith("exec") and ok is not None:
+                _cmd_text(box, a, kw, rc, locals().get("out"), t0)
             outer = getattr(auto._TL, "call", None)
             if outer:  # TRL runs the rollout in a thread call, whose record already counts this time
                 attrs["nested"], attrs["tool"] = 1, outer

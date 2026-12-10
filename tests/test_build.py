@@ -248,6 +248,39 @@ def test_gauges_are_recorded_on_the_lookahead_rollout_worker(tmp_path):
     assert run["series"]["queue"]["kv_cap"][:3] == [None] * 3
 
 
+@dataclasses.dataclass
+class GateCfg:
+    max_staleness: int = 8
+    num_generations: int = 4
+
+
+class StepTokensLoop:
+    """The rollout worker after huggingface/trl#8830: no `_token_limits()`; the gate allows `max(S - 1, 1)` steps of
+    the trainer's real step tokens past what it consumed, and tokens per rollout come from the finished groups."""
+
+    def __init__(self):
+        LookaheadLoop.__init__(self)
+        self.config = GateCfg()
+
+    model_version = LookaheadLoop.model_version
+
+
+def test_gauges_follow_the_staleness_gate(tmp_path):
+    out = str(tmp_path / "cap")
+    loop = profiled_class(StepTokensLoop, LoopCfg(out=out))()
+    time.sleep(1.2)
+    loop._stop_event.set()
+    for _ in range(40):
+        if os.path.exists(os.path.join(out, "rollout.done")):
+            break
+        time.sleep(0.1)
+    recs = [json.loads(line) for line in open(os.path.join(out, "rollout.jsonl"))]
+    assert next(r["status"] for r in recs if r["k"] == "hooks")["gauges.tokens"] == "ok"
+    q = next(r for r in recs if r["k"] == "q")
+    # 7000 consumed + 7 * 4000; one group of 800 tokens over 4 generations; 9000 produced - 7000 consumed
+    assert (q["allowance"], q["tokens_per_rollout"], q["step_tokens"], q["queued_tokens"]) == (35000, 200.0, 4000, 2000)
+
+
 def test_trainer_gpu_memory_reaches_the_steps_and_the_summary(tmp_path):
     raw = write_capture(tmp_path / "run")
     with open(os.path.join(raw, "trainer_r0.jsonl"), "a") as f:

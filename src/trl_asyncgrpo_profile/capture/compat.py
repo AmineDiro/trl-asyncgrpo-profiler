@@ -40,7 +40,10 @@ LOOP_GAUGES = {
 }
 # The token gauges, by TRL version: the first of these attributes the instance has picks the reads. Before the
 # Little's-law lookahead, an `mp.Value` allowance; after it, `_token_limits()` -> (lookahead, max_queued,
-# tokens_per_rollout, min_gap_s) and the tokens the trainer consumed, so the allowance is consumed + lookahead.
+# tokens_per_rollout, min_gap_s) and the tokens the trainer consumed, so the allowance is consumed + lookahead. After
+# huggingface/trl#8830, the lookahead is `max(max_staleness - 1, 1)` times the trainer's real tokens per step
+# (`_step_tokens`), and tokens per rollout is the mean over the last finished groups (`_group_stats`). That entry is
+# last: an earlier #8830 draft has `_step_tokens` too, along with `_token_limits`.
 LOOP_TOKEN_GAUGES = {
     "_token_allowance": {
         "allowance": lambda loop: loop._token_allowance.value,
@@ -50,6 +53,14 @@ LOOP_TOKEN_GAUGES = {
         "allowance": lambda loop: loop._consumed_tokens.value + loop._token_limits()[0],
         "tokens_per_rollout": lambda loop: loop._token_limits()[2],
         "consumed_tokens": lambda loop: loop._consumed_tokens.value,
+    },
+    "_step_tokens": {
+        "allowance": lambda loop: loop._consumed_tokens.value + max(loop.config.max_staleness - 1, 1) * loop._step_tokens.value,
+        "tokens_per_rollout": lambda loop: (sum(t for t, _ in loop._group_stats) / len(loop._group_stats) / loop.config.num_generations
+                                            if loop._group_stats else 0.0),  # fmt: skip
+        "consumed_tokens": lambda loop: loop._consumed_tokens.value,
+        "step_tokens": lambda loop: loop._step_tokens.value,
+        "queued_tokens": lambda loop: loop._produced_tokens - loop._consumed_tokens.value,
     },
 }
 # The sandbox layer (capture/sandbox.py): module -> {component: attribute paths in that module}. Each module is

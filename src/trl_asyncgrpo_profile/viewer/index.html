@@ -399,6 +399,26 @@ button.lnk { font: inherit; color: inherit; background: none; border: 0; border-
 .tl-tot { margin-top: 6px; line-height: 1.7; }
 .sbx dl.kv .kvn { color: var(--muted); font-size: 12px; }
 .sbx-detail[data-k="model1"] { border-left-color: var(--k-model); } .sbx-detail[data-k="own"] { border-left-color: var(--k-own); }
+/* Teams (teams.js) */
+.tm { display: grid; gap: 8px; }
+.tm-bar { display: flex; height: 22px; border-radius: 4px; overflow: hidden; background: var(--soft); }
+.tm-bar.thin { height: 12px; } .tm-bar.thin em { display: none; }
+.tm-bar i { display: block; min-width: 1px; position: relative; overflow: hidden; }
+.tm-bar em { position: absolute; left: 4px; top: 2px; font-style: normal; font-size: 11.5px; color: #14181d; white-space: nowrap; }
+.tm-hw { background-image: repeating-linear-gradient(135deg, #aab6bd 0 2px, transparent 2px 5px) !important; background-color: #e6eaec !important; }
+.tm-find { margin: 0; padding-left: 20px; display: grid; gap: 6px; font-size: 13.5px; }
+.tm-list td.axis { width: 34%; min-width: 220px; } .tm-list td.axis > div { min-width: 2px; }
+.tm-two { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.tm-svg { cursor: crosshair; user-select: none; } .tm-s.sel { stroke: var(--ink); stroke-width: 1.5px; }
+.tm-svg .tm-cl { font-weight: 600; fill: var(--fail); } .tm-svg text { fill: var(--ink); font-size: 12px; } .tm-svg .grid { stroke: var(--line); stroke-width: .6; }
+.tm-bar-l { stroke: var(--ink); stroke-width: 1.2; stroke-dasharray: 4 3; } .tm-bl { fill: var(--ink); font-weight: 600; }
+.tm-brush { fill: color-mix(in srgb, var(--k-cmd) 18%, transparent); pointer-events: none; }
+.tm-chart .grid { stroke: var(--line); stroke-width: .6; } .tm-chart text { fill: var(--muted); font-size: 11px; }
+.tm-leg { border-top: 0; padding: 2px 0; }
+.tm-nav { display: flex; gap: 8px; align-items: center; }
+.tm-stk td.mono { font-size: 11.5px; word-break: break-all; }
+.tm-s.to { stroke: var(--fail); stroke-width: 2px; } .tm-svg .tm-tot { fill: #fff; font-weight: 600; pointer-events: none; }
+.tm-pre { margin: 0; max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-all; font-size: 11.5px; background: var(--soft); padding: 4px 6px; border-radius: 4px; }
 </style>
 </head>
 <body>
@@ -518,6 +538,7 @@ button.lnk { font: inherit; color: inherit; background: none; border: 0; border-
 <script src="drill.js"></script>
 <script src="tools.js"></script>
 <script src="sandbox.js"></script>
+<script src="teams.js"></script>
 <script src="loop.js"></script>
 <script src="map.js"></script>
 <script src="wire.js"></script>

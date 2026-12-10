@@ -478,7 +478,7 @@ def build_run(RAW, NAME, warmup_steps=5):
 
     qrecs = sorted((r for r in rollout if r["k"] == "q"), key=lambda r: r["t"])
     qt = [r["t"] for r in qrecs]
-    queue = {k: [] for k in ("depth", "in_flight", "score_queue", "kv_cap", "token_allowance_left")}
+    queue = {k: [] for k in ("depth", "in_flight", "score_queue", "kv_cap", "token_allowance_left", "queued_tokens")}
     # event-loop lag of the rollout worker: one `lag` record per late wake-up, covering the time the loop was blocked
     lag_recs = [r for r in rollout if r["k"] == "lag"]
     for t in ts:
@@ -495,6 +495,7 @@ def build_run(RAW, NAME, warmup_steps=5):
         queue["kv_cap"].append(q.get("kv_cap"))
         left = None if q.get("allowance") is None or q.get("produced_tokens") is None else q["allowance"] - q["produced_tokens"]
         queue["token_allowance_left"].append(left)
+        queue["queued_tokens"].append(q.get("queued_tokens"))  # produced minus consumed (TRL with huggingface/trl#8830)
     if lag_recs:
         # every sample inside a blocked interval (at least the first one after its start) shows how long it lasted
         lag = [None if v is None else 0.0 for v in queue["depth"]]
@@ -941,7 +942,15 @@ def build_run(RAW, NAME, warmup_steps=5):
     meta["tool_frames"] = tool_frames
     from .stalls import build_stalls
 
-    run = {"build_problems": problems, "loop_stalls": build_stalls(rollout, T0, END, RAW), "envsrv": sbx["envsrv"] if sbx is not None else None, "sandboxes": sandboxes, "sbcmds": sbcmds, "sbprocs": sbprocs, "sbstacks": sbstacks, "task_samples": task_samples, "task_waits": task_waits, "waits": waits, "http_errors": http_errors, "tools": tools, "rollouts": rollouts, "meta": meta, "health_probes": health_probes, "spans": spans, "requests": requests, "steps": steps, "series": series, "flames": flames, "kernels": kernels}
+    teams = None
+    try:  # teams of agents on a shared board (the async_grpo_teams example, capture/teams.py)
+        from .teams import build_teams
+
+        teams = build_teams(RAW, rollout, done, T0, END, ts, series.get("proc"))
+    except Exception as e:  # noqa: BLE001
+        problems["teams"] = repr(e)
+
+    run = {"teams": teams, "build_problems": problems, "loop_stalls": build_stalls(rollout, T0, END, RAW), "envsrv": sbx["envsrv"] if sbx is not None else None, "sandboxes": sandboxes, "sbcmds": sbcmds, "sbprocs": sbprocs, "sbstacks": sbstacks, "task_samples": task_samples, "task_waits": task_waits, "waits": waits, "http_errors": http_errors, "tools": tools, "rollouts": rollouts, "meta": meta, "health_probes": health_probes, "spans": spans, "requests": requests, "steps": steps, "series": series, "flames": flames, "kernels": kernels}
 
     # ---------------------------------------------------------------------------------------------------------------------
     # Summary

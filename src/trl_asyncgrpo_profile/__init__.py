@@ -4,7 +4,7 @@ from .capture.tools import actor, capture_active, record_tool, set_tool_limit, t
 
 
 __version__ = "0.1.0"
-__all__ = ["Steps", "profile", "tool_span", "traced", "record_tool", "set_tool_limit", "capture_active", "actor", "track"]
+__all__ = ["Steps", "profile", "tool_span", "traced", "record_tool", "set_tool_limit", "capture_active", "actor", "track", "teams"]
 
 
 def __getattr__(name):
@@ -18,4 +18,8 @@ def __getattr__(name):
         from .capture.sandbox import track
 
         return track
+    if name == "teams":  # the `async_grpo_teams` example's hooks: rounds, board calls, boxes (capture/teams.py)
+        from .capture import teams
+
+        return teams
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

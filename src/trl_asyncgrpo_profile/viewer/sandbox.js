@@ -527,6 +527,12 @@ function sbPhaseSegs(r, T) {
 // the rollout by phase, and its agent run opened out under it: model calls, tool commands, the agent's own time
 function sbxSplit(r, T) {
   const ph = sbPhaseSegs(r, T), tot = r.wall;
+  // a team: its agents run in rounds on one clock, so one rollout-wide phase sentence would mix them; the Teams
+  // section cuts each agent's time and the rounds
+  if (r.lanes && R.teams) {
+    const t = R.teams.teams.find((x) => x.ro === r.id);
+    return `<div class="sbx-split"><div class="small sbx-sum">A team of ${r.lanes.length} agents${t ? `: ${fmtS(t.wall)} team = ${fmtS(t.setup_s)} before the first round + ${fmtS(t.rounds_s)} in ${t.rounds.length} rounds + ${fmtS(t.after_s)} after the last one` : ""}. Each agent's states, the round barriers and who held them are in <button class="tm-go" data-i="${t ? t.i : ""}">Teams</button>.</div></div>`;
+  }
   const seg = (s, total, labels) => `<i style="flex:${s.v};${s.c ? `background:${s.c}` : ""}" class="${s.hat === "own" ? "hw-own" : s.hat ? "hw" : ""}" data-k="${s.k}" data-s="${s.v}" data-tip="${esc(`${s.l}: ${fmtS(s.v)}, ${pct(s.v / total, s.v / total < 0.1 ? 1 : 0)} of ${s.of}${s.why ? `. ${s.why}` : ""}`)}"><em data-mid="${esc(labels[1])}" data-short="${esc(labels[2])}">${esc(labels[0])}</em></i>`;
   let h = `<div class="sbx-split"><div class="small sbx-sum">${sbxSentence(r, T, ph)}</div>`;
   h += `<div class="sbx-bar sbx-phb">${ph.map((s) => seg({ ...s, of: "the rollout" }, tot, [`${s.l} ${fmtS(s.v)}`, `${s.sh} ${fmtS(s.v)}`, fmtS(s.v)])).join("")}</div>`;
