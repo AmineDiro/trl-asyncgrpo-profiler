@@ -70,11 +70,15 @@ function tmAll(el) {
   const SK = { ro: (t) => t.ro, path: (t) => (t.path.model || 0) / Math.max(1e-9, t.wall), wall: (t) => t.wall, setup: (t) => t.setup_s, rounds: (t) => t.rounds.length, rounds_s: (t) => t.rounds_s, after: (t) => t.after_s, tails, model: nmod, board: (t) => t.n_board, grade };
   const so = TMV.sort || (TMV.sort = { k: "wall", desc: true }), th = (k, l, cls = "n", tip = "") => `<th class="${cls} srt" data-s="${k}"${tip ? ` data-tip="${esc(tip)}"` : ""}>${l}${so.k === k ? (so.desc ? " ▾" : " ▴") : ""}</th>`;
   const rows = teams.slice().sort((a, b) => (so.desc ? -1 : 1) * (SK[so.k](a) - SK[so.k](b)));
+  const pages = Math.max(1, Math.ceil(rows.length / SB_PAGE));   // paged like All rollouts
+  TMV.page = Math.min(Math.max(0, TMV.page || 0), pages - 1);
+  const shown = rows.slice(TMV.page * SB_PAGE, (TMV.page + 1) * SB_PAGE);
   h += `<h3 class="sbx-h">Teams <span class="small">one row per team, its critical path on one axis; click a header to sort, a row to open the team</span></h3><div class="sbx-scroll"><table class="ttab calls tm-list"><thead><tr>${th("ro", "Rollout", "")}${th("path", "critical path", "axis", "sorts by the model calls' share of the critical path")}${th("wall", "wall")}${th("setup", "setup")}${th("rounds", "rounds")}${th("rounds_s", "in rounds")}${th("after", "after")}${th("tails", "waits", "n", "barrier tails: per round, the slowest agent's end minus the second slowest's, summed")}${th("model", "model calls")}${th("board", "board calls")}${th("grade", "grades / error", "", "sorts by the sum of the grades")}</tr></thead><tbody>`;
-  for (const t of rows) {
+  for (const t of shown) {
     h += `<tr data-t="${t.i}"><td class="mono">${t.ro}</td><td class="axis"><div style="width:${(100 * t.wall) / mx}%">${tmBar(tmParts(t.path), t.wall, "thin")}</div></td><td class="n mono">${fmtS(t.wall)}</td><td class="n mono">${fmtS(t.setup_s)}</td><td class="n mono">${t.rounds.length}</td><td class="n mono">${fmtS(t.rounds_s)}</td><td class="n mono">${fmtS(t.after_s)}</td><td class="n mono">${fmtS(tails(t))}</td><td class="n mono">${nmod(t)}</td><td class="n mono">${t.n_board}</td><td class="small">${t.error ? `<b class="fl">${esc(t.err_class || t.error)}</b>` : t.open ? '<span class="faint">still running at the end</span>' : esc((t.grades || []).join(" "))}</td></tr>`;
   }
   h += `</tbody></table></div>`;
+  if (pages > 1) h += `<div class="sbx-pager" style="display:flex;gap:8px;align-items:center;margin-top:6px"><button class="tm-pg" data-p="${TMV.page - 1}" ${TMV.page > 0 ? "" : "disabled"}>‹ previous</button><span class="small">teams <b>${TMV.page * SB_PAGE + 1}–${TMV.page * SB_PAGE + shown.length}</b> of ${rows.length} · page ${TMV.page + 1} of ${pages}</span><button class="tm-pg" data-p="${TMV.page + 1}" ${TMV.page < pages - 1 ? "" : "disabled"}>next ›</button></div>`;
   // the board: one bar per subcommand, its mean call cut by where the time goes
   const B = S.board, BP = [["start", "podman exec start", tmC("exec_start")], ["py_start", "python start", "#7fa7c9"], ["lock_wait", "lock wait", tmC("board_lock")], ["io", "file I/O", tmC("board_io")], ["poll", "wait polling", tmC("board_poll")], ["script", "rest of the script", tmC("board")], ["end", "podman exec end", tmC("exec_end")]];
   const mean = (q) => (q && q.n ? q.sum / q.n : 0), bmx = arrMax(Object.values(B).map((v) => BP.reduce((a, [k]) => a + mean(v[k]), 0)), 1e-9);
@@ -100,7 +104,8 @@ function tmAll(el) {
   h += `<details class="tm-findd"><summary class="sbx-h">Bottlenecks in words <span class="small">${S.findings.length} findings, largest first</span></summary><ol class="tm-find">${S.findings.map((f) => `<li><b>${esc(f.h)}</b>${f.p ? `<br><span class="small">${esc(f.p)}</span>` : ""}</li>`).join("")}</ol></details>`;
   el.innerHTML = h + `</div>`; tmFlames(el);
   $$(".tm-list tr[data-t], .tm-to tr[data-t]", el).forEach((tr) => (tr.onclick = () => tmOpen(+tr.dataset.t)));
-  $$(".tm-list th[data-s]", el).forEach((x) => (x.onclick = () => { const k = x.dataset.s; TMV.sort = { k, desc: TMV.sort.k === k ? !TMV.sort.desc : k !== "ro" }; renderDrill(true); }));
+  $$(".tm-list th[data-s]", el).forEach((x) => (x.onclick = () => { const k = x.dataset.s; TMV.sort = { k, desc: TMV.sort.k === k ? !TMV.sort.desc : k !== "ro" }; TMV.page = 0; renderDrill(true); }));
+  $$(".tm-pg", el).forEach((b) => (b.onclick = () => { TMV.page = +b.dataset.p; renderDrill(true); }));
   tipify(el);
 }
 
