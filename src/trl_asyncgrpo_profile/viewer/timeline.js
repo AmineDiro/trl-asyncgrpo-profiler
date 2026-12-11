@@ -127,8 +127,10 @@ function drawLanes() {
   ctx.fillStyle = cssv("--panel"); ctx.fillRect(0, 0, w, h);
   // grid
   ctx.font = `12px ${cssv("--font-mono")}`; ctx.fillStyle = cssv("--muted"); ctx.strokeStyle = cssv("--soft"); ctx.lineWidth = 1;
-  const gs = niceStep(v1 - v0, w - TL.lab);
-  for (let t = Math.ceil(v0 / gs) * gs; t <= v1; t += gs) { const xx = X(t); ctx.beginPath(); ctx.moveTo(xx, 20); ctx.lineTo(xx, h); ctx.stroke(); ctx.fillText(fmtS(t).replace(" ", ""), xx + 2, 14); }
+  const gs = niceStep(v1 - v0, w - TL.lab), pw = R.meta.pyspy_window;
+  // the py-spy band's label sits on the ruler at the band's start; tick labels under it are left out
+  const pwA = pw && pw[1] >= v0 && pw[0] <= v1 ? Math.max(TL.lab, X(pw[0])) : null, pwB = pwA == null ? null : Math.min(w - 8, X(pw[1])), pwLab = pwA != null && pwB - pwA > 100;
+  for (let t = Math.ceil(v0 / gs) * gs; t <= v1; t += gs) { const xx = X(t); ctx.beginPath(); ctx.moveTo(xx, 20); ctx.lineTo(xx, h); ctx.stroke(); if (!pwLab || xx + 60 < pwA || xx > pwA + 100) ctx.fillText(fmtS(t).replace(" ", ""), xx + 2, 14); }
   const clipL = TL.lab;
   for (const r of TL.rows) {
     ctx.fillStyle = cssv("--muted"); ctx.font = `13px ${cssv("--font-sans")}`;
@@ -198,6 +200,12 @@ function drawLanes() {
     }
     ctx.restore();
   }
+  // the main py-spy run (every trainer rank, vLLM, the rollout worker): sampling slows them, so a light hatched band
+  // through every lane says when it ran
+  if (pwA != null) {
+    ctx.fillStyle = hatch(ctx, cssv("--muted")); ctx.globalAlpha = 0.3; ctx.fillRect(pwA, 20, pwB - pwA, h - 20); ctx.globalAlpha = 1;
+    if (pwLab) { ctx.fillStyle = cssv("--muted"); ctx.font = `11px ${cssv("--font-sans")}`; ctx.fillText("py-spy sampling", pwA + 4, 14); }
+  }
   // step boundaries run through every lane so a moment lines up across rows
   ctx.strokeStyle = cssv("--ink"); ctx.globalAlpha = 0.12; ctx.lineWidth = 1;
   for (const st of R.steps) { if (st.t0 < v0 || st.t0 > v1) continue; const xx = Math.round(X(st.t0)) + 0.5; ctx.beginPath(); ctx.moveTo(xx, 20); ctx.lineTo(xx, h); ctx.stroke(); }
@@ -225,6 +233,7 @@ function renderTlLegend() {
     + (R.tl ? `<span class="sep">tool calls:</span><span><i style="background:${cssv("--c-score")}"></i>calls running</span><span><i style="background:${cssv("--c-wait")}"></i>calls ${R.tl.waitWord}</span>${R.tl.limit ? `<span><i style="background:${cssv("--c-pause")}"></i>one call takes every slot</span>` : ""}${R.tl.tw ? `<span><i style="background:${cssv("--c-other")}"></i>tasks parked (not calls)</span>` : ""}`
       + `<div class="tl-note" style="border-left-color:var(--c-wait)"><b>Tool calls lane.</b> ${R.tl.limit ? "Calls running, up to the pool size (dashed line), and calls waiting for a slot on their own scale; each label gives the largest number. The strip along the top marks a call that takes every slot: hatched while it collects them, solid while it runs. While it is there no other call can start, so the waiting band grows." : "No limit was declared or found for the calls of this run, so there is no pool and no slot: the bands are how many calls run and how many have not started yet, each on its own scale."}${R.tl.tw ? " <b>Tasks parked</b> are tasks of a rollout waiting for something that is not a call (a teammate's message, an event, a future). They are not tool calls and hold nothing." : ""}</div>` : "")
     + (R.sbx ? sbLaneLegend() : "") + srvLegend()
+    + (R.meta.pyspy_window ? `<div class="tl-note" style="border-left-color:var(--muted)"><b>Grey hatched band.</b> Profiling can slow training while it runs: the band (${fmtS(R.meta.pyspy_window[0])} → ${fmtS(R.meta.pyspy_window[1])}) is when py-spy sampled every process, so a stall inside it may come from the profiler, not the run. Hover it for details.</div>` : "")
     + (!roLane ? "" : `<div class="tl-note"><b>Rollouts running lane.</b> Its height is how many rollouts may run at once. Orange is how many are running. Hatching is room for more that the worker is not using: it puts new rollouts on hold once queued and running rollouts already cover <code>max_staleness</code> training steps. Running rollouts keep generating, so orange and hatching show together. <b>Waiting because</b> is coloured only while the trainer waits for data. Hover any lane for what its colour means at that moment.</div>`);
 }
 // concurrent rollout slots: the worker's cap (max_concurrent_rollouts, lowered by the KV-cache controller)
@@ -303,8 +312,14 @@ const WHAT = {
   optimizer: "Optimizer step.", sync_pause: "Asked vLLM to pause and waiting for its reply.", sync_transfer: "Sending the new weights to vLLM over NCCL.",
   sync_resume: "Telling vLLM to resume generating.", log: "Logging metrics.",
 };
-// hover card: what the colour under the cursor means, in that lane, at that moment
+// hover card: what the colour under the cursor means, in that lane, at that moment; inside the py-spy band, a warning
+const PYSPY_TIP = "py-spy was sampling every process here (and the processes in the sandboxes); this can slow the rollout worker and vLLM, so stalls inside this band may be caused by the profiler.";
 function laneTip(hv) {
+  const pw = R.meta.pyspy_window, tip = rowTip(hv);
+  if (!hv || !pw || hv.t < pw[0] || hv.t > pw[1]) return tip;
+  return (tip ? tip + "<br>" : "") + `<span class="small"><b>py-spy sampling</b> (${fmtS(pw[0])} → ${fmtS(pw[1])}): ${PYSPY_TIP}</span>`;
+}
+function rowTip(hv) {
   const r = hv?.row; if (!r) return "";
   const t = hv.t, k = idxAt(t), tel = t <= (R.st[R.st.length - 1] ?? 0) + 3;
   const sw = (c) => `<i style="display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;background:${c}"></i>`;
