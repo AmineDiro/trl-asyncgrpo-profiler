@@ -139,10 +139,10 @@ function renderRuns(runs, cur) {
     ...(runs.some((r) => r.busy != null) ? [
     ["busy", "Trainer computing", (v) => pct(v), false], ["wait", "Starved for rollouts", (v) => pct(v), true], ["tok_s", "Generated tok/s", (v) => fmtN(v), false],
     ["step_mean", "Mean step", (v) => fmtS(v), true, 1], ["pause_wait", "Stuck in weight sync", (v) => pct(v, v < 0.1 ? 1 : 0), true, 1], ["pause_max", "Worst weight sync", (v) => fmtS(v), true, 1],
-    ["stale_tok", "Tokens dropped stale", (v) => pct(v), true, 1], ["samples_min", "Trained samples/min", (v) => fmtN(v), false, 1]] : []),
+    ["stale_tok", "Tokens dropped stale", (v) => pct(v), true, 1], ["samples_min", "Trained samples/min", (v) => fmtN(v), false, 1], ["trained_tok_min", "Trained tok/min", (v) => fmtN(v), false, 1]] : []),
     ...(runs.some((r) => r.sandboxes != null) ? [["sandboxes", "Sandboxes", fmtI, false], ["rollouts", "Rollouts", fmtI, false], ["commands", host ? "Commands" : "Commands inside", fmtI, false]] : []),
   ];
-  const tips = { commands: host ? "commands run inside the sandboxes; for a run without the in-box kit (capture level host), the host's exec calls into them, marked “host”" : "" };
+  const tips = { samples_min: "training rows per minute: a run whose agents fork into many rows counts each row; compare runs on trained tok/min", trained_tok_min: "sampled (trained) tokens per minute, over the same steps as the other step columns", commands: host ? "commands run inside the sandboxes; for a run without the in-box kit (capture level host), the host's exec calls into them, marked “host”" : "" };
   // an index row or a bundle's summary can come from anyone: its numbers are numbers or null
   runs = runs.map((r) => ({ ...r, nostep_why: typeof r.nostep_why === "string" ? r.nostep_why : null, ...Object.fromEntries(["steps", "wall_s", ...cols.map((c) => c[0])].map((k) => [k, numOnly(r[k] ?? null)])) }));
   const nStep = cols.filter((c) => c[4]).length;

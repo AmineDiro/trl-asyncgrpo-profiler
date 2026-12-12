@@ -254,6 +254,7 @@ def index_row(run):
         "pause_max": round(max(pauses), 2) if pauses else None, "sync": m.get("weight_sync"),
         "stale_tok": round(stale / tok, 4) if tok and not proxy and not vllm else None, "tok_s": round(tok / dur) if run["requests"] or proxy or vllm else None,
         "samples_min": round(sum(s.get("samples") or 0 for s in win) / dur * 60, 1),
+        "trained_tok_min": round(sum(s.get("trained_tokens") or 0 for s in win) / dur * 60) if any(s.get("trained_tokens") for s in win) else None,
     })  # fmt: skip
     return row
 
