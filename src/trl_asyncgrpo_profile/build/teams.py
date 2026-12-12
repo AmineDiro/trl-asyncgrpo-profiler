@@ -22,6 +22,7 @@ Every agent's time in its team is cut in time order into one state per instant:
 
 import bisect
 import collections
+import concurrent.futures
 import json
 import os
 import re
@@ -197,7 +198,11 @@ def build_teams(raw, rollout, done, T0, END, ts, proc_series):
                 continue
             kind = _exec_kind(r)
             xi = len(execs["t0"])
-            st = next((t for t in sh.get(s, ()) if r["t0"] <= t <= r["t1"]), None) if kind in ("bash", "file", "board", "grade") else None
+            st = None
+            if kind in ("bash", "file", "board", "grade"):  # the first bash start stamp inside the exec
+                v = sh.get(s, ())
+                j = bisect.bisect_left(v, r["t0"])
+                st = v[j] if j < len(v) and v[j] <= r["t1"] else None
             bi = None
             if kind in ("board", "bash"):  # a board CLI call that ran inside this exec makes it a board call
                 bi = next((b for b in boards.get(s, ()) if r["t0"] - 0.02 <= (b.get("ps") or b["t0"]) and b["t1"] <= r["t1"] + 0.02 and "_x" not in b), None)
@@ -285,20 +290,20 @@ def build_teams(raw, rollout, done, T0, END, ts, proc_series):
             for rd in rounds_out:
                 if rd["crit"] != s:
                     continue
+                rs, rt = collections.Counter(), collections.Counter()  # this round's split and tail
                 for a0, a1, k_, _ in out:
                     o = min(a1, rd["t1"]) - max(a0, rd["t0"])
                     if o > 0:
                         crit_split[k_] += o
+                        rs[k_] += o
                         if k_ not in ("model", "tokenize", "tok_queue", "team_wait") and _ is not None and execs["to"][_]:
                             hold_to[0] += o
                     o = min(a1, rd["t1"]) - max(a0, rd["second"])
                     if o > 0:
                         tail_split[k_] += o
-                rd.setdefault("split", {})
-                rd["split"] = {k_: _r(sum(max(0.0, min(a1, rd["t1"]) - max(a0, rd["t0"])) for a0, a1, kk, _ in out if kk == k_), 2) for k_ in KINDS}
-                rd["split"] = {k_: v for k_, v in rd["split"].items() if v}
-                rd["tail"] = {k_: _r(sum(max(0.0, min(a1, rd["t1"]) - max(a0, rd["second"])) for a0, a1, kk, _ in out if kk == k_), 2) for k_ in KINDS}
-                rd["tail"] = {k_: v for k_, v in rd["tail"].items() if v}
+                        rt[k_] += o
+                rd["split"] = {k_: v for k_ in KINDS for v in [_r(rs[k_], 2)] if v}
+                rd["tail"] = {k_: v for k_ in KINDS for v in [_r(rt[k_], 2)] if v}
             n_model = sum(1 for x in per_agent.get(s, ()) if x[2] == "model")
             agents_out.append({"sub": s, "name": nm[s], "n_model": n_model, "split": split[s]})
         first = rounds_out[0]["t0"] if rounds_out else t_end
@@ -579,7 +584,7 @@ def build_cpu(raw, rollout, T0, ts, proc_series):
         kids.append(round(r["kids"] / dt, 3))
         nbox.append(sum(1 for _ in (r.get("box") or {})))
     rnd = lambda v: [round(x, 3) for x in v]  # noqa: E731
-    box_tot = [round(sum(box[k][i] for k in box), 3) for i in range(len(cpu))]
+    box_tot = [round(sum(col), 3) for col in zip(*box.values())] if box else [0] * len(cpu)
     proc = None
     if proc_series and ts:
         proc = {"t": [round(x - T0, 2) for x in ts], "cores": {k: [None if x is None else round(x / 100, 3) for x in v["cpu_pct"]] for k, v in proc_series.items()
@@ -604,10 +609,10 @@ def build_box_spy(raw, T0, top=12):
         if f.startswith("teams-") and f.endswith(".jsonl") and not f.startswith("teams-sampler"):
             recs += [r for r in jl(os.path.join(d, f)) if r["k"] in ("tbspy", "tbspy_end", "tbspy_skip")]
     ends = {r["pid"]: r for r in recs if r["k"] == "tbspy_end"}
-    out = []
-    for r in recs:
-        if r["k"] != "tbspy":
-            continue
+    spies = [r for r in recs if r["k"] == "tbspy"]
+
+    def read(r):
+        """One process's samples (stack -> count) and the end of its sampler's log."""
         cnt = collections.Counter()
         path = os.path.join(raw, r["file"])
         for line in open(path, errors="replace") if os.path.exists(path) else ():
@@ -615,6 +620,13 @@ def build_box_spy(raw, T0, top=12):
             if st and n.isdigit():
                 cnt[st] += int(n)
         log = (open(path + ".log", errors="replace").read()[-300:] if os.path.exists(path + ".log") else "").strip()
+        return cnt, log
+
+    # thousands of small files (GBs in a long run): read on threads, the file system's latency is most of the cost
+    with concurrent.futures.ThreadPoolExecutor(16) as pool:
+        got = list(pool.map(read, spies))
+    out = []
+    for r, (cnt, log) in zip(spies, got):
         e = ends.get(r["pid"], {})
         team, _, agent = r["key"].partition("/")
         out.append({"key": r["key"], "team": team, "agent": agent, "pid": r["pid"], "cmd": r.get("cmd"), "t0": _r(r["t"] - T0, 2),
