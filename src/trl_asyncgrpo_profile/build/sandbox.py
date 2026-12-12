@@ -28,7 +28,9 @@ order): their event loop's lag (`lag`), the loop thread's CPU (`lcpu`), their ca
 thread only. Host names stay out of the bundle: a server's host is an index, 0, 1, ... in file order.
 """
 
+import bisect
 import collections
+import math
 import os
 import re
 
@@ -1037,14 +1039,28 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
     series = None
     if ts and m.boxes:
         series = {k: [0] * len(ts) for k in ("starting", "idle", "busy", "stopping", "waiting")}
+        xs = [t - T0 for t in ts]
+        ordered = all(x <= y for x, y in zip(xs, xs[1:]))
+        row = {}
+        for i, g in enumerate(cols["sb"]):
+            row.setdefault(g, i)
         for g, b in m.boxes.items():
-            i = cols["sb"].index(g)
+            i = row[g]
             a, up = cols["t_ask"][i], cols["t_up"][i]
             d0, d1 = cols["t_down0"][i], cols["t_down1"][i]
             sw = cols["start_wait"][i] or 0
-            busy = [(r["t0"] - T0, r["t1"] - T0) for r in m.rows[g] if (r.get("a") or {}).get("phase") not in ("start", "teardown")]
-            for j, t in enumerate(ts):
-                x = t - T0
+            # its calls merged, to find the one running at a tick by bisection
+            busy = merge((r["t0"] - T0, r["t1"] - T0) for r in m.rows[g] if (r.get("a") or {}).get("phase") not in ("start", "teardown") and r["t1"] > r["t0"])
+            starts = [p for p, _ in busy]
+            # only the ticks from the box's first stamp to its last count it (all of them if the ticks are out of order)
+            lo = min((v for v in (a, up, d0) if v is not None), default=None)
+            if lo is None:
+                continue
+            ends = [e for s, e in ((a, up), (d0, d1), (up, d0)) if s is not None]
+            hi = math.inf if None in ends else max(ends)
+            j0, j1 = (bisect.bisect_left(xs, lo), bisect.bisect_left(xs, hi)) if ordered else (0, len(xs))
+            for j in range(j0, j1):
+                x = xs[j]
                 if a is not None and a <= x and (up is None or x < up):
                     series["starting"][j] += 1
                     if x < a + sw:
@@ -1052,7 +1068,8 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
                 elif d0 is not None and d0 <= x and (d1 is None or x < d1):
                     series["stopping"][j] += 1
                 elif up is not None and up <= x and (d0 is None or x < d0):
-                    key = "busy" if any(p <= x < q for p, q in busy) else "idle"
+                    k = bisect.bisect_right(starts, x) - 1
+                    key = "busy" if k >= 0 and x < busy[k][1] else "idle"
                     series[key][j] += 1
         # a cap only when the OpenEnv server has one set: its sessions, and (OpenEnv) its sandbox starts at once
         if m.caps.get("MAX_CONCURRENT_ENVS"):
