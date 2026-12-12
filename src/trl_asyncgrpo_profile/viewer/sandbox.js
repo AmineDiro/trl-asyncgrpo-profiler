@@ -534,8 +534,8 @@ function sbxSplit(r, T) {
   // a team: its agents run in rounds on one clock, so one rollout-wide phase sentence would mix them; the Teams
   // section cuts each agent's time and the rounds
   if (sbTeam(r)) {
-    const t = R.teams?.teams.find((x) => x.ro === r.id), nm = t ? t.agents.reduce((a, x) => a + x.n_model, 0) : r.nModel;
-    return `<div class="sbx-split"><div class="small sbx-sum">A team of ${r.lanes?.length || r.gs.length} agents${t ? `: ${fmtS(t.wall)}${t.open ? " so far (still running when the capture ended)" : ""}, ${t.rounds.length} round${t.rounds.length === 1 ? "" : "s"}, ${nm} model calls` : ""}. The single-agent split (phases, start-up, own time) does not apply to a team: each agent's states, the round barriers and who held them are in ${t ? `<button class="tm-go" data-i="${t.i}">Drilldown → Teams, rollout ${r.id}</button>` : "Drilldown → Teams (not in this capture)"}.</div></div>`;
+    const t = R.teams?.teams.find((x) => x.ro === r.id), nm = t ? t.n_model : r.nModel;
+    return `<div class="sbx-split"><div class="small sbx-sum">A team of ${r.lanes?.length || r.gs.length} agents${t ? `: ${fmtS(t.wall)}${t.open ? " so far (still running when the capture ended)" : ""}, ${t.n_rounds} round${t.n_rounds === 1 ? "" : "s"}, ${nm} model calls` : ""}. The single-agent split (phases, start-up, own time) does not apply to a team: each agent's states, the round barriers and who held them are in ${t ? `<button class="tm-go" data-i="${t.i}">Drilldown → Teams, rollout ${r.id}</button>` : "Drilldown → Teams (not in this capture)"}.</div></div>`;
   }
   const seg = (s, total, labels) => `<i style="flex:${s.v};${s.c ? `background:${s.c}` : ""}" class="${s.hat === "own" ? "hw-own" : s.hat ? "hw" : ""}" data-k="${s.k}" data-s="${s.v}" data-tip="${esc(`${s.l}: ${fmtS(s.v)}, ${pct(s.v / total, s.v / total < 0.1 ? 1 : 0)} of ${s.of}${s.why ? `. ${s.why}` : ""}`)}"><em data-mid="${esc(labels[1])}" data-short="${esc(labels[2])}">${esc(labels[0])}</em></i>`;
   let h = `<div class="sbx-split"><div class="small sbx-sum">${sbxSentence(r, T, ph)}</div>`;

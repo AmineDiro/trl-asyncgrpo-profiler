@@ -75,14 +75,30 @@ short_description: Profiled AsyncGRPO training runs
 Profiles of TRL AsyncGRPOTrainer runs, captured with trl-asyncgrpo-profile and published with `agprof push --space`.
 """
 B64 = ".b64.txt"
+PIECES, PIECE = ".agprof.pieces/", 1 << 20
+
+
+def bundle_pieces(path):
+    """A bundle as a Space serves it: `runs/<name>.agprof.pieces/` holding the file in base64 text pieces of PIECE bytes
+    (`NNNN.b64.txt`) and `info.json` ({"size", "piece"}), so the viewer fetches only the pieces with the members it
+    reads. Returns (directory, {path in the Space: bytes})."""
+    import base64
+
+    base = f"runs/{os.path.basename(path)[: -len('.agprof')]}{PIECES}"
+    with open(path, "rb") as f:
+        data = f.read()
+    out = {f"{base}{j:04d}{B64}": base64.b64encode(data[a : a + PIECE]) for j, a in enumerate(range(0, len(data), PIECE))}
+    out[base + "info.json"] = json.dumps({"size": len(data), "piece": PIECE}).encode()
+    return base, out
 
 
 def push_space(bundles, space, private=True, title=None, remove=(), viewer_dir=None):
     """Publish runs as a static Space: the viewer, each bundle, and an index of every run in the Space, in one commit.
 
-    Bundles are stored as text (base64 of the .agprof, `runs/<name>.agprof.b64.txt`). A static Space serves text files
-    from its own origin but sends binary files through a redirect to the Hub's large-file store on another origin; in
-    a private Space the page cannot count on that hop. The viewer reads the text form whole.
+    Bundles are stored as text, in pieces (`bundle_pieces`). A static Space serves text files from its own origin but
+    sends binary files through a redirect to the Hub's large-file store on another origin; in a private Space the page
+    cannot count on that hop. The viewer fetches the pieces it needs. Runs pushed before the pieces, one base64 file
+    each (`runs/<name>.agprof.b64.txt`), are kept as they are, and the viewer reads those whole.
     """
     import base64
     import re
@@ -90,21 +106,34 @@ def push_space(bundles, space, private=True, title=None, remove=(), viewer_dir=N
 
     hf = _hub()
     api = hf.HfApi()
-    new = {f"runs/{os.path.basename(p)}{B64}": p for p in bundles}
+    new = {}   # directory -> (bundle, {file: bytes})
+    for p in bundles:
+        base, out = bundle_pieces(p)
+        new[base] = (p, out)
+    old_b64 = {d[: -len(PIECES)] + ".agprof" + B64 for d in new}   # the same runs pushed in one piece before
     try:
         api.create_repo(space, repo_type="space", space_sdk="static", private=private, exist_ok=True)
         files = api.list_repo_files(space, repo_type="space")
         rows, ops, removed = [], [], []
         with tempfile.TemporaryDirectory() as tmp:
-            for f in files:
-                if not f.endswith(".agprof" + B64) or f in new:
+            # runs in pieces: their rows from the Space's index; runs in one base64 file: read back for their row
+            listed = {}
+            if "index.json" in files:
+                with open(hf.hf_hub_download(space, "index.json", repo_type="space")) as f:
+                    listed = {r["file"]: r for r in json.load(f)}
+            dirs = sorted({f[: f.index(PIECES) + len(PIECES)] for f in files if PIECES in f})
+            for f in dirs + [f for f in files if f.endswith(".agprof" + B64)]:
+                if f in new or f in old_b64 or (f in dirs and f not in listed):
                     continue
-                local = os.path.join(tmp, os.path.basename(f)[: -len(B64)])
-                with open(hf.hf_hub_download(space, f, repo_type="space")) as src, open(local, "wb") as dst:
-                    dst.write(base64.b64decode(src.read()))
-                row = index_row(local, f)
-                if {row.get("name"), row.get("label"), os.path.basename(local), os.path.basename(local)[: -len(".agprof")]} & set(remove):
-                    ops.append(hf.CommitOperationDelete(path_in_repo=f))
+                if f in dirs:
+                    row, stem = listed[f], os.path.basename(f[: -len(PIECES)])
+                else:
+                    local = os.path.join(tmp, os.path.basename(f)[: -len(B64)])
+                    with open(hf.hf_hub_download(space, f, repo_type="space")) as src, open(local, "wb") as dst:
+                        dst.write(base64.b64decode(src.read()))
+                    row, stem = index_row(local, f), os.path.basename(local)[: -len(".agprof")]
+                if {row.get("name"), row.get("label"), stem, stem + ".agprof"} & set(remove):
+                    ops += [hf.CommitOperationDelete(path_in_repo=x) for x in files if x == f or (f in dirs and x.startswith(f))]
                     removed.append(row.get("name"))
                 else:
                     rows.append(row)
@@ -112,10 +141,11 @@ def push_space(bundles, space, private=True, title=None, remove=(), viewer_dir=N
             if missing and not new:
                 names = ", ".join(sorted(str(r.get("name")) for r in rows)) or "none"
                 raise Fail(f"no run named {', '.join(sorted(missing))} in {space} (runs there: {names})")
-            for f, p in new.items():
-                rows.append(index_row(p, f))
-                with open(p, "rb") as src:
-                    ops.append(hf.CommitOperationAdd(path_in_repo=f, path_or_fileobj=base64.b64encode(src.read())))
+            for base, (p, out) in new.items():
+                rows.append(index_row(p, base))
+                ops += [hf.CommitOperationAdd(path_in_repo=f, path_or_fileobj=data) for f, data in out.items()]
+                # pieces of an earlier push of this run beyond the new last one, and the run's old one-piece form
+                ops += [hf.CommitOperationDelete(path_in_repo=x) for x in files if (x.startswith(base) and x not in out) or x == base[: -len(PIECES)] + ".agprof" + B64]
         rows.sort(key=lambda r: r.get("date", ""), reverse=True)
         if title is None and "README.md" in files:  # keep the title the Space already has
             with open(hf.hf_hub_download(space, "README.md", repo_type="space")) as f:

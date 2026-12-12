@@ -5,6 +5,7 @@ const AG = (() => {
   const TYPES = { f64: Float64Array, f32: Float32Array, i32: Int32Array, u32: Uint32Array, u8: Uint8Array };
   const INT_NONE = -2147483648;
   const TAIL = 65536;
+  const GAP = 64 << 10;
   const T = { marks: [] };   // timing marks: [what, ms]
   const mark = (what, t0) => T.marks.push([what, Math.round((performance.now() - t0) * 10) / 10]);
 
@@ -12,9 +13,31 @@ const AG = (() => {
   const bufferSource = (buf) => ({ size: buf.byteLength, read: async (a, b) => buf.slice(a, b) });
   const fileSource = (file) => ({ size: file.size, name: file.name, read: (a, b) => file.slice(a, b).arrayBuffer() });
   async function urlSource(url, headers = {}) {
-    // A bundle published as text (base64 of the .agprof, `agprof push --space`): one plain request to the page's own
-    // origin, read whole. A static Space serves text itself but sends binary files through a redirect to another
-    // origin, where neither Range nor the private Space's access can be relied on.
+    // A bundle published as text (`agprof push --space`): plain requests to the page's own origin. A static Space serves
+    // text itself but sends binary files through a redirect to another origin, where neither Range nor the private
+    // Space's access can be relied on. In pieces (hub.bundle_pieces): info.json, then only the pieces a read covers.
+    if (/\.agprof\.pieces\/$/.test(url)) {
+      const get = async (u) => { const r = await fetch(url + u, { headers }); if (!r.ok) throw new Error(`${url + u}: HTTP ${r.status}`); return r; };
+      const { size, piece } = await (await get("info.json")).json(), got = new Map();
+      const pieceAt = (j) => {
+        if (!got.has(j)) got.set(j, get(String(j).padStart(4, "0") + ".b64.txt").then(async (r) => {
+          const bin = atob((await r.text()).trim()), u8 = new Uint8Array(bin.length);
+          for (let k = 0; k < bin.length; k++) u8[k] = bin.charCodeAt(k);
+          return u8;
+        }));
+        return got.get(j);
+      };
+      return {
+        size,
+        read: async (a, b) => {
+          const out = new Uint8Array(b - a), j0 = Math.floor(a / piece), j1 = Math.floor((b - 1) / piece);
+          const ps = await Promise.all(Array.from({ length: j1 - j0 + 1 }, (_, i) => pieceAt(j0 + i)));
+          ps.forEach((u8, i) => { const at = (j0 + i) * piece, x = Math.max(a, at), y = Math.min(b, at + u8.length); out.set(u8.subarray(x - at, y - at), x - a); });
+          return out.buffer;
+        },
+      };
+    }
+    // one base64 file, read whole (a Space pushed before the pieces)
     if (/\.b64\.txt(\?|$)/.test(url)) {
       const r = await fetch(url, { headers });
       if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
@@ -29,14 +52,30 @@ const AG = (() => {
     const cr = /\/(\d+)\s*$/.exec(r.headers.get("Content-Range") || "");
     if (r.status !== 206 || !cr) return bufferSource(buf);          // server ignored Range: we hold the whole file
     const size = +cr[1], tail0 = size - buf.byteLength;
+    // Reads asked in the same tick go out as few requests: sorted, and joined when less than GAP lies between two.
+    // Each request costs a round trip, and a browser sends at most six at a time to one host (over a forwarded port,
+    // a first view's dozen entries otherwise wait in line).
+    let queue = [];
+    const flush = () => {
+      const q = queue.sort((x, y) => x.a - y.a);
+      queue = [];
+      for (let i = 0; i < q.length; ) {
+        let j = i + 1, end = q[i].b;
+        while (j < q.length && q[j].a <= end + GAP) end = Math.max(end, q[j++].b);
+        const group = q.slice(i, j), start = q[i].a;
+        i = j;
+        fetch(url, { headers: { ...headers, Range: `bytes=${start}-${end - 1}` } }).then(async (p) => {
+          if (!p.ok) throw new Error(`${url}: HTTP ${p.status}`);
+          const got = await p.arrayBuffer(), off = p.status === 206 ? start : 0;   // 200: Range ignored, the whole file
+          for (const g of group) g.ok(got.slice(g.a - off, g.b - off));
+        }).catch((e) => group.forEach((g) => g.no(e)));
+      }
+    };
     return {
       size, tail: buf,
-      read: async (a, b) => {
-        if (a >= tail0) return buf.slice(a - tail0, b - tail0);
-        const p = await fetch(url, { headers: { ...headers, Range: `bytes=${a}-${b - 1}` } });
-        if (p.status === 206) return p.arrayBuffer();
-        if (!p.ok) throw new Error(`${url}: HTTP ${p.status}`);
-        return (await p.arrayBuffer()).slice(a, b);                  // Range ignored on this request
+      read: (a, b) => {
+        if (a >= tail0) return Promise.resolve(buf.slice(a - tail0, b - tail0));
+        return new Promise((ok, no) => { if (!queue.length) setTimeout(flush, 0); queue.push({ a, b, ok, no }); });
       },
     };
   }
@@ -181,7 +220,7 @@ const AG = (() => {
     const got = new Map();
     run.extra = (k) => {
       if (!run.has(k)) return Promise.resolve(null);
-      if (!got.has(k)) got.set(k, extra(M.extras[k]).catch((e) => {
+      if (!got.has(k)) got.set(k, (b.early?.[k] || extra(M.extras[k])).catch((e) => {   // early: read before the run (story.js: quickTeams)
         // a member over ~512 MB decodes to a string longer than the browser allows: say so, the view stays visible
         const mb = Math.round(memberBytes(M.extras[k]) / 1e6);
         failed[k] = k === "teams" && (mb > 400 || e instanceof RangeError) ? `Teams data too large for the browser (${mb} MB): open it with agprof view, which serves it in pieces` : `${mb} MB, ${e.message}`;

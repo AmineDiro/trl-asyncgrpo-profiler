@@ -18,7 +18,7 @@ function prepTools() {
   // several declared pools (for example one for tool calls and one for grading): calls name theirs in the `pool`
   // attribute; the limit shown on the lane is the total
   const lim = Object.entries(T.limits || {});
-  R.tl = { n, T, A, limit: lim.reduce((a, [, v]) => a + v, 0) || null, pools: lim.length > 1 ? lim.map(([name, size]) => ({ name, size })) : null, byRo: new Map() };
+  R.tl = { n, T, A, names: T.names, limit: lim.reduce((a, [, v]) => a + v, 0) || null, pools: lim.length > 1 ? lim.map(([name, size]) => ({ name, size })) : null, byRo: new Map() };
   for (let i = 0; i < n; i++) { const r = T.ro[i]; if (r >= 0) { if (!R.tl.byRo.has(r)) R.tl.byRo.set(r, []); R.tl.byRo.get(r).push(i); } }
   const S = R.series.tools || {};
   R.tl.maxWait = arrMax((S.waiting || []).map((v) => v || 0), 1);
@@ -71,9 +71,11 @@ function parkedAt(t) {
 }
 // Up to three bands on one time axis, each with its own scale and its label on the left: tasks parked (task waits, not
 // calls), calls waiting, calls running. The running band ends at the pool size only when the bundle has a limit.
+// calls that take every slot, [tq, t0, t1]: from the calls once read, else the bundle's overview
+const toolsExcl = () => (R.tl ? slotLayout().excl.map((i) => [R.tl.T.tq[i], R.tl.T.t0[i], R.tl.T.t1[i]]) : R.tools_overview?.excl || []);
 function drawToolsLane(ctx, X, r, v0, v1, clipL, w) {
-  const S = R.series.tools, tl = R.tl; if (!S || !tl) return;
-  const { T } = tl, sl = slotLayout();
+  const S = R.series.tools, tl = toolsHead(); if (!S || !tl) return;
+  const excl = toolsExcl();
   const [i0, i1] = idxRange(v0, v1), a = Math.max(0, i0 - 1), b = Math.min(R.st.length, i1 + 1);
   const area = (arr, y0, hh, max, color) => {
     let open = false; ctx.beginPath();
@@ -90,7 +92,7 @@ function drawToolsLane(ctx, X, r, v0, v1, clipL, w) {
   if (S.parked) bands.push({ arr: S.parked, max: tl.maxPark, color: cssv("--c-other"), label: `tasks parked, not calls: up to ${fmtI(tl.maxPark)}` });
   if (S.waiting && (tl.anyWait || tl.limit)) bands.push({ arr: S.waiting, max: tl.maxWait, color: cssv("--c-wait"), label: `calls ${tl.waitWord}: up to ${fmtI(tl.maxWait)}` });
   if (S.running && tl.n) bands.push({ arr: S.running, max: tl.cap, color: cssv("--c-score"), label: tl.limit ? `calls running, of ${fmtI(tl.limit)} slots` : "calls running (no limit)", limit: !!tl.limit });
-  const top = r.y + 4 + (sl.excl.length ? LANE.exH + 2 : 0), H = r.y + r.h - 3 - top, bh = H / Math.max(1, bands.length);
+  const top = r.y + 4 + (excl.length ? LANE.exH + 2 : 0), H = r.y + r.h - 3 - top, bh = H / Math.max(1, bands.length);
   ctx.font = `11px ${cssv("--font-mono")}`; ctx.textBaseline = "alphabetic";
   bands.forEach((bd, j) => {
     const y0 = top + (j + 1) * bh - 1, hh = bh - 14;
@@ -101,9 +103,9 @@ function drawToolsLane(ctx, X, r, v0, v1, clipL, w) {
     ctx.fillStyle = cssv("--muted"); ctx.fillText(bd.label, clipL + 4, y0 - hh - 3);
   });
   // calls that take every slot: hatched while collecting the slots, solid while running with all of them
-  for (const i of sl.excl) {
-    if (T.t1[i] < v0 || T.tq[i] > v1) continue;
-    const xq = X(T.tq[i]), x0 = X(T.t0[i]), x1 = X(T.t1[i]);
+  for (const [tq, t0, t1] of excl) {
+    if (t1 < v0 || tq > v1) continue;
+    const xq = X(tq), x0 = X(t0), x1 = X(t1);
     ctx.fillStyle = hatch(ctx, cssv("--c-pause")); ctx.fillRect(xq, r.y + 2, Math.max(1, x0 - xq), LANE.exH);
     ctx.fillStyle = cssv("--c-pause"); ctx.fillRect(x0, r.y + 2, Math.max(1.5, x1 - x0), LANE.exH);
   }
@@ -111,7 +113,12 @@ function drawToolsLane(ctx, X, r, v0, v1, clipL, w) {
   if (p && p.t1 >= v0 && p.tq <= v1) { ctx.strokeStyle = cssv("--ink"); ctx.lineWidth = 1.5; ctx.strokeRect(X(p.tq), r.y + 1, Math.max(2, X(p.t1) - X(p.tq)), r.h - 3); ctx.lineWidth = 1; }
 }
 function toolsLaneTip(card, t, k) {
-  const S = R.series.tools, tl = R.tl; if (!S || !tl) return "";
+  const S = R.series.tools, tl = toolsHead(); if (!S || !tl) return "";
+  if (!R.tl) {   // the calls not read: the sampled counts at the cursor (exact, and by tool, once the Tools view has read them)
+    const run = S.running?.[k] ?? 0, wait = S.waiting?.[k] ?? 0, parked = S.parked?.[k] ?? 0;
+    const head = [tl.n ? `${fmtI(run)} call${run === 1 ? "" : "s"} running, ${fmtI(wait)} ${tl.waitWord}` : "", tl.tw ? `${fmtI(parked)} task${parked === 1 ? "" : "s"} parked` : ""].filter(Boolean).join(" · ");
+    return card(wait ? cssv("--c-wait") : parked ? cssv("--c-other") : cssv("--c-score"), head, `<span class="small">sampled once a second; open the Tools view for the calls by tool</span>`);
+  }
   const { T, A } = tl, sl = slotLayout(), wk = waitingAt(t), run = runningAt(t), wait = wk.reduce((x, y) => x + y, 0);   // exact at the cursor, not the nearest sample
   const park = parkedAt(t), parked = [...park.values()].reduce((x, y) => x + y, 0);
   if (!tl.n && !tl.tw) return card(cssv("--soft"), "nothing recorded here", "");
@@ -135,38 +142,74 @@ function toolsLaneTip(card, t, k) {
 
 // ---------------------------------------------------------------- drilldown tab
 function paneTools(p) {
-  const tl = R.tl;
+  const tl = toolsHead();
   if (!tl) { p.innerHTML = `<p class="small">Tool calls were not captured in this run. Wrap tool code in <code>tool_span()</code>, or use TRL's stock tool calling, to record them.</p>`; return; }
   const subs = [["overview", "Overview"], ["flame", "Tool time flame"], ["cpu", "CPU stacks in tool code"], ["calls", "Calls"], ["rollout", "One rollout"]];
   p.innerHTML = `<div class="seg" id="tool-sub" style="margin:10px 0">${subs.map(([k, l]) => `<button data-k="${k}" aria-pressed="${k === TOOLS.sub}">${l}</button>`).join("")}</div><div id="tool-pane"></div>`;
   $$("#tool-sub button", p).forEach((b) => (b.onclick = () => { TOOLS.sub = b.dataset.k; paneTools(p); }));
   const q = $("#tool-pane", p);
+  if (!R.tl && TOOLS.sub !== "overview") return toolsLater(q, () => paneTools(p));   // every other tab reads the calls
   ({ overview: toolOverview, flame: toolFlame, cpu: toolCpu, calls: toolCalls, rollout: toolRollout })[TOOLS.sub](q);
 }
 // numbers only: sorted as a typed array, natively, several times faster than with a comparator
 const quant = (v, q) => { if (!v.length) return null; const s = v.every((x) => typeof x === "number") ? Float64Array.from(v).sort() : [...v].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.floor(q * s.length))]; };
 const hatchCss = (c) => `repeating-linear-gradient(135deg, ${c} 0 2px, color-mix(in srgb, ${c} 25%, transparent) 2px 6px)`;
 
-function toolOverview(p) {
-  const { T, A } = R.tl, S = STATS, idx = toolsIn(S.w0, S.w1).filter((i) => !R.tl.dup(i)), sh = toolShare(S.w0, S.w1);
+// What the Overview draws over [w0, w1], as data: from the calls once they are read; build/tools_overview.py computes
+// the same for the window the page opens on, so the view opens without them.
+function toolsOverviewData(w0, w1) {
+  const { T, A } = R.tl, inw = toolsIn(w0, w1), idx = inw.filter((i) => !R.tl.dup(i));
   const by = T.names.map(() => ({ wait: [], run: [], fail: 0 }));
   for (const i of idx) { const b = by[T.name[i]], [w, r] = R.tl.wr(i); b.wait.push(w); b.run.push(r); if (!T.ok[i]) b.fail++; }
-  const sum = (v) => v.reduce((a, b) => a + b, 0);
-  const maxTot = arrMax(by.map((b) => sum(b.wait) + sum(b.run)), 1e-9);
+  const sum = (v) => v.reduce((a, b) => a + b, 0), rows = [];
+  by.forEach((b, k) => { if (b.run.length) rows.push([k, b.run.length, b.fail, sum(b.wait), sum(b.run), quant(b.wait, 0.5), quant(b.wait, 0.9), arrMax(b.wait), quant(b.run, 0.5), quant(b.run, 0.9), arrMax(b.run)]); });
   // task-seconds of the rollouts in the window: their wall time times the tasks a rollout runs (1 unless it runs several)
-  const tpr = R.tl.tw?.tasks && R.rollouts?.t0?.length ? Math.max(1, R.tl.tw.tasks / R.rollouts.t0.length) : 1, taskS = sh ? sh.wall * tpr : 0;
+  const tpr = R.tl.tw?.tasks && R.rollouts?.t0?.length ? Math.max(1, R.tl.tw.tasks / R.rollouts.t0.length) : 1;
+  // the 15 longest waits, with what each waited behind
+  const waited = inw.filter((i) => T.t0[i] - T.tq[i] > 0).sort((a, b) => T.t0[b] - T.tq[b] - (T.t0[a] - T.tq[a])).slice(0, 15);
+  const waits = waited.map((i) => [T.tq[i], T.t0[i], T.t1[i], T.name[i], A(i).db ? A(i).db : null, R.tl.limit ? waitedBehind(i) : null]);
+  // the slowest rollouts
+  const Ro = R.rollouts, cand = [];
+  if (Ro?.t0) for (let i = 0; i < Ro.t0.length; i++) if (Ro.t1[i] >= w0 && Ro.t0[i] <= w1) cand.push(i);
+  cand.sort((a, b) => Ro.t1[b] - Ro.t0[b] - (Ro.t1[a] - Ro.t0[a]));
+  const slow = cand.slice(0, 12).map((i) => [Ro.id[i], Ro.g[i], Ro.t0[i], Ro.t1[i], Ro.gen_s[i], Ro.split?.[i]]);
+  return { n: idx.length, sh: toolShare(w0, w1), tpr, by: rows, maxTot: arrMax(by.map((b) => sum(b.wait) + sum(b.run)), 1e-9), waits, slow };
+}
+// The words around the numbers (pool, waiting, whether any call waited): from the calls once read, else from the
+// overview the bundle carries.
+function toolsHead() {
+  if (R.tl) return R.tl;
+  const O = R.tools_overview; if (!O) return null;
+  if (R._th?.O === O) return R._th;
+  const limit = Object.values(O.limits || {}).reduce((a, v) => a + v, 0) || null, S = R.series.tools || {}, top = (k) => arrMax((S[k] || []).map((v) => v || 0), 1);
+  return (R._th = { O, names: O.names, n: O.n, limit, waitWord: limit ? "waiting for a slot" : "waiting", anyWait: (S.waiting || []).some((v) => v > 0), tw: R.task_waits?.t0 ? R.task_waits : null,
+    maxWait: top("waiting"), maxPark: top("parked"), cap: limit || top("slots_held") });
+}
+// the Overview's data for the current window: the bundle's while that window is the one it was computed for
+const toolsData = () => (R.tl ? toolsOverviewData(STATS.w0, STATS.w1) : R.tools_overview?.window[0] === STATS.w0 && R.tools_overview.window[1] === STATS.w1 ? R.tools_overview.data : null);
+// a part of the Tools view that needs the calls: a loading line, the read, then `again`
+function toolsLater(el, again) {
+  el.innerHTML = `<p class="small ld">Loading the tool calls…</p>`;
+  need("tools").then(() => { if (el.isConnected) again(); });
+}
+
+function toolOverview(p) {
+  const TH = toolsHead(), O = toolsData();
+  if (!O) return toolsLater(p, () => toolOverview(p));   // another window than the bundle's
+  const sh = O.sh, tpr = O.tpr, taskS = sh ? sh.wall * tpr : 0;
   let h = "";
   // on a sandbox run every rollout second is a sandbox call: these shares say little there, the drilldown's Sandboxes section says it in seconds by phase
   const fold = [];
-  if (R.sbx) h += `<p class="small" style="margin:6px 0">This run has sandboxes: their rollouts, phases, commands and stacks are in the drilldown's <b>Sandboxes</b> section. <button id="tool-sbx">Open Sandboxes</button></p>`;
+  const sbx = R.sbx || sbxPending();
+  if (sbx) h += `<p class="small" style="margin:6px 0">This run has sandboxes: their rollouts, phases, commands and stacks are in the drilldown's <b>Sandboxes</b> section. <button id="tool-sbx">Open Sandboxes</button></p>`;
   const at0 = h.length;
   if (sh) {
-    const seg = [["generating (waiting for vLLM)", sh.gen, stageColor("generating"), false], [R.tl.limit ? "calls waiting for a slot" : "calls waiting", sh.wait, cssv("--c-wait"), true], ["calls running", sh.run, cssv("--c-score"), false], ["other (prompting, parsing, queueing)", sh.other, cssv("--c-other"), false]];
+    const seg = [["generating (waiting for vLLM)", sh.gen, stageColor("generating"), false], [TH.limit ? "calls waiting for a slot" : "calls waiting", sh.wait, cssv("--c-wait"), true], ["calls running", sh.run, cssv("--c-score"), false], ["other (prompting, parsing, queueing)", sh.other, cssv("--c-other"), false]];
     h += `<h4 class="th">Where rollout time goes <span class="small">${fmtN(sh.n)} rollouts in the window, ${fmtS(sh.wall / sh.n)} each on average</span></h4>
       <div class="tbar">${seg.map(([l, v, c, hat]) => (v > 0.002 ? `<i style="flex:${v};background:${hat ? hatchCss(c) : c}" data-tip="${esc(l)}: ${pct(v, 1)} of rollout wall time"></i>` : "")).join("")}</div>
       <div class="legend" style="border:0;padding:4px 0 0">${seg.map(([l, v, c, hat]) => `<span><i style="background:${hat ? hatchCss(c) : c}"></i>${l} <b>${pct(v, 1)}</b></span>`).join("")}</div>`;
   }
-  if (R.sbx && sh) { fold.push(h.slice(at0)); h = h.slice(0, at0); }
+  if (sbx && sh) { fold.push(h.slice(at0)); h = h.slice(0, at0); }
   if (sh && sh.req > sh.genS * 1.05) h += `<p class="small" style="margin-top:6px">These rollouts run several requests at once: <b>${(sh.req / sh.genS).toFixed(2)}</b> in flight on average while a rollout generates. "Generating" is the time with at least one request in flight, and each second of a rollout is counted once (generating, else a tool running, else a call waiting).</p>`;
   h += taskTimeHtml();
   const TS = R.task_samples;
@@ -178,7 +221,7 @@ function toolOverview(p) {
     h += `<h4 class="th">Where in a rollout the time sits <span class="small">known for any loop: the gaps around the generation requests, whatever the code does in them</span></h4>
       <div class="tbar">${ph.map(([l, v, c]) => (v > 0.002 ? `<i style="flex:${v};background:${c}" data-tip="${esc(l)}: ${pct(v, 1)} of rollout wall time"></i>` : "")).join("")}</div>
       <div class="legend" style="border:0;padding:4px 0 0">${ph.map(([l, v, c]) => `<span><i style="background:${c}"></i>${l} <b>${pct(v, 1)}</b></span>`).join("")}</div>`;
-    if (R.sbx) { fold.push(h.slice(at)); h = h.slice(0, at); }
+    if (sbx) { fold.push(h.slice(at)); h = h.slice(0, at); }
   }
   if (fold.length) h += `<details style="margin-top:8px"><summary class="small" style="cursor:pointer">Rollout time as shares of tool calls and generation (the tool-call view; on a sandbox run the Sandboxes section splits it by phase)</summary>${fold.join("")}</details>`;
   if (R.waits?.groups?.length) {
@@ -187,40 +230,41 @@ function toolOverview(p) {
   // records the automatic capture did not write: say so next to the numbers they are missing from
   const ac = R.meta?.summary?.auto_capture?.counts, lost = ac ? (ac.dropped_rate_cap || 0) + (ac.dropped_global_cap || 0) : 0;
   if (lost || ac?.hook_errors) h += `<p class="small" style="margin-top:10px"><b class="r">Incomplete:</b> ${lost ? `${fmtN(lost)} automatic records were dropped by the rate cap (${fmtN(ac.dropped_rate_cap || 0)} per name, ${fmtN(ac.dropped_global_cap || 0)} overall), so calls and waits below are undercounted where the same call ran more than ${fmtN(R.meta.summary.auto_capture.max_records_per_s || 500)} times a second. ` : ""}${ac?.hook_errors ? `${fmtN(ac.hook_errors)} records were lost to errors inside the capture hooks.` : ""}</p>`;
-  if (!R.tl.n) { p.innerHTML = h + `<p class="small" style="margin-top:12px">No tool call was recorded in this run: no stock tool call, no thread-pool call inside a rollout, and no <code>tool_span</code>. A tool that is a plain function called inside a custom rollout loop is not seen without a <code>tool_span</code>.</p><h4 class="th">Slowest rollouts in the window</h4><div id="tool-slow"></div>`; tipify(p); toolSbxBtn(p); slowestRollouts(p); return; }
-  h += `<h4 class="th">By tool <span class="small">${fmtN(idx.length)} calls in the window. Hatched = ${R.tl.waitWord}, solid = running. The last column is the calls' seconds over the task-seconds of the rollouts in the window${tpr > 1.05 ? ` (${tpr.toFixed(1)} tasks per rollout)` : ""}.</span></h4><table class="ttab"><thead><tr><th>Tool</th><th>Calls</th><th>Failed</th><th>Wait p50</th><th>Wait p90</th><th>Wait max</th><th>Run p50</th><th>Run p90</th><th>Run max</th><th style="width:30%">Share of task time</th></tr></thead><tbody>`;
-  T.names.forEach((nm, k) => {
-    const b = by[k]; if (!b.run.length) return;
-    const w = sum(b.wait), r = sum(b.run), c = toolColor(k);
+  if (!TH.n) { p.innerHTML = h + `<p class="small" style="margin-top:12px">No tool call was recorded in this run: no stock tool call, no thread-pool call inside a rollout, and no <code>tool_span</code>. A tool that is a plain function called inside a custom rollout loop is not seen without a <code>tool_span</code>.</p><h4 class="th">Slowest rollouts in the window</h4><div id="tool-slow"></div>`; tipify(p); toolSbxBtn(p); slowestRollouts(p, O); return; }
+  h += `<h4 class="th">By tool <span class="small">${fmtN(O.n)} calls in the window. Hatched = ${TH.waitWord}, solid = running. The last column is the calls' seconds over the task-seconds of the rollouts in the window${tpr > 1.05 ? ` (${tpr.toFixed(1)} tasks per rollout)` : ""}.</span></h4><table class="ttab"><thead><tr><th>Tool</th><th>Calls</th><th>Failed</th><th>Wait p50</th><th>Wait p90</th><th>Wait max</th><th>Run p50</th><th>Run p90</th><th>Run max</th><th style="width:30%">Share of task time</th></tr></thead><tbody>`;
+  for (const [k, nRun, fail, w, r, wp50, wp90, wmax, rp50, rp90, rmax] of O.by) {
+    const nm = TH.names[k], c = toolColor(k), maxTot = O.maxTot;
     const sp = (v) => (taskS ? (v / taskS < 0.0005 && v > 0 ? "<0.1%" : pct(v / taskS, 1)) : "–");
-    h += `<tr><td>${SW(c)}${esc(nm)}</td><td>${fmtN(b.run.length)}</td><td>${b.fail ? `<b class="r">${fmtN(b.fail)}</b>` : "0"}</td><td>${fmtS(quant(b.wait, 0.5))}</td><td>${fmtS(quant(b.wait, 0.9))}</td><td>${fmtS(arrMax(b.wait))}</td><td>${fmtS(quant(b.run, 0.5))}</td><td>${fmtS(quant(b.run, 0.9))}</td><td>${fmtS(arrMax(b.run))}</td>
+    h += `<tr><td>${SW(c)}${esc(nm)}</td><td>${fmtN(nRun)}</td><td>${fail ? `<b class="r">${fmtN(fail)}</b>` : "0"}</td><td>${fmtS(wp50)}</td><td>${fmtS(wp90)}</td><td>${fmtS(wmax)}</td><td>${fmtS(rp50)}</td><td>${fmtS(rp90)}</td><td>${fmtS(rmax)}</td>
       <td><div class="tbar s" style="width:${Math.max(2, (100 * (w + r)) / maxTot)}%"><i style="flex:${w};background:${hatchCss(c)}" data-tip="waiting: ${sp(w)} of task time (${fmtS(w)} of call time summed over calls)"></i><i style="flex:${r};background:${c}" data-tip="running: ${sp(r)} of task time (${fmtS(r)} of call time summed over calls)"></i></div><span class="small mono">${sp(w)} waiting · ${sp(r)} running</span></td></tr>`;
-  });
+  }
   h += `</tbody></table>`;
   // The slot view exists only when the bundle has a limit: without one there are no slots to hold.
-  if (R.tl.limit) h += `<h4 class="th">Who holds the slots, and who waits <span class="small">top: calls waiting for a slot. Bottom: one row per slot, one bar per running call.</span></h4><div id="tool-slots"></div>`;
+  if (TH.limit) h += `<h4 class="th">Who holds the slots, and who waits <span class="small">top: calls waiting for a slot. Bottom: one row per slot, one bar per running call.</span></h4><div id="tool-slots"></div>`;
   else h += `<p class="small" style="margin-top:10px">No limit applies to these calls: none was declared and the capture found no semaphore or thread pool that they went through. So there is no pool, no slot, and nothing to queue behind.</p>`;
-  if (R.tl.anyWait) h += `<h4 class="th">Longest waits <span class="small">the 15 calls that waited longest in the window${R.tl.limit ? ", and what they waited behind" : ""}</span></h4><div id="tool-waits"></div>`;
+  if (TH.anyWait) h += `<h4 class="th">Longest waits <span class="small">the 15 calls that waited longest in the window${TH.limit ? ", and what they waited behind" : ""}</span></h4><div id="tool-waits"></div>`;
   h += `<h4 class="th">Slowest rollouts in the window <span class="small">click one to read it turn by turn</span></h4><div id="tool-slow"></div>`;
   p.innerHTML = h;
   tipify(p);
   toolSbxBtn(p);
-  const view = R.tl.limit ? slotView($("#tool-slots", p), p.parentElement) : null;
-  if (R.tl.anyWait) longestWaits($("#tool-waits", p), view);
-  slowestRollouts(p);
+  // the slot rows lay out every call: read when asked for
+  const view = TH.limit && R.tl ? slotView($("#tool-slots", p), p.parentElement) : null;
+  if (TH.limit && !R.tl) { const el = $("#tool-slots", p); el.innerHTML = `<button>Show the slots</button> <span class="small">reads every tool call</span>`; $("button", el).onclick = () => toolsLater(el, () => paneTools(p.parentElement)); }
+  if (TH.anyWait) longestWaits($("#tool-waits", p), view, O);
+  slowestRollouts(p, O);
 }
 function toolSbxBtn(p) { const b = $("#tool-sbx", p); if (b) b.onclick = () => { Object.assign(SBV, { at: null, lvl: null, page: 0 }); sbxShow("all"); }; }
 // Task time: every task of every rollout counted for the rollout's whole wall time (four agents in a 60 s rollout are
 // 240 task-seconds). Shares only: a sum of task-seconds over a run is not a duration anyone waited.
 function taskTimeHtml() {
-  const TW = R.tl.tw; if (!TW?.time) return "";
-  const t = TW.time, multi = TW.tasks > (R.rollouts?.t0?.length || 0);
-  const seg = [["generating", t.generate, stageColor("generating"), false], ["parked: waiting for something that is not a call", t.parked, cssv("--c-other"), true], [R.tl.limit ? "calls waiting for a slot" : "calls waiting", t.call_wait, cssv("--c-wait"), true], ["calls running", t.call_run, cssv("--c-score"), false], ["done: after the task's last request, call or wait", t.done, cssv("--c-bwd"), false], ["other (prompting, parsing, not sampled)", t.other, cssv("--c-collate"), false]];
-  let h = `<h4 class="th">Where task time goes <span class="small">share of task time over the whole run: ${fmtN(TW.tasks)} tasks in ${fmtN(R.rollouts?.t0?.length || 0)} rollouts${multi ? " (a rollout runs several tasks at once, each counted for the rollout's whole duration)" : ""}</span></h4>
+  const TW = toolsHead().tw; if (!TW?.time) return "";
+  const t = TW.time, multi = TW.tasks > (R.rollouts?.t0?.length ?? R.tools_overview?.n_ro ?? 0);
+  const seg = [["generating", t.generate, stageColor("generating"), false], ["parked: waiting for something that is not a call", t.parked, cssv("--c-other"), true], [toolsHead().limit ? "calls waiting for a slot" : "calls waiting", t.call_wait, cssv("--c-wait"), true], ["calls running", t.call_run, cssv("--c-score"), false], ["done: after the task's last request, call or wait", t.done, cssv("--c-bwd"), false], ["other (prompting, parsing, not sampled)", t.other, cssv("--c-collate"), false]];
+  let h = `<h4 class="th">Where task time goes <span class="small">share of task time over the whole run: ${fmtN(TW.tasks)} tasks in ${fmtN(R.rollouts?.t0?.length ?? R.tools_overview?.n_ro ?? 0)} rollouts${multi ? " (a rollout runs several tasks at once, each counted for the rollout's whole duration)" : ""}</span></h4>
     <div class="tbar">${seg.map(([l, v, c, hat]) => (v > 0.002 ? `<i style="flex:${v};background:${hat ? hatchCss(c) : c}" data-tip="${esc(l)}: ${pct(v, 1)} of task time"></i>` : "")).join("")}</div>
     <div class="legend" style="border:0;padding:4px 0 0">${seg.map(([l, v, c, hat]) => `<span><i style="background:${hat ? hatchCss(c) : c}"></i>${l} <b>${pct(v, 1)}</b></span>`).join("")}</div>`;
   if (TW.by_name?.length) {
-    const cols = [["generate", "Generating"], ["parked", "Parked"], ["call_wait", R.tl.limit ? "Calls waiting for a slot" : "Calls waiting"], ["call_run", "Calls running"], ["done", "Done"], ["other", "Other"]];
+    const cols = [["generate", "Generating"], ["parked", "Parked"], ["call_wait", toolsHead().limit ? "Calls waiting for a slot" : "Calls waiting"], ["call_run", "Calls running"], ["done", "Done"], ["other", "Other"]];
     h += `<h4 class="th">The same, per task name <span class="small">tasks are called by the name their asyncio task was given; shares of each name's own task time</span></h4><table class="ttab"><thead><tr><th>Task</th><th>Tasks</th>${cols.map(([, l]) => `<th>${l}</th>`).join("")}</tr></thead><tbody>${TW.by_name.map((r) => `<tr><td>${esc(r.name)}</td><td>${fmtN(r.tasks)}</td>${cols.map(([k]) => `<td class="mono">${pct(r[k], 1)}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
   }
   if (TW.rows?.length) {
@@ -229,20 +273,16 @@ function taskTimeHtml() {
   }
   return h;
 }
-function slowestRollouts(p) {
-  const { T } = R.tl, S = STATS;
-  const Ro = R.rollouts, cand = [];
-  if (Ro?.t0) for (let i = 0; i < Ro.t0.length; i++) if (Ro.t1[i] >= S.w0 && Ro.t0[i] <= S.w1) cand.push(i);
-  cand.sort((a, b) => Ro.t1[b] - Ro.t0[b] - (Ro.t1[a] - Ro.t0[a]));
-  const top = cand.slice(0, 12), mx = arrMax(top.map((i) => Ro.t1[i] - Ro.t0[i]), 1e-9);
-  $("#tool-slow", p).innerHTML = top.length ? top.map((i) => {
-    const wall = Ro.t1[i] - Ro.t0[i], sp = Ro.split[i] || {}, segs = [[`generating ${fmtS(Ro.gen_s[i])}`, Ro.gen_s[i], stageColor("generating"), false]];
-    for (const k in sp) { segs.push([`${T.names[k]}: waiting ${fmtS(sp[k][0])}`, sp[k][0], toolColor(+k), true]); segs.push([`${T.names[k]}: running ${fmtS(sp[k][1])}`, sp[k][1], toolColor(+k), false]); }
+function slowestRollouts(p, O) {
+  const names = toolsHead().names, top = O.slow, mx = arrMax(top.map(([, , a, b]) => b - a), 1e-9);
+  $("#tool-slow", p).innerHTML = top.length ? top.map(([id, g, a, b, genS, split]) => {
+    const wall = b - a, sp = split || {}, segs = [[`generating ${fmtS(genS)}`, genS, stageColor("generating"), false]];
+    for (const k in sp) { segs.push([`${names[k]}: waiting ${fmtS(sp[k][0])}`, sp[k][0], toolColor(+k), true]); segs.push([`${names[k]}: running ${fmtS(sp[k][1])}`, sp[k][1], toolColor(+k), false]); }
     const used = segs.reduce((a, s) => a + s[1], 0); segs.push([`other ${fmtS(Math.max(0, wall - used))}`, Math.max(0, wall - used), cssv("--c-other"), false]);
-    return `<div class="trow" data-ro="${Ro.id[i]}"><span class="mono small">rollout ${Ro.id[i]} · group ${Ro.g[i]} · ${fmtS(wall)}</span><div class="tbar s" style="width:${(100 * wall) / mx}%">${segs.map(([l, v, c, hat]) => (v > 0 ? `<i style="flex:${v};background:${hat ? hatchCss(c) : c}" data-tip="${esc(l)}"></i>` : "")).join("")}</div></div>`;
+    return `<div class="trow" data-ro="${id}"><span class="mono small">rollout ${id} · group ${g} · ${fmtS(wall)}</span><div class="tbar s" style="width:${(100 * wall) / mx}%">${segs.map(([l, v, c, hat]) => (v > 0 ? `<i style="flex:${v};background:${hat ? hatchCss(c) : c}" data-tip="${esc(l)}"></i>` : "")).join("")}</div></div>`;
   }).join("") : `<p class="small">No rollout record in this window.</p>`;
   tipify($("#tool-slow", p));
-  $$("#tool-slow .trow", p).forEach((d) => (d.onclick = () => { if (sbxOpen(+d.dataset.ro)) return; TOOLS.ro = +d.dataset.ro; TOOLS.sub = "rollout"; paneTools(p.parentElement); }));
+  $$("#tool-slow .trow", p).forEach((d) => (d.onclick = () => { if (sbxPending()) return need("sbx").then(() => sbxOpen(+d.dataset.ro)); if (sbxOpen(+d.dataset.ro)) return; TOOLS.ro = +d.dataset.ro; TOOLS.sub = "rollout"; paneTools(p.parentElement); }));
 }
 // data-tip holds plain text (tool names come from the bundle). The browser decodes the attribute, and showTip assigns
 // HTML, so the text is escaped again here.
@@ -436,11 +476,10 @@ function toolRollout(p) {
 
 // auto-finding: rollouts spend a notable share of their time waiting on tools
 function toolFinding(S) {
-  if (!R.tl) return null;
-  const sh = toolShare(S.w0, S.w1); if (!sh) return null;
+  const O = toolsHead() && toolsData(), sh = O?.sh; if (!sh) return null;
   const v = sh.wait + sh.run; if (v <= 0.05) return null;
-  const lim = R.tl.limit ? ` The pool has ${fmtN(R.tl.limit)} slots.` : "";
-  const ww = R.tl.limit ? "waiting for a tool slot" : "in tool calls that wait to start";
+  const lim = toolsHead().limit ? ` The pool has ${fmtN(toolsHead().limit)} slots.` : "";
+  const ww = toolsHead().limit ? "waiting for a tool slot" : "in tool calls that wait to start";
   const h = sh.wait >= sh.run ? `Rollouts spend ${pct(sh.wait)} of their time ${ww}` : `Rollouts spend ${pct(sh.run)} of their time running tools`;
   return [v, { h, p: `Of each rollout's wall time in this window, ${pct(sh.gen)} is generation, ${pct(sh.wait, 1)} is ${ww} and ${pct(sh.run, 1)} is tools running.${lim} A rollout that waits on a tool holds its place among the running rollouts without generating.`, go: { node: "rollout", tab: "tools" }, btn: "Show the tool calls" }];
 }
@@ -512,12 +551,12 @@ function runningAt(t) { const sl = slotLayout(); return ub(sl.runS, t) - ub(sl.r
 // what a call waited behind: an exclusive call, another rollout's result, or the calls that held the slots
 function waitedBehind(i) {
   const { T, A } = R.tl, sl = slotLayout(), a = T.tq[i], b = T.t0[i];
-  if ((A(i).slots ?? 1) === 0) return { text: "a result another rollout of the same task was computing" };
+  if ((A(i).slots ?? 1) === 0) return ["same"];
   let best = null, bo = 0;
   for (const e of sl.excl) { if (e === i) continue; const o = Math.min(b, T.t1[e]) - Math.max(a, T.tq[e]); if (o > bo) { bo = o; best = e; } }
   if (best != null && bo > 0.5 * (b - a)) {
     const ea = A(best);
-    return { call: best, text: `${T.names[T.name[best]]}${ea.db ? " on " + ea.db : ""}: it waited ${fmtS(T.t0[best] - T.tq[best])} to collect all ${fmtI(ea.slots)} slots, then ran ${fmtS(T.t1[best] - T.t0[best])} holding them` };
+    return ["excl", T.name[best], ea.db ? ea.db : null, T.t0[best] - T.tq[best], ea.slots, T.t1[best] - T.t0[best]];
   }
   let hold = null, ho = 0, cnt = 0;
   for (const row of sl.rows) for (let j = 0; j < row.length; j++) {
@@ -525,9 +564,17 @@ function waitedBehind(i) {
     const o = Math.min(b, T.t1[c]) - Math.max(a, T.t0[c]); if (o <= 0) continue;
     cnt++; if (o > ho) { ho = o; hold = c; }
   }
-  if (hold == null) return { text: "no running call recorded during the wait (thread pool or lock outside the recorded calls)" };
+  if (hold == null) return ["none"];
   const ha = A(hold);
-  return { call: hold, text: `${fmtI(cnt)} calls held the slots during the wait; the longest was ${T.names[T.name[hold]]}${ha.db ? " on " + ha.db : ""}, running ${fmtS(T.t1[hold] - T.t0[hold])}` };
+  return ["hold", cnt, T.name[hold], ha.db ? ha.db : null, T.t1[hold] - T.t0[hold]];
+}
+// waitedBehind's answer in words (the bundle's overview carries the same answers: build/tools_overview.py)
+function wbText(d, names) {
+  const on = (db) => (db ? " on " + db : "");
+  if (d[0] === "same") return "a result another rollout of the same task was computing";
+  if (d[0] === "none") return "no running call recorded during the wait (thread pool or lock outside the recorded calls)";
+  if (d[0] === "excl") return `${names[d[1]]}${on(d[2])}: it waited ${fmtS(d[3])} to collect all ${fmtI(d[4])} slots, then ran ${fmtS(d[5])} holding them`;
+  return `${fmtI(d[1])} calls held the slots during the wait; the longest was ${names[d[2]]}${on(d[3])}, running ${fmtS(d[4])}`;
 }
 
 function slotView(host, pane) {
@@ -658,20 +705,18 @@ function slotView(host, pane) {
   draw();
   return { draw, setRange };
 }
-// the 15 longest waits in the window, with what each waited behind
-function longestWaits(host, view) {
-  const { T, A } = R.tl, S = STATS, idx = toolsIn(S.w0, S.w1).filter((i) => T.t0[i] - T.tq[i] > 0);
-  idx.sort((a, b) => T.t0[b] - T.tq[b] - (T.t0[a] - T.tq[a]));
-  const top = idx.slice(0, 15);
+// the 15 longest waits in the window (toolsOverviewData), with what each waited behind
+function longestWaits(host, view, O) {
+  const top = O.waits, names = toolsHead().names;
   if (!top.length) { host.innerHTML = `<p class="small">No call waited in this window.</p>`; return; }
-  host.innerHTML = `<table class="ttab"><thead><tr><th>Asked at</th><th>Call</th><th>Waited</th><th>Ran</th>${view ? "<th>Waited behind</th>" : ""}<th></th></tr></thead><tbody>${top.map((i) => {
-    const a = A(i), wb = view ? waitedBehind(i) : null;
-    return `<tr><td class="mono">${fmtS(T.tq[i])}</td><td>${SW(toolColor(T.name[i]))}${esc(T.names[T.name[i]])}${a.db ? ` <span class="small">on ${esc(String(a.db))}</span>` : ""}</td><td class="mono"><b class="r">${fmtS(T.t0[i] - T.tq[i])}</b></td><td class="mono">${fmtS(T.t1[i] - T.t0[i])}</td>${wb ? `<td>${esc(wb.text)}</td>` : ""}<td><button data-i="${i}">Show</button></td></tr>`;
+  const wbCol = top.some((w) => w[5]);
+  host.innerHTML = `<table class="ttab"><thead><tr><th>Asked at</th><th>Call</th><th>Waited</th><th>Ran</th>${wbCol ? "<th>Waited behind</th>" : ""}<th></th></tr></thead><tbody>${top.map(([tq, t0, t1, nm, db, wb], k) => {
+    return `<tr><td class="mono">${fmtS(tq)}</td><td>${SW(toolColor(nm))}${esc(names[nm])}${db ? ` <span class="small">on ${esc(String(db))}</span>` : ""}</td><td class="mono"><b class="r">${fmtS(t0 - tq)}</b></td><td class="mono">${fmtS(t1 - t0)}</td>${wbCol ? `<td>${wb ? esc(wbText(wb, names)) : ""}</td>` : ""}<td><button data-i="${k}">Show</button></td></tr>`;
   }).join("")}</tbody></table>`;
   $$("button[data-i]", host).forEach((b) => (b.onclick = () => {
-    const i = +b.dataset.i, pad = Math.max(3, (T.t1[i] - T.tq[i]) * 0.25);
-    if (!view) { TOOLS.pin = { tq: T.tq[i], t0: T.t0[i], t1: T.t1[i] }; setView(T.tq[i] - pad, T.t1[i] + pad, true); return; }   // no slot view without a limit: show it on the timeline
-    TOOLS.svMark = T.tq[i]; view.setRange(T.tq[i] - pad, T.t1[i] + pad);
+    const [tq, t0, t1] = top[+b.dataset.i], pad = Math.max(3, (t1 - tq) * 0.25);
+    if (!view) { TOOLS.pin = { tq, t0, t1 }; setView(tq - pad, t1 + pad, true); return; }   // no slot view (no limit, or the calls not read): show it on the timeline
+    TOOLS.svMark = tq; view.setRange(tq - pad, t1 + pad);
     $("#sv-c").scrollIntoView({ block: "center", behavior: "smooth" });
   }));
 }

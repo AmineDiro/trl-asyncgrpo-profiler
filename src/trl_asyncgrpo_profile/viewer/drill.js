@@ -158,7 +158,7 @@ function renderDrill(force) {
   } else if (id === "rollout") {
     title = "Rollout worker"; desc = R.trainers.length || R.vllms.length || R.lanes.rollout ? "Spawned child process running an asyncio loop: sends prompts to vLLM, gathers groups, computes rewards and advantages, drops stale samples, pushes to the queue." : `No trainer, rollout worker or vLLM in this capture (an OpenEnv server profiled on its own): its rollouts and model calls are under Tools${R.sbx ? ", its sandboxes under Sandboxes" : ""}.`;
     T("req", "Requests", (p) => paneRequests(p, null));
-    if (R.tl || pending("tools")) T("tools", "Tools", R.tl ? paneTools : waitPane("tools"));
+    if (R.tl || R.tools_overview || pending("tools")) T("tools", "Tools", R.tl || R.tools_overview ? paneTools : waitPane("tools"));
     if (R.loopStalls || pending("stalls")) T("loop", "Event loop stalls", R.loopStalls ? (p) => paneStalls(p, R.loopStalls, "rollout") : waitPane("stalls"));
     if (R.loopStalls && R.flames?.rollout) T("loopflame", "Event loop flame", (p) => paneCpu(p, "rollout", loopThread(R.loopStalls)));
     T("wall", "Wall-time flame", (p) => paneWall(p, id));
@@ -204,12 +204,13 @@ function renderDrill(force) {
   tabs.find((t) => t.k === DRILL.tab).fn(pane);
   DRILL.drawn = pane.querySelector(".ld") ? null : key;   // a pane waiting for its data is drawn again when it lands
 }
-// a pane whose data is still loading: a line saying so, then the pane itself once need(g) resolves
+// a pane whose data is not read yet: a line saying so, the read, then the pane itself once need(g) resolves
 const sbxPending = () => pending("sbx") && R.has("sandboxes");
 const waitPane = (g) => (p) => {
   p.innerHTML = `<p class="small ld">Loading…</p>`;
   const id = selNode, tab = DRILL.tab;
-  need(g).then(() => { if (selNode === id && DRILL.tab === tab && p.querySelector(".ld")) renderDrill(true); });
+  // then the whole page again: the timeline lanes and the header use the same data
+  need(g).then(() => { if (selNode === id && DRILL.tab === tab && p.querySelector(".ld")) { renderHeader(); refresh(); } });
 };
 function paneWall(p, id) {
   p.innerHTML = `<div class="crumbs"></div><canvas class="flame"></canvas><p class="small">Width = wall time in the window. Red blocks are time spent blocked on another component. Click to zoom, click the top bar to zoom out.</p>`;

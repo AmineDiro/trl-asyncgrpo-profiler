@@ -13,17 +13,22 @@ function prepStalls(x) {
   const n = (v) => (typeof v === "number" && isFinite(v) ? v : null), str = (v) => (typeof v === "string" ? v : "");
   const frames = Array.isArray(x.frames) ? x.frames.map(str) : [];
   const stacks = (Array.isArray(x.stacks) ? x.stacks : []).map((s) => (Array.isArray(s) && Array.isArray(s[0]) ? [s[0].filter((i) => Number.isInteger(i) && i >= 0 && i < frames.length), n(s[1]) ?? 0, n(s[2]) ?? -1] : [[], 0, -1]));
-  const stalls = x.stalls.filter((s) => s && n(s.t) != null && n(s.d) != null).map((s) => ({
+  const dumpRows = (d) => (Array.isArray(d) ? d : []).filter((v) => Array.isArray(v) && Number.isInteger(v[2]) && v[2] >= 0 && v[2] < stacks.length).map((v) => [str(v[0]), str(v[1]), v[2]]);
+  const stalls = x.stalls.map((s, i) => [s, i]).filter(([s]) => s && n(s.t) != null && n(s.d) != null).map(([s, i]) => ({ i,
     t: s.t, d: s.d, win: n(s.win), cpu: n(s.cpu), rq: n(s.rq), off: n(s.off), oth: n(s.oth), n: n(s.n) || 0, task: s.task == null ? null : str(s.task),
     tasks: (Array.isArray(s.tasks) ? s.tasks : []).filter((v) => Array.isArray(v)).map((v) => [str(v[0]), n(v[1]) || 0]),
     busy: Array.isArray(s.busy) && n(s.busy[1]) != null ? [str(s.busy[0]), s.busy[1]] : null,
     st: (Array.isArray(s.st) ? s.st : []).filter((v) => Array.isArray(v) && Number.isInteger(v[0]) && v[0] >= 0 && v[0] < stacks.length && n(v[1])),
-    dump: (Array.isArray(s.dump) ? s.dump : []).filter((v) => Array.isArray(v) && Number.isInteger(v[2]) && v[2] >= 0 && v[2] < stacks.length).map((v) => [str(v[0]), str(v[1]), v[2]]),
+    dump: dumpRows(s.dump), nd: n(s.nd),
     pd: Array.isArray(s.pd) && n(s.pd[0]) != null && n(s.pd[1]) != null ? s.pd : null,
     gil: typeof s.gil === "string" ? s.gil : null, gst: Number.isInteger(s.gst) && s.gst >= 0 && s.gst < stacks.length ? s.gst : null,
     gc: Array.isArray(s.gc) && s.gc.length === 3 ? s.gc.map((v) => n(v) || 0) : null,
   })).sort((a, b) => a.t - b.t);
-  return stalls.length ? { loop: str(x.loop), frames, stacks, stalls } : null;
+  // a bundle keeps each stall's whole dump in chunks (bundlefile.write_extra), the stall only its first row: read when
+  // the stall's dump is opened
+  const dumps = Array.isArray(x.dumps) ? x.dumps : null, per = n(x.dump_rows) || 1;
+  const fullDump = (s) => (s.nd == null || !dumps ? Promise.resolve(s.dump) : R.member(dumps[Math.floor(s.i / per)]).then((c) => (s.dump = dumpRows(c?.[s.i % per]), s.nd = null, s.dump)));
+  return stalls.length ? { loop: str(x.loop), frames, stacks, stalls, fullDump } : null;
 }
 // "name (file:line)" -> "name (file)"
 const loopFn = (label) => label.replace(/:\d+\)$/, ")");
@@ -90,6 +95,7 @@ function paneStalls(p, L, id) {
   $$(".loop-strip rect", p).forEach((r) => (r.onclick = () => { V.sel = +r.dataset.i; again(); }));
   $$(".loop-at", p).forEach((b) => (b.onclick = () => { const t = +b.dataset.t, d = +b.dataset.d; zoomTo(t - Math.max(2, 4 * d), t + d + Math.max(2, 4 * d)); }));
   const cv = $(".loop-flame", p); if (cv) loopFlame(cv, L, L.stalls[V.sel], cause, ci.get(cause));
+  if (cause != null) loopDumpWire(p, L, L.stalls[V.sel]);
 }
 // the stall open: its numbers, its tasks, the stack it is counted on as a flame (the cause frame in the cause's colour),
 // and every thread of the py-spy dump with its innermost frame
@@ -102,7 +108,13 @@ function loopStall(L, s, cause, col) {
     <p class="small" style="margin:4px 0 0">Cause <b class="mono">${esc(cause)}</b> · tasks: ${s.tasks.length ? s.tasks.map(([t, c]) => `<span class="mono">${esc(t)}</span> (${fmtI(c)})`).join(", ") : "–"}</p>
     <p class="small" style="margin:6px 0 2px">${!tot ? "No stack recorded for this stall." : s.gil != null ? `${esc(s.gil)}'s stack in the py-spy dump` : s.st.length ? `The loop thread's stack, ${fmtI(tot)} samples (the loop's own outer frames left out)` : "The loop thread's stack in the py-spy dump"}</p>
     ${tot ? `<canvas class="flame loop-flame"></canvas>` : ""}
-    ${s.dump.length ? `<details style="margin:6px 0 0"><summary class="small">Every thread in the py-spy dump (${s.dump.length})${s.pd ? `, ${fmtS(s.pd[0])} after the stall began` : ""}</summary>${s.dump.map(([n, st, k]) => `<div class="small mono"${st.includes("gil") ? ' style="font-weight:600"' : ""}>${esc(n)} · ${esc(st)} · ${esc(loopLeaf(L, k))}</div>`).join("")}</details>` : ""}</div>`;
+    ${s.nd ?? s.dump.length ? `<details class="loop-dump" style="margin:6px 0 0"><summary class="small">Every thread in the py-spy dump (${s.nd ?? s.dump.length})${s.pd ? `, ${fmtS(s.pd[0])} after the stall began` : ""}</summary>${s.nd != null ? `<p class="small faint">Loading…</p>` : loopDump(L, s.dump)}</details>` : ""}</div>`;
+}
+const loopDump = (L, d) => d.map(([n, st, k]) => `<div class="small mono"${st.includes("gil") ? ' style="font-weight:600"' : ""}>${esc(n)} · ${esc(st)} · ${esc(loopLeaf(L, k))}</div>`).join("");
+// the opened stall's whole dump, read when its details are first opened
+function loopDumpWire(p, L, s) {
+  const d = $(".loop-dump", p); if (!d || s.nd == null) return;
+  d.ontoggle = () => { if (d.open) L.fullDump(s).then((rows) => { if (d.isConnected) d.innerHTML = d.firstElementChild.outerHTML + loopDump(L, rows); }, (e) => { d.lastElementChild.textContent = "Could not load the dump: " + e.message; }); };
 }
 function loopFlame(cv, L, s, cause, col) {
   const ks = loopStacks(s), tot = ks.reduce((a, v) => a + v[1], 0), fr = cause.replace(/^\[GIL: .*?\] /, "").replace(/^inside the loop, no Python callback \((.*)\)$/, "$1"), st = {};

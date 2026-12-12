@@ -35,8 +35,37 @@ function tmChunk(i) {
   const D = R.teams;
   if (!D.detail) return { data: D };
   const d = D.detail.find((c) => i >= c.t0 && i < c.t1), cache = (D._chunks ||= {});
-  if (!cache[d.entry]) { const c = (cache[d.entry] = {}); c.p = R.member(d.entry).then((x) => (c.data = x), (e) => { delete cache[d.entry]; throw e; }); }
+  if (!cache[d.entry]) {
+    // with the chunk, its teams' rounds, agents and box CPU (a member of their own: build/teams.py, lean_teams)
+    const c = (cache[d.entry] = {});
+    c.p = Promise.all([R.member(d.entry), d.rows ? R.member(d.rows) : null]).then(([x, rw]) => {
+      if (rw) D.teams.slice(d.t0, d.t1).forEach((t, j) => Object.assign(t, { rounds: rw.rounds[j], agents: rw.agents[j], boxes: rw.boxes[j] }));
+      return (c.data = x);
+    }, (e) => { delete cache[d.entry]; throw e; });
+  }
   return cache[d.entry];
+}
+
+// The index leaves out what the All teams overview does not draw (build/teams.py: lean_teams): the CPU samples and the
+// worker's stacks are members named in `more`, read when a view first needs one (a team's rounds come with its chunk).
+// tmGot(k) is true once part k is in; until then it starts the read and the drilldown is drawn again when it lands.
+function tmGot(k) {
+  const D = R.teams, m = D.more?.[k], got = (D._got ||= {});
+  if (!m || got[k] === true) return true;
+  if (!got[k]) {
+    const run = R;
+    got[k] = R.member(m).then((x) => {
+      D[k] = x; got[k] = true;
+    }, (e) => { got[k] = e; console.warn("teams part failed", k, e); }).then(() => { if (R === run) R.quick ? tmQuick() : renderDrill(true); });
+  }
+  return false;
+}
+const tmWait = (k) => { const e = R.teams._got?.[k]; return e instanceof Error ? `<p class="fl">Could not load the teams' ${esc(k)}: ${esc(e.message)}</p>` : `<p class="small ld">Loading…</p>`; };
+// a bundle built before the lean index (agprof view rewrites those; a dropped file is read as it is): the same counts
+function tmNorm() {
+  const D = R.teams; if (!D || D.more) return;
+  for (const t of D.teams) Object.assign(t, { n_rounds: t.rounds.length, n_agents: t.agents.length, n_model: t.agents.reduce((a, x) => a + x.n_model, 0), tails: t.rounds.reduce((a, r) => a + (r.wait_tail || 0), 0) });
+  for (const x of D.summary.timeouts?.list || []) x.agent = D.teams[x.team].agents.find((a) => a.sub === x.sub)?.name || x.sub;
 }
 
 function tmTabsFor(T) {
@@ -72,13 +101,13 @@ function tmAll(el) {
   h += `<h3 class="sbx-h">Where the agents' time goes <span class="small">every agent's time in its team, including the time it waited at barriers</span></h3>` + tmBar(tmParts(at), atot);
   const keys = [...new Set([...Object.keys(pt), ...Object.keys(at)])].sort((a, b) => KORD(a) - KORD(b));
   h += `<div class="sbx-scroll"><table class="ttab tm-tab"><thead><tr><th>State</th><th class="n">critical path, per team</th><th class="n">share</th><th class="n">agent time, per agent</th><th class="n">share</th></tr></thead><tbody>${keys.map((k) => {
-    const nA = teams.reduce((a, t) => a + (t.rounds.length ? t.agents.length : 0), 0) || 1;
+    const nA = teams.reduce((a, t) => a + (t.n_rounds ? t.n_agents : 0), 0) || 1;
     return `<tr><td><i class="kd ${k === "team_wait" ? "tm-hw" : ""}" style="background:${tmC(k)}"></i>${esc(tmL(k))}</td><td class="n mono">${pt[k] ? fmtS(pt[k] / nT) : "–"}</td><td class="n mono">${pt[k] ? pct(pt[k] / ptot, 1) : "–"}</td><td class="n mono">${at[k] ? fmtS(at[k] / nA) : "–"}</td><td class="n mono">${at[k] ? pct(at[k] / atot, 1) : "–"}</td></tr>`;
   }).join("")}</tbody></table></div>`;
   // the list, sortable like All rollouts
-  const mx = arrMax(teams.map((t) => t.wall), 1e-9), tails = (t) => t.rounds.reduce((a, r) => a + (r.wait_tail || 0), 0), nmod = (t) => t.agents.reduce((a, x) => a + x.n_model, 0);
+  const mx = arrMax(teams.map((t) => t.wall), 1e-9), tails = (t) => t.tails, nmod = (t) => t.n_model;
   const grade = (t) => (t.error ? -1 : t.open ? -0.5 : (t.grades || []).reduce((a, g) => a + (+g || 0), 0));
-  const SK = { ro: (t) => t.ro, path: (t) => (t.path.model || 0) / Math.max(1e-9, t.wall), wall: (t) => t.wall, setup: (t) => t.setup_s, rounds: (t) => t.rounds.length, rounds_s: (t) => t.rounds_s, after: (t) => t.after_s, tails, model: nmod, board: (t) => t.n_board, grade };
+  const SK = { ro: (t) => t.ro, path: (t) => (t.path.model || 0) / Math.max(1e-9, t.wall), wall: (t) => t.wall, setup: (t) => t.setup_s, rounds: (t) => t.n_rounds, rounds_s: (t) => t.rounds_s, after: (t) => t.after_s, tails, model: nmod, board: (t) => t.n_board, grade };
   const so = TMV.sort || (TMV.sort = { k: "wall", desc: true }), th = (k, l, cls = "n", tip = "") => `<th class="${cls} srt" data-s="${k}"${tip ? ` data-tip="${esc(tip)}"` : ""}>${l}${so.k === k ? (so.desc ? " ▾" : " ▴") : ""}</th>`;
   const rows = teams.slice().sort((a, b) => (so.desc ? -1 : 1) * (SK[so.k](a) - SK[so.k](b)));
   const pages = Math.max(1, Math.ceil(rows.length / SB_PAGE));   // paged like All rollouts
@@ -86,7 +115,7 @@ function tmAll(el) {
   const shown = rows.slice(TMV.page * SB_PAGE, (TMV.page + 1) * SB_PAGE);
   h += `<h3 class="sbx-h">Teams <span class="small">one row per team, its critical path on one axis; click a header to sort, a row to open the team</span></h3><div class="sbx-scroll"><table class="ttab calls tm-list"><thead><tr>${th("ro", "Rollout", "")}${th("path", "critical path", "axis", "sorts by the model calls' share of the critical path")}${th("wall", "wall")}${th("setup", "setup")}${th("rounds", "rounds")}${th("rounds_s", "in rounds")}${th("after", "after")}${th("tails", "waits", "n", "barrier tails: per round, the slowest agent's end minus the second slowest's, summed")}${th("model", "model calls")}${th("board", "board calls")}${th("grade", "grades / error", "", "sorts by the sum of the grades")}</tr></thead><tbody>`;
   for (const t of shown) {
-    h += `<tr data-t="${t.i}"><td class="mono">${t.ro}</td><td class="axis"><div style="width:${(100 * t.wall) / mx}%">${tmBar(tmParts(t.path), t.wall, "thin")}</div></td><td class="n mono">${fmtS(t.wall)}</td><td class="n mono">${fmtS(t.setup_s)}</td><td class="n mono">${t.rounds.length}</td><td class="n mono">${fmtS(t.rounds_s)}</td><td class="n mono">${fmtS(t.after_s)}</td><td class="n mono">${fmtS(tails(t))}</td><td class="n mono">${nmod(t)}</td><td class="n mono">${t.n_board}</td><td class="small">${t.error ? `<b class="fl">${esc(t.err_class || t.error)}</b>` : t.open ? '<span class="faint">still running at the end</span>' : esc((t.grades || []).join(" "))}</td></tr>`;
+    h += `<tr data-t="${t.i}"><td class="mono">${t.ro}</td><td class="axis"><div style="width:${(100 * t.wall) / mx}%">${tmBar(tmParts(t.path), t.wall, "thin")}</div></td><td class="n mono">${fmtS(t.wall)}</td><td class="n mono">${fmtS(t.setup_s)}</td><td class="n mono">${t.n_rounds}</td><td class="n mono">${fmtS(t.rounds_s)}</td><td class="n mono">${fmtS(t.after_s)}</td><td class="n mono">${fmtS(tails(t))}</td><td class="n mono">${nmod(t)}</td><td class="n mono">${t.n_board}</td><td class="small">${t.error ? `<b class="fl">${esc(t.err_class || t.error)}</b>` : t.open ? '<span class="faint">still running at the end</span>' : esc((t.grades || []).join(" "))}</td></tr>`;
   }
   h += `</tbody></table></div>`;
   if (pages > 1) h += `<div class="sbx-pager" style="display:flex;gap:8px;align-items:center;margin-top:6px"><button class="tm-pg" data-p="${TMV.page - 1}" ${TMV.page > 0 ? "" : "disabled"}>‹ previous</button><span class="small">teams <b>${TMV.page * SB_PAGE + 1}–${TMV.page * SB_PAGE + shown.length}</b> of ${rows.length} · page ${TMV.page + 1} of ${pages}</span><button class="tm-pg" data-p="${TMV.page + 1}" ${TMV.page < pages - 1 ? "" : "disabled"}>next ›</button></div>`;
@@ -109,7 +138,7 @@ function tmAll(el) {
   if (R.meta.pyspy_window) h += `<p class="small">Profiling can slow training while it runs: the grey hatched band on the Timeline (${fmtS(R.meta.pyspy_window[0])} → ${fmtS(R.meta.pyspy_window[1])}) marks when py-spy sampled every process, so a stall inside it may come from the profiler.</p>`;
   h += tmStackTable(["MainThread", "tokenize", "sandbox"], -1e9, 1e9, "The threads that do the agents' work, one root each; click a root to zoom on it");
   const TO = S.timeouts;
-  if (TO?.n) h += `<h3 class="sbx-h"><span class="fl">Timed-out tool calls</span> <span class="small">${TO.n} calls, ${fmtS(TO.s)} (${pct(TO.s / Math.max(1e-9, TO.exec_s))} of all exec time) in ${TO.teams} teams; click a row to open its team</span></h3><table class="ttab calls tm-to"><thead><tr><th>Rollout</th><th>Agent</th><th>Exec</th><th class="n">wall</th><th>Command</th></tr></thead><tbody>${TO.list.map((x) => { const t = teams[x.team]; return `<tr data-t="${x.team}"><td class="mono">${t.ro}</td><td>${esc(t.agents.find((a) => a.sub === x.sub)?.name || x.sub)}</td><td class="mono">${esc(x.name)}</td><td class="n mono fl">${fmtS(x.s)}</td><td class="mono small">${x.cmd != null ? esc(x.cmd.slice(0, 200)) : '<span class="faint">not recorded (AGPROF_SANDBOX_ARGS=1 records it)</span>'}</td></tr>`; }).join("")}</tbody></table>`;
+  if (TO?.n) h += `<h3 class="sbx-h"><span class="fl">Timed-out tool calls</span> <span class="small">${TO.n} calls, ${fmtS(TO.s)} (${pct(TO.s / Math.max(1e-9, TO.exec_s))} of all exec time) in ${TO.teams} teams; click a row to open its team</span></h3><table class="ttab calls tm-to"><thead><tr><th>Rollout</th><th>Agent</th><th>Exec</th><th class="n">wall</th><th>Command</th></tr></thead><tbody>${TO.list.map((x) => { const t = teams[x.team]; return `<tr data-t="${x.team}"><td class="mono">${t.ro}</td><td>${esc(x.agent)}</td><td class="mono">${esc(x.name)}</td><td class="n mono fl">${fmtS(x.s)}</td><td class="mono small">${x.cmd != null ? esc(x.cmd.slice(0, 200)) : '<span class="faint">not recorded (AGPROF_SANDBOX_ARGS=1 records it)</span>'}</td></tr>`; }).join("")}</tbody></table>`;
   const errs = [...Object.entries(S.rt_errors).map(([k, v]) => [`container runtime: ${k}`, v]), ...Object.entries(S.team_errors).map(([k, v]) => [`team lost: ${k}`, v]), ...Object.entries(S.http_errors).map(([k, v]) => [`vLLM call retried: ${k}`, v])];
   if (errs.length) h += `<h3 class="sbx-h">Failures</h3><table class="ttab"><tbody>${errs.map(([k, v]) => `<tr><td>${esc(k)}</td><td class="n mono">${v}</td></tr>`).join("")}</tbody></table>`;
   h += tmLegend([...keys]);
@@ -124,9 +153,15 @@ function tmAll(el) {
 // ---------------------------------------------------------------- One team
 function tmTeam(el) {
   const D = R.teams;
-  if (TMV.cur == null) { const ok = D.teams.filter((t) => t.rounds.length).sort((a, b) => a.wall - b.wall); TMV.cur = (ok[Math.floor(ok.length / 2)] || D.teams[0])?.i; }
+  if (TMV.cur == null) { const ok = D.teams.filter((t) => t.n_rounds).sort((a, b) => a.wall - b.wall); TMV.cur = (ok[Math.floor(ok.length / 2)] || D.teams[0])?.i; }
   const t = D.teams[TMV.cur];
   if (!t) { el.innerHTML = `<p class="small">No team in this capture.</p>`; return; }
+  if (!t.rounds) {   // its rounds and agents come with its detail chunk
+    const cur = TMV.cur;
+    el.innerHTML = `<p class="small ld">Loading this team…</p>`;
+    tmChunk(t.i).p.then(() => { if (TMV.cur === cur && R.teams === D) renderDrill(true); }, (e) => { el.innerHTML = `<p class="fl">Could not load this team: ${esc(e.message)}</p>`; });
+    return;
+  }
   const b = (v) => `<b class="mono">${fmtS(v)}</b>`, crit = t.rounds.map((r) => t.agents.find((a) => a.sub === r.crit)?.name || r.crit);
   let h = `<div class="tm"><div class="tm-nav"><button data-d="-1">← previous</button> <span class="small">team ${TMV.cur + 1} of ${D.teams.length}, by start</span> <button data-d="1">next →</button></div>`;
   h += `<p class="small tm-sum">Rollout ${t.ro}: ${b(t.wall)} team = ${b(t.setup_s)} before the first round (boxes start, board CLI install) + ${b(t.rounds_s)} in ${t.rounds.length} rounds + ${b(t.after_s)} after the last round (verifier, stop). `
@@ -319,6 +354,7 @@ function tmFlames(el) { $$(".tm-fl[data-f]", el).forEach((d) => { const f = TMF[
 // the rollout worker's py-spy samples of some thread classes in [a, b], one root per class (waiting samples
 // included, as in the other CPU flames: their blocking leaf frames are hatched)
 function tmStackTable(classes, a, b, title) {
+  if (!tmGot("stacks")) return tmWait("stacks");
   const K = R.teams.stacks;
   if (!K || !K.rows) return `<p class="small faint">No stacks of the rollout worker: ${esc(K?.why || "py-spy did not run")}.</p>`;
   const want = new Set((Array.isArray(classes) ? classes : [classes]).map((c) => K.threads.indexOf(c))), Rw = K.rows, stacks = {};
@@ -338,7 +374,7 @@ function tmStackTable(classes, a, b, title) {
 }
 // this team's boxes' CPU over its time
 function tmBoxCpu(t) {
-  const C = R.teams.cpu; if (!C) return "";
+  const C = R.teams.box_cpu ? { ...R.teams.box_cpu, boxes: t.boxes } : R.teams.cpu; if (!C) return "";
   const keys = Object.keys(C.boxes).filter((k) => C.boxes[k].ro === t.ro);
   if (!keys.length) return `<p class="small faint">CPU of this team's boxes: not sampled${C.n_boxes ? " (only the boxes with the most CPU are kept)" : ""}.</p>`;
   const series = keys.map((k) => ({ name: C.boxes[k].agent || k, v: tmDense(C.boxes[k].cores, C.t.length) }));
@@ -374,6 +410,7 @@ function tmChart(ts, series, w, stack, H = 150) {
   return out.join("") + `<div class="legend tm-leg">${lines.map((l, n) => `<span><i style="background:${TM_PAL[n % TM_PAL.length]}"></i>${esc(l.name)} <span class="faint mono">mean ${(l.pts.reduce((a, v, j) => a + v - (l.base ? l.base[j] : 0), 0) / l.pts.length).toFixed(2)}</span></span>`).join("")}</div>`;
 }
 function tmCpu(el) {
+  if (!tmGot("cpu")) { el.innerHTML = tmWait("cpu"); return; }
   const C = R.teams.cpu;
   if (!C) { el.innerHTML = `<p class="small">No CPU samples from the teams sampler in this capture.</p>`; return; }
   let h = `<div class="tm"><p class="small">Cores used, once a second. Processes from the sidecar; the rollout worker's threads, the container runtime and the boxes from the teams sampler (a process of its own, so its /proc walks never take the worker's GIL). Times are seconds from the run's start.</p>`;
@@ -399,6 +436,7 @@ function tmCpu(el) {
 
 // ---------------------------------------------------------------- Rollout worker threads (py-spy)
 function tmStacks(el) {
+  if (![tmGot("stacks"), tmGot("cpu")].every(Boolean)) { el.innerHTML = tmWait("stacks"); return; }
   const K = R.teams.stacks;
   if (!K || !K.rows) { el.innerHTML = `<p class="small">No stacks of the rollout worker: ${esc(K?.why || "the teams sampler's py-spy did not run")}.</p>`; return; }
   const Rw = K.rows, per = K.threads.map(() => ({ busy: 0, idle: 0 }));

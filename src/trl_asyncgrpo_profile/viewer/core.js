@@ -130,10 +130,12 @@ function prep(run) {
 // The extras behind a view, loaded when a view asks for them (or in the background after the run is shown) and
 // prepared once per run: each group's members, then what it prepares. `need(g)` resolves when R has them.
 const GROUPS = {
-  tools: { keys: ["tools", "rollouts", "task_waits", "waits", "task_samples", "http_errors"], prep: () => { prepTools(); prepRollouts(); } },
+  // the Tools Overview as the bundle computed it, and the small tables around it: read with the page
+  toolsum: { keys: ["tools_overview", "task_waits", "waits", "task_samples", "http_errors"], prep: () => {} },
+  tools: { keys: ["tools", "rollouts"], after: "toolsum", prep: () => { prepTools(); prepRollouts(); } },
   sbx: { keys: ["sandboxes", "sbcmds", "sbprocs", "sbstacks", "envsrv"], after: "tools", prep: () => { prepSandbox(); prepSrv(); } },
   stalls: { keys: ["loop_stalls"], prep: () => (R.loopStalls = prepStalls(R.loop_stalls)) },
-  teams: { keys: ["teams"], prep: () => {} },
+  teams: { keys: ["teams"], prep: () => tmNorm() },
 };
 // a group the bundle has and R does not have yet: its view shows a loading line until need(g) resolves
 const pending = (g) => !R.ready?.[g]?.done && GROUPS[g].keys.some((k) => R.has?.(k));
