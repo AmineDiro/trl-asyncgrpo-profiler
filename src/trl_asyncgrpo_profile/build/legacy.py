@@ -16,6 +16,7 @@ import re
 import statistics
 import sys
 
+from .stalls import start_build_stalls
 from .util import clean_frame, merge, quantile, subtract, union_len
 from .util import jl as read_jl
 
@@ -110,6 +111,11 @@ def build_run(RAW, NAME, warmup_steps=5):
     last_step_end = step_spans[-1]["t1"] if step_spans else max(r["t1"] for r in r0_spans) if r0_spans else ext_only[1]
     END = last_step_end + 1.0
     DUR = END - T0
+
+    # the event-loop stalls, from their records and the py-spy dumps they point at (hundreds of MB in a long run), are
+    # built in a process of their own while this one builds the rest
+    stall_recs = [r for r in rollout if r.get("k") == "stall"]
+    loop_stalls = start_build_stalls(stall_recs, T0, END, RAW) if stall_recs else lambda: None
 
 
     def rel(t):
@@ -940,7 +946,6 @@ def build_run(RAW, NAME, warmup_steps=5):
     }
 
     meta["tool_frames"] = tool_frames
-    from .stalls import build_stalls
 
     teams = None
     try:  # teams of agents on a shared board (the async_grpo_teams example, capture/teams.py)
@@ -953,7 +958,7 @@ def build_run(RAW, NAME, warmup_steps=5):
     except Exception as e:  # noqa: BLE001
         problems["teams"] = repr(e)
 
-    run = {"teams": teams, "build_problems": problems, "loop_stalls": build_stalls(rollout, T0, END, RAW), "envsrv": sbx["envsrv"] if sbx is not None else None, "sandboxes": sandboxes, "sbcmds": sbcmds, "sbprocs": sbprocs, "sbstacks": sbstacks, "task_samples": task_samples, "task_waits": task_waits, "waits": waits, "http_errors": http_errors, "tools": tools, "rollouts": rollouts, "meta": meta, "health_probes": health_probes, "spans": spans, "requests": requests, "steps": steps, "series": series, "flames": flames, "kernels": kernels}
+    run = {"teams": teams, "build_problems": problems, "loop_stalls": loop_stalls(), "envsrv": sbx["envsrv"] if sbx is not None else None, "sandboxes": sandboxes, "sbcmds": sbcmds, "sbprocs": sbprocs, "sbstacks": sbstacks, "task_samples": task_samples, "task_waits": task_waits, "waits": waits, "http_errors": http_errors, "tools": tools, "rollouts": rollouts, "meta": meta, "health_probes": health_probes, "spans": spans, "requests": requests, "steps": steps, "series": series, "flames": flames, "kernels": kernels}
 
     # ---------------------------------------------------------------------------------------------------------------------
     # Summary

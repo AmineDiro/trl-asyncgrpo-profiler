@@ -23,13 +23,16 @@ watchdog saw on time before the stall to the record (null: not recorded).
 
 import collections
 import os
+import pickle
 import re
+import subprocess
 import sys
 
 _HEAD = re.compile(r"== beat (\d+) t0 ([0-9.]+) t1 ([0-9.]+) rc (\S+)")
 _THREAD = re.compile(r'Thread (\S+) \(([^)]*)\)(?:: "(.*)")?')
 _FRAME = re.compile(r"    (.*) \((.*?)(?::(\d+))?\)$")
 _STDLIB = set(sys.stdlib_module_names)
+_TOP = re.compile(r"[/.]")
 
 
 def _tid(t):
@@ -39,29 +42,39 @@ def _tid(t):
         return None
 
 
-def parse_pyspy(text):
+def parse_pyspy(text, beats=None):
     """The companion's file -> {beat: (t0, t1, [(thread id, name, status, [label] root to leaf, f)])}; `f` is the
     innermost frame outside the standard library and this package (-1: none). py-spy prints paths relative to
-    sys.path, so a frame is the standard library's when its first path part is a standard module."""
-    out, cur, threads = {}, None, None
+    sys.path, so a frame is the standard library's when its first path part is a standard module. With `beats`, only
+    those beats are read."""
+    out, cur, threads, seen = {}, None, None, {}
     for line in text.splitlines():
-        m = _HEAD.match(line)
-        if m:
-            threads = []
-            out[int(m.group(1))] = (float(m.group(2)), float(m.group(3)), threads)
-            cur = None
-            continue
-        m = _THREAD.match(line)
-        if m and threads is not None:
-            cur = (m.group(1), m.group(3) or m.group(1), m.group(2), [], [])
-            threads.append(cur)
-            continue
-        m = _FRAME.match(line)
-        if m and cur is not None:
-            path = m.group(2)
-            top = re.split(r"[/.]", path, maxsplit=1)[0]
-            cur[3].append(f"{m.group(1)} ({path}:{m.group(3)})" if m.group(3) else f"{m.group(1)} ({path})")
-            cur[4].append(top not in _STDLIB and not path.startswith(("<", "trl_asyncgrpo_profile/")))
+        c = line[:1]  # a beat line starts with "=", a thread line with "T", a frame line with spaces
+        if c == "=":
+            m = _HEAD.match(line)
+            if m:
+                cur, threads = None, None
+                if beats is None or int(m.group(1)) in beats:
+                    threads = []
+                    out[int(m.group(1))] = (float(m.group(2)), float(m.group(3)), threads)
+        elif c == "T":
+            m = _THREAD.match(line)
+            if m and threads is not None:
+                cur = (m.group(1), m.group(3) or m.group(1), m.group(2), [], [])
+                threads.append(cur)
+        elif c == " " and cur is not None:
+            frame = seen.get(line)
+            if frame is None:
+                m = _FRAME.match(line)
+                if m:
+                    path = m.group(2)
+                    top = _TOP.split(path, maxsplit=1)[0]
+                    frame = (f"{m.group(1)} ({path}:{m.group(3)})" if m.group(3) else f"{m.group(1)} ({path})",
+                             top not in _STDLIB and not path.startswith(("<", "trl_asyncgrpo_profile/")))  # fmt: skip
+                seen[line] = frame or False
+            if frame:
+                cur[3].append(frame[0])
+                cur[4].append(frame[1])
     for t0, t1, ths in out.values():
         ths[:] = [(tid, name, st, labels[::-1], max((i for i, a in enumerate(apps[::-1]) if a), default=-1)) for tid, name, st, labels, apps in ths]
     return out
@@ -87,16 +100,24 @@ def build_stalls(recs, T0, END, d=None):
             stacks.append([ids, b, f])
         return sidx[key]
 
+    def dumped(r):  # the stall's py-spy dump: [file name in `d`, beat], or None
+        spy = r.get("spy")
+        return spy if d is not None and isinstance(spy, list) and len(spy) == 2 and isinstance(spy[0], str) and "/" not in spy[0] else None
+
+    beats = collections.defaultdict(set)  # file -> the beats the stalls point at: only those are parsed
+    for r in recs:
+        if dumped(r):
+            beats[r["spy"][0]].add(r["spy"][1])
     out = []
     for r in recs:
         st = [[stack(s.split(";"), b, f), n] for s, b, f, n in r.get("stacks") or ()]
         dump, pd, gil, gst = [], None, None, None
-        spy = r.get("spy")
-        if d is not None and isinstance(spy, list) and len(spy) == 2 and isinstance(spy[0], str) and "/" not in spy[0]:
+        spy = dumped(r)
+        if spy:
             if spy[0] not in files:
                 try:
                     with open(os.path.join(d, spy[0]), "rb") as fh:
-                        files[spy[0]] = parse_pyspy(fh.read().decode("utf-8", "replace"))
+                        files[spy[0]] = parse_pyspy(fh.read().decode("utf-8", "replace"), beats[spy[0]])
                 except OSError:
                     files[spy[0]] = {}
             got = files[spy[0]].get(spy[1])
@@ -125,3 +146,27 @@ def build_stalls(recs, T0, END, d=None):
                     "dump": dump, "pd": pd, "gil": gil, "gst": gst, "gc": gc})  # fmt: skip
     loops = collections.Counter(r.get("loop") for r in recs)
     return {"loop": loops.most_common(1)[0][0], "frames": frames, "stacks": stacks, "stalls": out}
+
+
+_CHILD = ("import gc, pickle, sys; gc.disable(); from trl_asyncgrpo_profile.build.stalls import build_stalls; "
+          "pickle.dump(build_stalls(*pickle.load(sys.stdin.buffer)), sys.stdout.buffer)")  # fmt: skip
+
+
+def start_build_stalls(recs, T0, END, d):
+    """`build_stalls(recs, T0, END, d)` in a Python process of its own, started now; returns a function that waits for
+    it and returns its result. A plain process (not multiprocessing): no fork of a process with threads, and no
+    re-import of the caller's main script."""
+    src = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # the directory this package is in
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [src, os.environ.get("PYTHONPATH")]))}
+    proc = subprocess.Popen([sys.executable, "-c", _CHILD], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
+    with proc.stdin:
+        pickle.dump((recs, T0, END, d), proc.stdin)
+
+    def result():
+        with proc.stdout:
+            out = proc.stdout.read()
+        if proc.wait():
+            raise RuntimeError(f"building the event-loop stalls failed in its process (exit code {proc.returncode})")
+        return pickle.loads(out)
+
+    return result
