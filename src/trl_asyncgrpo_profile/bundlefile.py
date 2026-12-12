@@ -46,16 +46,26 @@ def index_row(path, file=None):
         m = json.loads(z.read("manifest.json"))
         row, ex = dict(m["summary"]), m.get("extras") or {}
         load = lambda k: load_extra(z, ex[k]) if k in ex else None  # noqa: E731
-        ro = load("rollouts")
-        if "sandboxes" in ex:  # the run table counts sandboxes, rollouts and commands run inside them
-            row.update(sandboxes=len(load("sandboxes")["sb"]), rollouts=len(ro["id"]) if ro else None, commands=len(load("sbcmds")["sb"]) if "sbcmds" in ex else None)
-            if row["commands"] is None and "tools" in ex:  # no in-box kit: the host's exec calls into the boxes are its commands
-                T = load("tools")
-                row["commands"] = sum(1 for k, a in zip(T["name"], T["attr"]) if a and (T["attrs"][a - 1] or {}).get("src") == "sandbox" and T["names"][k].startswith("exec"))
-                row["commands_host"] = True
+        if "sandboxes" in ex and "commands" not in row:  # a bundle built before the build counted them
+            row.update(sandbox_counts(load))
         if row.get("step_mean") is None:
-            row.update(nostep_row(z, m, ro))
+            row.update(nostep_row(z, m, load("rollouts")))
     row["file"] = file or os.path.basename(path)
+    return row
+
+
+def sandbox_counts(load):
+    """The run table's counts for a run with sandboxes: sandboxes, rollouts and commands run inside them. `load(key)`
+    returns an extra, or None."""
+    ro, sb = load("rollouts"), load("sandboxes")
+    if not sb:
+        return {}
+    C = load("sbcmds")
+    row = {"sandboxes": len(sb["sb"]), "rollouts": len(ro["id"]) if ro else None, "commands": len(C["sb"]) if C else None}
+    T = load("tools") if C is None else None
+    if T:  # no in-box kit: the host's exec calls into the boxes are its commands
+        row["commands"] = sum(1 for k, a in zip(T["name"], T["attr"]) if a and (T["attrs"][a - 1] or {}).get("src") == "sandbox" and T["names"][k].startswith("exec"))
+        row["commands_host"] = True
     return row
 
 
@@ -112,8 +122,147 @@ def join_parts(parts):
     return out
 
 
+def _dumps(obj):
+    return json.dumps(obj, separators=(",", ":"), allow_nan=False, default=lambda x: None)
+
+
+COLUMN_EXTRAS = ("tools",)  # extras whose flat number lists are stored as binary columns (the viewer reads typed arrays)
+
+
+def number_columns(val):
+    """The keys of `val` that hold a list of plain numbers, no null or bool (stored as binary columns), with their
+    dtype: i32 when every value is an int that fits, else f64. JSON's floats are doubles, so f64 keeps every value."""
+    out, n = {}, None
+    for k, v in val.items():
+        if not isinstance(v, list) or not v or (n is not None and len(v) != n):
+            continue
+        if all(type(x) is int and -(2**31) < x < 2**31 for x in v):
+            out[k] = "i32"
+        elif all(type(x) in (int, float) and x == x and abs(x) != float("inf") for x in v):
+            out[k] = "f64"
+        else:
+            continue
+        n = len(v)
+    return out
+
+
+def intern_attrs(val):
+    """A table whose `attr` column indexes `attrs` (1-based, 0 = none) with each distinct attribute object once."""
+    if not isinstance(val.get("attrs"), list) or not isinstance(val.get("attr"), list):
+        return val
+    seen, attrs, remap = {}, [], [0]
+    for a in val["attrs"]:
+        key = json.dumps(a, sort_keys=True)
+        if key not in seen:
+            attrs.append(a)
+            seen[key] = len(attrs)
+        remap.append(seen[key])
+    return {**val, "attrs": attrs, "attr": [remap[i] if i else 0 for i in val["attr"]]}
+
+
+def write_extra(z, key, val):
+    """Write one extra into the open zip `z` and return its manifest entry: extra/<key>.json; the teams as an index and
+    detail chunks (build/teams.py: split_teams); a COLUMN_EXTRAS table as its number columns in .bin chunks plus the
+    rest as JSON, {"json": entry, "cols": [...], "chunks": [{"entry", "rows"}]}; any other extra over PART_BYTES as
+    parts (split_parts), its entry then {"parts": [...]}."""
+    from .build.teams import split_teams  # standard library only, like this module
+
+    entry = f"extra/{key}.json"
+    if key == "teams" and "seg" in val:
+        index, chunks = split_teams(val)
+        for name, chunk in chunks:
+            z.writestr(name, _dumps(chunk))
+        z.writestr(entry, _dumps(index))
+        return entry
+    if key in COLUMN_EXTRAS and isinstance(val, dict):
+        val = intern_attrs(val)
+        cols = number_columns(val)
+        if cols:
+            rows = len(val[next(iter(cols))])
+            per = max(1, (PART_BYTES // 8) // len(cols))
+            chunks = []
+            for j, a in enumerate(range(0, rows, per)):
+                buf = bytearray()
+                for k, dt in cols.items():
+                    buf += array.array(TYPECODES[dt], val[k][a : a + per]).tobytes()
+                    buf += bytes(-len(buf) % 8)
+                chunks.append({"entry": f"extra/{key}/{j:04d}.bin", "rows": min(per, rows - a)})
+                z.writestr(chunks[-1]["entry"], bytes(buf))
+            rest = {k: v for k, v in val.items() if k not in cols}
+            return {"json": write_extra(z, key, rest), "cols": [{"name": k, "dtype": dt} for k, dt in cols.items()], "chunks": chunks}
+    text = _dumps(val)
+    if len(text) <= PART_BYTES or not isinstance(val, dict):
+        z.writestr(entry, text)
+        return entry
+    n = -(-len(text) // PART_BYTES)
+    while True:
+        parts = [_dumps(p) for p in split_parts(val, n)]
+        if max(map(len, parts)) <= PART_BYTES or n > 64:
+            break
+        n += 1
+    names = [f"extra/{key}/part-{j:04d}.json" for j in range(n)]
+    for name, text in zip(names, parts):
+        z.writestr(name, text)
+    return {"parts": names}
+
+
+def old_extras(z, m):
+    """Extras of an open bundle in an older layout than write_extra's (teams not split, a large extra in one member, a
+    COLUMN_EXTRAS table all JSON): their keys."""
+    names = set(z.namelist())
+    split = any(n.startswith("extra/teams/detail-") for n in names)
+
+    def old(k, ex):
+        if k in COLUMN_EXTRAS:
+            return not (isinstance(ex, dict) and "cols" in ex)
+        if not isinstance(ex, str) or ex not in names:
+            return False
+        return z.getinfo(ex).file_size > PART_BYTES or (k == "teams" and not split)
+
+    return [k for k, ex in (m.get("extras") or {}).items() if old(k, ex)]
+
+
+def upgrade_bundle(path, out):
+    """Rewrite a bundle of an older layout (`old_extras`) to `out` in the current one: the same members, those extras
+    rewritten by `write_extra`. Returns False, writing nothing, when the bundle has no old extra."""
+    with open_bundle(path) as src:
+        m = json.loads(src.read("manifest.json"))
+        keys = old_extras(src, m)
+        if not keys:
+            return False
+        old = set()
+        for k in keys:
+            old.update(extra_members(m["extras"][k]))
+        vals = {k: load_extra(src, m["extras"][k]) for k in keys}
+        tmp = out + ".tmp"
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as dst:
+            for info in src.infolist():
+                if info.filename != "manifest.json" and info.filename not in old:
+                    dst.writestr(info.filename, src.read(info.filename))
+            for k in keys:
+                m["extras"][k] = write_extra(dst, k, vals.pop(k))
+            dst.writestr("manifest.json", _dumps(m))
+    os.replace(tmp, out)
+    return True
+
+
+def extra_members(ex):
+    """The zip members of an extra, from its manifest entry."""
+    if isinstance(ex, str):
+        return [ex]
+    if "cols" in ex:
+        return extra_members(ex["json"]) + [c["entry"] for c in ex["chunks"]]
+    return list(ex["parts"])
+
+
 def load_extra(z, ex):
-    """One extra of an open bundle: `ex` is its manifest entry, a member name or {"parts": [member, ...]}."""
+    """One extra of an open bundle: `ex` is its manifest entry (write_extra)."""
+    if isinstance(ex, dict) and "cols" in ex:
+        out = load_extra(z, ex["json"])
+        tabs = [unpack(z.read(c["entry"]), ex["cols"], c["rows"]) for c in ex["chunks"]]
+        for c in ex["cols"]:
+            out[c["name"]] = [x for t in tabs for x in t[c["name"]]]
+        return out
     if isinstance(ex, dict):
         return join_parts([json.loads(z.read(p)) for p in ex["parts"]])
     return json.loads(z.read(ex))
@@ -175,7 +324,7 @@ def check_bundle(path):
             if f["entry"] not in names:
                 problems.append(f"missing entry {f['entry']}")
         for k, ex in (m.get("extras") or {}).items():
-            missing = [e for e in (ex["parts"] if isinstance(ex, dict) else [ex]) if e not in names]
+            missing = [e for e in extra_members(ex) if e not in names]
             problems += [f"missing entry {e}" for e in missing]
             if k == "teams" and not missing:
                 p, n = check_teams(z, load_extra(z, ex), names)

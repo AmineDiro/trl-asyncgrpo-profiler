@@ -16,6 +16,7 @@ import zipfile
 
 import pytest
 
+from trl_asyncgrpo_profile import bundlefile
 from trl_asyncgrpo_profile.build import bundle
 from trl_asyncgrpo_profile.build.sandbox import IDLE_FRAME, clock_bounds, clock_of, loop_flame, pair_by_time, timeline_text
 from trl_asyncgrpo_profile.bundlefile import check_bundle
@@ -27,7 +28,9 @@ import sbx_fixture
 
 def entries(path):
     with zipfile.ZipFile(path) as z:
-        return {n: json.loads(z.read(n)) for n in z.namelist() if n.endswith(".json")}
+        e = {n: json.loads(z.read(n)) for n in z.namelist() if n.endswith(".json")}
+        e.update({f"extra/{k}.json": bundlefile.load_extra(z, ex) for k, ex in e["manifest.json"]["extras"].items()})  # whatever layout write_extra chose
+        return e
 
 
 def built(tmp_path, ext_only=False, edit=None):
@@ -91,7 +94,7 @@ def test_commands_land_under_their_command_exec_and_rollout(tmp_path):
     assert all(r["ro"] == 0 for r in sb0)
     # each command points at the host exec it ran under: the agent-run exec of its sandbox
     for r in sb0:
-        i = next(i for i, a in enumerate(Tl["attrs"]) if a.get("sb") == 0 and a.get("x") == r["x"])
+        i = next(i for i, j in enumerate(Tl["attr"]) if j and Tl["attrs"][j - 1].get("sb") == 0 and Tl["attrs"][j - 1].get("x") == r["x"])
         assert Tl["names"][Tl["name"][i]] == "exec mini-swe-agent" and Tl["t0"][i] <= r["t0"] and r["t1"] <= Tl["t1"][i]
     # `cd /app && pytest` is named after pytest
     assert "pytest" in [r["name"] for r in rows if r["sb"] == 1 and r["depth"] == 1]
@@ -117,7 +120,7 @@ def test_commands_land_under_their_command_exec_and_rollout(tmp_path):
     assert S["clk"][i3] == "sb" and S["clk_n"][i3] >= 2 and S["clk_lo"][i3] < 37.25 < S["clk_hi"][i3]
     sb3 = [r for r in rows if r["sb"] == 3]
     assert sb3 and all(0 < r["unc"] <= 0.006 for r in sb3)
-    ex = next(i for i, a in enumerate(Tl["attrs"]) if a.get("sb") == 3 and a.get("phase") == "agent")
+    ex = next(i for i, j in enumerate(Tl["attr"]) if j and Tl["attrs"][j - 1].get("sb") == 3 and Tl["attrs"][j - 1].get("phase") == "agent")
     assert all(Tl["t0"][ex] <= r["t0"] and r["t1"] <= Tl["t1"][ex] for r in sb3)
     # local boxes are on the host clock
     assert [S["clk"][S["sb"].index(g)] for g in (0, 1, 2)] == ["host"] * 3

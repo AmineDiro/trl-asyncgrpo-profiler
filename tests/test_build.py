@@ -53,7 +53,9 @@ def write_capture(path, steps=3, extra_rollout=()):
 def entries(path):
     """Every JSON entry of a bundle, parsed: fails if one is not valid JSON."""
     with zipfile.ZipFile(path) as z:
-        return {n: json.loads(z.read(n)) for n in z.namelist() if n.endswith(".json")}
+        e = {n: json.loads(z.read(n)) for n in z.namelist() if n.endswith(".json")}
+        e.update({f"extra/{k}.json": bundlefile.load_extra(z, ex) for k, ex in e["manifest.json"]["extras"].items()})  # whatever layout write_extra chose
+        return e
 
 
 def test_every_weight_sync_gets_a_whole_span(tmp_path):

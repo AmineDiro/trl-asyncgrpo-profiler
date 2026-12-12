@@ -25,6 +25,7 @@ pytest.importorskip("huggingface_hub._sandbox")
 
 from huggingface_hub import Sandbox, SandboxPool  # noqa: E402
 
+from trl_asyncgrpo_profile import bundlefile  # noqa: E402
 from trl_asyncgrpo_profile.build import bundle  # noqa: E402
 from trl_asyncgrpo_profile.capture import auto, sandbox, tools, workers  # noqa: E402
 from trl_asyncgrpo_profile.capture.spanlog import SpanLog  # noqa: E402
@@ -40,7 +41,9 @@ def records(path):
 
 def entries(path):
     with zipfile.ZipFile(path) as z:
-        return {n: json.loads(z.read(n)) for n in z.namelist() if n.endswith(".json")}
+        e = {n: json.loads(z.read(n)) for n in z.namelist() if n.endswith(".json")}
+        e.update({f"extra/{k}.json": bundlefile.load_extra(z, ex) for k, ex in e["manifest.json"]["extras"].items()})  # whatever layout write_extra chose
+        return e
 
 
 @pytest.fixture
@@ -125,7 +128,7 @@ def test_a_rollout_that_drives_hf_sandboxes_itself(cap, tmp_path):
     t = e["extra/tools.json"]
     by_name = {}
     for i, n in enumerate(t["name"]):
-        by_name.setdefault(t["names"][n], []).append(t["attrs"][i].get("phase"))
+        by_name.setdefault(t["names"][n], []).append(t["attrs"][t["attr"][i] - 1].get("phase"))
     # no verification event: after the last model call, it may be the agent's or the verifier's
     assert by_name["exec python3"] == ["after"]
     assert by_name["exec ls"] == ["agent"] and by_name["exec git"] == ["setup"]
@@ -198,7 +201,7 @@ def test_an_openenv_session_splits_agent_and_verifier_at_verify(cap, tmp_path):
     path, _, _ = bundle.build_bundle(cap.out, str(tmp_path / "cap.agprof"))
     e = entries(path)
     t = e["extra/tools.json"]
-    phase = {t["names"][n]: t["attrs"][i].get("phase") for i, n in enumerate(t["name"]) if t["names"][n].startswith("exec ")}
+    phase = {t["names"][n]: t["attrs"][t["attr"][i] - 1].get("phase") for i, n in enumerate(t["name"]) if t["names"][n].startswith("exec ")}
     assert phase == {"exec sleep": "agent", "exec pytest": "grade"}
     ro = e["extra/rollouts.json"]
     i = ro["id"].index(3)

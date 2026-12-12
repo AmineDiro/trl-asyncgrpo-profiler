@@ -16,7 +16,7 @@ import zipfile
 
 import pytest
 
-from trl_asyncgrpo_profile import actor, track
+from trl_asyncgrpo_profile import actor, bundlefile, track
 from trl_asyncgrpo_profile.build import bundle
 from trl_asyncgrpo_profile.capture import auto, tools
 from trl_asyncgrpo_profile.capture.spanlog import SpanLog
@@ -32,7 +32,9 @@ def records(path):
 
 def entries(path):
     with zipfile.ZipFile(path) as z:
-        return {n: json.loads(z.read(n)) for n in z.namelist() if n.endswith(".json")}
+        e = {n: json.loads(z.read(n)) for n in z.namelist() if n.endswith(".json")}
+        e.update({f"extra/{k}.json": bundlefile.load_extra(z, ex) for k, ex in e["manifest.json"]["extras"].items()})  # whatever layout write_extra chose
+        return e
 
 
 @pytest.fixture
@@ -141,7 +143,8 @@ def test_a_team_rollout_gets_one_lane_per_agent(cap, tmp_path):
     assert ro["names"][i] == {"0": "agent-001", "1": "agent-002"} and sorted(ro["gen_sub"][i]) == [0, 0, 0, 0, 1, 1]
     assert ro["join"][i] == "same process" and sorted(ro["sb"][i]) == sb["sb"]
     t = e["extra/tools.json"]
-    phase = {t["names"][n]: t["attrs"][k].get("phase") for k, n in enumerate(t["name"]) if t["attrs"][k].get("src") == "sandbox"}
+    A = lambda k: t["attrs"][t["attr"][k] - 1] if t["attr"][k] else {}  # noqa: E731
+    phase = {t["names"][n]: A(k).get("phase") for k, n in enumerate(t["name"]) if A(k).get("src") == "sandbox"}
     # no verification event: the grade, after the rollout's last model call, is only known to come after it
     assert phase["exec cat"] == "after" and phase["exec mkdir"] == "setup" and phase["exec ls"] == "agent"
     split = ro["agent_split"][i]

@@ -99,7 +99,9 @@ def cap(tmp_path):
 
 def entries(path):
     with zipfile.ZipFile(path) as z:
-        return {n: json.loads(z.read(n)) for n in z.namelist() if n.endswith(".json")}
+        e = {n: json.loads(z.read(n)) for n in z.namelist() if n.endswith(".json")}
+        e.update({f"extra/{k}.json": bundlefile.load_extra(z, ex) for k, ex in e["manifest.json"]["extras"].items()})  # whatever layout write_extra chose
+        return e
 
 
 def test_a_team_in_rounds_with_a_board(cap, tmp_path):

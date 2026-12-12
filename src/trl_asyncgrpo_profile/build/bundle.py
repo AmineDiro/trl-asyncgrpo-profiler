@@ -14,9 +14,8 @@ import zipfile
 
 import numpy as np
 
-from ..bundlefile import FORMAT, PART_BYTES, split_parts
+from ..bundlefile import FORMAT, sandbox_counts, write_extra
 from .legacy import build_run
-from .teams import split_teams
 
 
 BUCKETS = 4096
@@ -278,31 +277,6 @@ def write_bundle(run, path, findings=None):
         def put_json(entry, obj):
             z.writestr(entry, dumps(obj))
 
-        def put_extra(key, val):
-            """extra/<key>.json; the teams as an index and detail chunks (build/teams.py: split_teams); any other
-            extra over PART_BYTES as parts (bundlefile.split_parts), its manifest entry then {"parts": [...]}."""
-            entry = f"extra/{key}.json"
-            if key == "teams" and "seg" in val:
-                index, chunks = split_teams(val)
-                for name, chunk in chunks:
-                    put_json(name, chunk)
-                put_json(entry, index)
-                return entry
-            text = dumps(val)
-            if len(text) <= PART_BYTES or not isinstance(val, dict):
-                z.writestr(entry, text)
-                return entry
-            n = -(-len(text) // PART_BYTES)
-            while True:
-                parts = [dumps(p) for p in split_parts(val, n)]
-                if max(map(len, parts)) <= PART_BYTES or n > 64:
-                    break
-                n += 1
-            names = [f"extra/{key}/part-{j:04d}.json" for j in range(n)]
-            for name, text in zip(names, parts):
-                z.writestr(name, text)
-            return {"parts": names}
-
         def put_table(section, cols, t_key, extra=None):
             chunks, schema = [], None
             for i, (a, b, part) in enumerate(chunks_of(cols, section, t_key)):
@@ -362,7 +336,7 @@ def write_bundle(run, path, findings=None):
         for key, val in run.items():
             if key in ("meta", "spans", "requests", "series", "steps", "flames", "kernels", "build_problems") or not val:
                 continue
-            extras[key] = put_extra(key, val)
+            extras[key] = write_extra(z, key, val)
         if findings:
             put_json("findings.json", findings)
 
@@ -372,7 +346,7 @@ def write_bundle(run, path, findings=None):
         manifest = {
             "format": FORMAT,
             "meta": meta,
-            "summary": index_row(run),
+            "summary": {**index_row(run), **sandbox_counts(run.get)},  # the counts here so the run table reads no extra
             "capture": {
                 "complete": cap.get("complete"),
                 "collectors": {

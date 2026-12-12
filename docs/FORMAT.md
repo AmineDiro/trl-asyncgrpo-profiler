@@ -101,12 +101,24 @@ extra/teams/detail-NNNN.json the teams' per-call detail (build/teams.py: split_t
                           entry and team range [t0, t1)); a chunk holds `seg`, `calls`, `toks`, `execs`, `cmds`, `board`
                           and `box_spy` for its teams, its indexes local to it. A bundle built before the split has all of
                           it in `extra/teams.json`, with no `detail`
+extra/tools/NNNN.bin      the tool table's number columns (`tq`, `t0`, `t1`, `name`, `ro`, ...: every column that is a list of
+                          plain numbers), laid out like a section's `.bin` chunk; the rest of the table (`names`, `attrs`,
+                          `limits`, and any column with a null) stays in `extra/tools.json`. Its `extras` entry is then
+                          {"json": "extra/tools.json", "cols": [{"name", "dtype"}], "chunks": [{"entry", "rows"}]}: the viewer
+                          lays typed arrays over the chunks, so a million calls cost no parsing. `attrs` holds each distinct
+                          attribute object once, `attr` indexes it (bundlefile.write_extra)
 findings.json             optional, hand-written findings (a findings.json in the capture dir is picked up by the build)
 ```
 
+The viewer reads an extra only when a view needs it (or in the background after the run is shown), so a bundle opens at
+the cost of its manifest, spans, requests and series, plus the first view's extra. `agprof view` serves a bundle written
+in an older layout (one large `extra/teams.json`, an extra over 48 MB in one member, a tool table all JSON) after
+rewriting it once to the current one (bundlefile.upgrade_bundle), cached in `~/.cache/agprof/upgraded/` by path, size and
+modification time; the bundle itself is never changed.
+
 Capture records behind the tool and task tables, in `rollout.jsonl`: `tool` (a call: `tq`, `t0`, `t1`, `ro`, `g`, `turn`, `sub`, `a`), `twait` (a task wait: `site`, `t0`, `t1`, `ro`, `g`, `sub`, `src` span or sampled, `tn` the task's name when it has no index), `tname` (`ro`, `sub`, `name`: the asyncio task name the user gave a rollout task, or the agent named with `actor(name)`, which has one index in the rollout whatever task or thread its records come from; written once per index), `tool_limit` (`pool`, `n`, `auto`), `tasks` (the sampler's counts per place). `extra/rollouts.json` carries the names as `names`, one `{task index: name}` object or null per rollout, and `gen_sub`, the index of each generation request; `extra/sandboxes.json` carries `sub`, the index of the agent a sandbox was tracked for (`track(..., actor=)`), null when none. A reader must accept bundles without these fields.
 
-No zip64, no encryption, no entry over 64 MB. `agprof check` verifies the entry sizes, that every entry named in the manifest exists and passes its CRC, that rows are sorted by time, and lists series with many missing samples.
+No zip64, no encryption, no entry over 64 MB. `agprof check` verifies the entry sizes, that every entry named in the manifest exists and passes its CRC (the viewer does not check CRCs: a corrupt entry fails to inflate or parse), that rows are sorted by time, and lists series with many missing samples.
 
 ### manifest.json
 

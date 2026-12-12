@@ -210,6 +210,50 @@ def make_index(bundles, cache=None):
     return rows
 
 
+LAYOUT = 2  # bump when write_extra's layout changes, so bundles rewritten for an older one are rewritten again
+UPGRADED = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "agprof", "upgraded")
+
+
+def served_bundles():
+    """`served(path)`: the file to serve for a bundle. A bundle of the old layout (one huge teams member, extras over
+    48 MB in one piece) is rewritten once to the current layout in UPGRADED, keyed by its path, size and mtime, and
+    that copy is served; the first request for it waits for the rewrite. `start(paths)` rewrites them in the background."""
+    import hashlib
+    import threading
+
+    from .bundlefile import Fail, upgrade_bundle
+
+    locks, guard = {}, threading.Lock()
+
+    def served(path):
+        st = os.stat(path)
+        key = hashlib.sha1(f"{os.path.realpath(path)}:{st.st_size}:{st.st_mtime_ns}:{LAYOUT}".encode()).hexdigest()[:16]
+        out = os.path.join(UPGRADED, f"{key}-{os.path.basename(path)}")
+        none = out + ".same"  # marks a bundle already in the current layout
+        with guard:
+            lock = locks.setdefault(out, threading.Lock())
+        with lock:
+            if os.path.exists(out):
+                return out
+            if os.path.exists(none):
+                return path
+            os.makedirs(UPGRADED, exist_ok=True)
+            try:
+                if upgrade_bundle(path, out):
+                    print(f"{path}: old layout, rewritten for the viewer to {out}", flush=True)
+                    return out
+            except (Fail, OSError, ValueError, KeyError, AssertionError) as e:
+                print(f"{path}: could not rewrite to the current layout ({e!r}), serving it as it is", file=sys.stderr, flush=True)
+                return path
+            open(none, "w").close()
+            return path
+
+    def start(paths):
+        threading.Thread(target=lambda: [served(p) for p in list(paths)], daemon=True).start()
+
+    return served, start
+
+
 def make_handler(bundles, paths=()):
     """Serve the viewer and `bundles`. With `paths`, each index request rescans them: bundles that landed since start
     are appended (so the URLs of the others don't move) and rewritten ones are read again."""
@@ -217,7 +261,17 @@ def make_handler(bundles, paths=()):
     import mimetypes
     import re
 
-    cache = {}
+    import threading
+
+    cache, lock = {}, threading.Lock()
+
+    def index(bs):
+        with lock:  # one reader at a time: a request waits for the read-ahead instead of reading the same bundles again
+            return make_index(bs, cache)
+
+    threading.Thread(target=index, args=(list(bundles),), daemon=True).start()  # the runs table, read ahead
+    served, start = served_bundles()
+    start(bundles)
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -257,11 +311,13 @@ def make_handler(bundles, paths=()):
         def do_GET(self):
             path = self.path.split("?")[0]
             if path == "/index.json":
-                bundles.extend(p for p in find_bundles(paths, must=False) if p not in bundles)
-                return self._send(json.dumps(make_index(bundles, cache)).encode(), "application/json")
+                new = [p for p in find_bundles(paths, must=False) if p not in bundles]
+                bundles.extend(new)
+                start(new)
+                return self._send(json.dumps(index(bundles)).encode(), "application/json")
             m = re.fullmatch(r"/b/(\d+)/[^/]+", path)
             if m and int(m.group(1)) < len(bundles):
-                return self._file(bundles[int(m.group(1))], "application/octet-stream")
+                return self._file(served(bundles[int(m.group(1))]), "application/octet-stream")
             rel = "index.html" if path == "/" else path.lstrip("/")
             full = os.path.realpath(os.path.join(VIEWER, rel))
             if not full.startswith(os.path.realpath(VIEWER) + os.sep) or not os.path.isfile(full):

@@ -21,6 +21,7 @@ import pytest
 
 pytest.importorskip("harbor.trial.trial")
 
+from trl_asyncgrpo_profile import bundlefile  # noqa: E402
 from trl_asyncgrpo_profile.build import bundle  # noqa: E402
 from trl_asyncgrpo_profile.build.sandbox import timeline_text  # noqa: E402
 from trl_asyncgrpo_profile.capture import auto, sandbox, tools  # noqa: E402
@@ -43,7 +44,9 @@ def records(path):
 
 def entries(path):
     with zipfile.ZipFile(path) as z:
-        return {n: json.loads(z.read(n)) for n in z.namelist() if n.endswith(".json")}
+        e = {n: json.loads(z.read(n)) for n in z.namelist() if n.endswith(".json")}
+        e.update({f"extra/{k}.json": bundlefile.load_extra(z, ex) for k, ex in e["manifest.json"]["extras"].items()})  # whatever layout write_extra chose
+        return e
 
 
 @pytest.fixture
