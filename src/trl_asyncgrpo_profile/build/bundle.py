@@ -15,6 +15,7 @@ import zipfile
 import numpy as np
 
 from ..bundlefile import FORMAT, sandbox_counts, write_extra
+from .tools_overview import tools_overview
 from .legacy import build_run
 
 
@@ -333,6 +334,8 @@ def write_bundle(run, path, findings=None):
             put_json("kernels.json", run["kernels"])
             sections["kernels"] = {"entry": "kernels.json", "window": run["kernels"].get("window")}
         extras = {}
+        if run.get("tools"):  # the Tools view's Overview without the call table (build/tools_overview.py)
+            run["tools_overview"] = tools_overview(run["tools"], run.get("rollouts"), run.get("task_waits"), run.get("steps"), duration)
         for key, val in run.items():
             if key in ("meta", "spans", "requests", "series", "steps", "flames", "kernels", "build_problems") or not val:
                 continue

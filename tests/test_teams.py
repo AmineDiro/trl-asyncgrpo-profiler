@@ -181,7 +181,8 @@ def test_a_team_in_rounds_with_a_board(cap, tmp_path):
     assert (d["t0"], d["t1"]) == (0, 1)
     C = E[d["entry"]]
     assert bundlefile.check_bundle(path)[0] == []
-    assert t["ro"] == 3 and [r["crit"] for r in t["rounds"]] == [a2, a1]  # agent-002 held round 1's barrier, agent-001 round 2's
+    rounds = E[d["rows"]]["rounds"][0]  # the team's rounds and agents: a member beside its detail chunk, read with it
+    assert t["ro"] == 3 and t["n_rounds"] == 2 and [r["crit"] for r in rounds] == [a2, a1]  # agent-002 held round 1's barrier, agent-001 round 2's
     kinds = T["kinds"]
     seg = C["seg"]
     by = {}

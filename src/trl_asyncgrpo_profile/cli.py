@@ -210,7 +210,7 @@ def make_index(bundles, cache=None):
     return rows
 
 
-LAYOUT = 2  # bump when write_extra's layout changes, so bundles rewritten for an older one are rewritten again
+LAYOUT = 4  # bump when write_extra's layout changes, so bundles rewritten for an older one are rewritten again
 UPGRADED = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "agprof", "upgraded")
 
 
@@ -255,15 +255,16 @@ def served_bundles():
 
 
 def make_handler(bundles, paths=()):
-    """Serve the viewer and `bundles`. With `paths`, each index request rescans them: bundles that landed since start
-    are appended (so the URLs of the others don't move) and rewritten ones are read again."""
+    """Serve the viewer and `bundles`. With `paths`, an index request rescans them (at most every 5 s): bundles that
+    landed since start are appended (so the URLs of the others don't move) and rewritten ones are read again."""
+    import gzip
     import http.server
     import mimetypes
     import re
-
     import threading
+    import time
 
-    cache, lock = {}, threading.Lock()
+    cache, lock, scanned = {}, threading.Lock(), [time.monotonic()]
 
     def index(bs):
         with lock:  # one reader at a time: a request waits for the read-ahead instead of reading the same bundles again
@@ -290,6 +291,11 @@ def make_handler(bundles, paths=()):
             if self.command != "HEAD":
                 self.wfile.write(body)
 
+        def _text(self, body, ctype):  # gzipped when the browser takes it (a forwarded port can be a slow link)
+            if "gzip" not in self.headers.get("Accept-Encoding", ""):
+                return self._send(body, ctype)
+            self._send(gzip.compress(body, 6), ctype, extra={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"})
+
         def _file(self, path, ctype):
             size = os.path.getsize(path)
             m = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range", ""))
@@ -311,10 +317,12 @@ def make_handler(bundles, paths=()):
         def do_GET(self):
             path = self.path.split("?")[0]
             if path == "/index.json":
-                new = [p for p in find_bundles(paths, must=False) if p not in bundles]
-                bundles.extend(new)
-                start(new)
-                return self._send(json.dumps(index(bundles)).encode(), "application/json")
+                if time.monotonic() - scanned[0] > 5:  # a rescan of a large tree takes seconds: at most every 5 s
+                    scanned[0] = time.monotonic()
+                    new = [p for p in find_bundles(paths, must=False) if p not in bundles]
+                    bundles.extend(new)
+                    start(new)
+                return self._text(json.dumps(index(bundles)).encode(), "application/json")
             m = re.fullmatch(r"/b/(\d+)/[^/]+", path)
             if m and int(m.group(1)) < len(bundles):
                 return self._file(served(bundles[int(m.group(1))]), "application/octet-stream")
@@ -322,7 +330,8 @@ def make_handler(bundles, paths=()):
             full = os.path.realpath(os.path.join(VIEWER, rel))
             if not full.startswith(os.path.realpath(VIEWER) + os.sep) or not os.path.isfile(full):
                 return self._send(b"not found", "text/plain", 404)
-            self._file(full, mimetypes.guess_type(full)[0] or "application/octet-stream")
+            with open(full, "rb") as f:
+                self._text(f.read(), mimetypes.guess_type(full)[0] or "application/octet-stream")
 
         do_HEAD = do_GET
 

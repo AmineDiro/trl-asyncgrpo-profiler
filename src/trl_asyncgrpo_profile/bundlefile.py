@@ -98,6 +98,7 @@ def nostep_row(z, m, ro):
 
 MEMBER_LIMIT = 64 << 20  # a member over it fails `check`; JSON over ~512 MB is a string no browser can decode
 PART_BYTES = 48 << 20
+DUMP_ROWS = 128  # loop stalls per chunk of py-spy dumps (write_extra)
 
 
 def split_parts(obj, n):
@@ -161,19 +162,28 @@ def intern_attrs(val):
 
 
 def write_extra(z, key, val):
-    """Write one extra into the open zip `z` and return its manifest entry: extra/<key>.json; the teams as an index and
-    detail chunks (build/teams.py: split_teams); a COLUMN_EXTRAS table as its number columns in .bin chunks plus the
+    """Write one extra into the open zip `z` and return its manifest entry: extra/<key>.json; the teams as a lean index,
+    detail chunks and the members the index names in `more` (build/teams.py: split_teams, lean_teams); a COLUMN_EXTRAS table as its number columns in .bin chunks plus the
     rest as JSON, {"json": entry, "cols": [...], "chunks": [{"entry", "rows"}]}; any other extra over PART_BYTES as
     parts (split_parts), its entry then {"parts": [...]}."""
-    from .build.teams import split_teams  # standard library only, like this module
+    from .build.teams import lean_teams, split_teams  # standard library only, like this module
 
     entry = f"extra/{key}.json"
-    if key == "teams" and "seg" in val:
-        index, chunks = split_teams(val)
-        for name, chunk in chunks:
+    if key == "teams" and ("seg" in val or "more" not in val):  # whole, or split before the lean index
+        index, chunks = split_teams(val) if "seg" in val else (val, [])
+        index, more = lean_teams(index)
+        for name, chunk in chunks + more:
             z.writestr(name, _dumps(chunk))
         z.writestr(entry, _dumps(index))
         return entry
+    if key == "loop_stalls" and isinstance(val, dict) and "dumps" not in val:
+        # each stall's py-spy dump of every thread (most of the extra's bytes) in chunks, read when one is opened; the
+        # stall keeps the dump's first row (the loop thread) and its length `nd`
+        dumps = [s.get("dump") or [] for s in val.get("stalls") or []]
+        val = {**val, "stalls": [{**s, "dump": d[:1], "nd": len(d)} for s, d in zip(val["stalls"], dumps)], "dump_rows": DUMP_ROWS, "dumps": []}
+        for j, a in enumerate(range(0, len(dumps), DUMP_ROWS)):
+            val["dumps"].append(f"extra/{key}/dump-{j:04d}.json")
+            z.writestr(val["dumps"][-1], _dumps(dumps[a : a + DUMP_ROWS]))
     if key in COLUMN_EXTRAS and isinstance(val, dict):
         val = intern_attrs(val)
         cols = number_columns(val)
@@ -207,17 +217,23 @@ def write_extra(z, key, val):
 
 
 def old_extras(z, m):
-    """Extras of an open bundle in an older layout than write_extra's (teams not split, a large extra in one member, a
-    COLUMN_EXTRAS table all JSON): their keys."""
+    """Extras of an open bundle in an older layout than write_extra's (teams not split or with no lean index, loop
+    stalls with their dumps inline, a large extra in one member, a COLUMN_EXTRAS table all JSON): their keys."""
     names = set(z.namelist())
     split = any(n.startswith("extra/teams/detail-") for n in names)
 
     def old(k, ex):
         if k in COLUMN_EXTRAS:
-            return not (isinstance(ex, dict) and "cols" in ex)
+            return not (isinstance(ex, dict) and "cols" in ex) or (k == "tools" and "tools_overview" not in m["extras"])
+        if k == "loop_stalls" and isinstance(ex, dict):  # in parts: its dumps are still inline
+            return True
         if not isinstance(ex, str) or ex not in names:
             return False
-        return z.getinfo(ex).file_size > PART_BYTES or (k == "teams" and not split)
+        if k == "teams" and (not split or "more" not in json.loads(z.read(ex))):
+            return True
+        if k == "loop_stalls" and "dumps" not in json.loads(z.read(ex)):
+            return True
+        return z.getinfo(ex).file_size > PART_BYTES
 
     return [k for k, ex in (m.get("extras") or {}).items() if old(k, ex)]
 
@@ -234,6 +250,14 @@ def upgrade_bundle(path, out):
         for k in keys:
             old.update(extra_members(m["extras"][k]))
         vals = {k: load_extra(src, m["extras"][k]) for k in keys}
+        ov = None
+        if "tools" in keys and "tools_overview" not in m["extras"]:
+            from .build.tools_overview import tools_overview
+
+            ex, sec = m["extras"], m.get("sections") or {}
+            steps = json.loads(src.read(sec["steps"]["entry"])) if "steps" in sec else []
+            ro, tw = (load_extra(src, ex[k]) if k in ex else None for k in ("rollouts", "task_waits"))
+            ov = tools_overview(vals["tools"], ro, tw, steps, m["meta"]["duration_s"])
         tmp = out + ".tmp"
         with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as dst:
             for info in src.infolist():
@@ -241,6 +265,8 @@ def upgrade_bundle(path, out):
                     dst.writestr(info.filename, src.read(info.filename))
             for k in keys:
                 m["extras"][k] = write_extra(dst, k, vals.pop(k))
+            if ov:
+                m["extras"]["tools_overview"] = write_extra(dst, "tools_overview", ov)
             dst.writestr("manifest.json", _dumps(m))
     os.replace(tmp, out)
     return True
@@ -256,9 +282,20 @@ def extra_members(ex):
 
 
 def load_extra(z, ex):
-    """One extra of an open bundle: `ex` is its manifest entry (write_extra)."""
+    """One extra of an open bundle: `ex` is its manifest entry (write_extra). Loop stalls come back with their dumps."""
+    out = _load_extra(z, ex)
+    if isinstance(out, dict) and "dumps" in out:
+        full = [d for e in out.pop("dumps") for d in json.loads(z.read(e))]
+        out.pop("dump_rows", None)
+        for st, d in zip(out["stalls"], full):
+            st["dump"] = d
+            st.pop("nd", None)
+    return out
+
+
+def _load_extra(z, ex):
     if isinstance(ex, dict) and "cols" in ex:
-        out = load_extra(z, ex["json"])
+        out = _load_extra(z, ex["json"])
         tabs = [unpack(z.read(c["entry"]), ex["cols"], c["rows"]) for c in ex["chunks"]]
         for c in ex["cols"]:
             out[c["name"]] = [x for t in tabs for x in t[c["name"]]]
@@ -395,6 +432,8 @@ def check_teams(z, T, names):
             problems.append(f"teams: {d['entry']}: indexes out of range in {', '.join(bad)}")
     if at != len(T["teams"]):
         problems.append(f"teams: the detail chunks cover {at} of {len(T['teams'])} teams")
+    more = [*(T.get("more") or {}).values(), *(d["rows"] for d in T["detail"] if "rows" in d)]
+    problems += [f"missing entry {e}" for e in more if e not in names]
     return problems, [f"teams: {len(T['teams'])} teams, detail in {len(T['detail'])} chunk(s), {rows} lane segments"]
 
 

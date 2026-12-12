@@ -101,18 +101,36 @@ extra/teams/detail-NNNN.json the teams' per-call detail (build/teams.py: split_t
                           entry and team range [t0, t1)); a chunk holds `seg`, `calls`, `toks`, `execs`, `cmds`, `board`
                           and `box_spy` for its teams, its indexes local to it. A bundle built before the split has all of
                           it in `extra/teams.json`, with no `detail`
+extra/teams/rows-NNNN.json each team's `rounds`, `agents` and `boxes` (its boxes' CPU), one list per team of detail chunk
+                          NNNN's range, named by the chunk's `rows`: read with the chunk when a team is opened
+extra/teams/{cpu,stacks}.json the CPU samples and the rollout worker's stacks, named in the index's `more`: read by the
+                          views that draw them. With these out (build/teams.py: lean_teams) the index keeps per team the
+                          counts the overview shows (`n_rounds`, `n_agents`, `n_model`, `tails`) and `box_cpu` (the CPU
+                          sampler's clock), so the All teams overview opens from the index alone (dp3: 2,318 teams,
+                          ~380 KB). A bundle built before has them in the index, with no `more`
 extra/tools/NNNN.bin      the tool table's number columns (`tq`, `t0`, `t1`, `name`, `ro`, ...: every column that is a list of
                           plain numbers), laid out like a section's `.bin` chunk; the rest of the table (`names`, `attrs`,
                           `limits`, and any column with a null) stays in `extra/tools.json`. Its `extras` entry is then
                           {"json": "extra/tools.json", "cols": [{"name", "dtype"}], "chunks": [{"entry", "rows"}]}: the viewer
                           lays typed arrays over the chunks, so a million calls cost no parsing. `attrs` holds each distinct
                           attribute object once, `attr` indexes it (bundlefile.write_extra)
+extra/tools_overview.json what the Tools view's Overview draws when the page opens, so it opens without the call table
+                          (build/tools_overview.py, the same numbers the viewer computes): for the steady window
+                          (`window`), the by-tool table, the rollouts' time shares, the 15 longest waits with what each
+                          waited behind, the slowest rollouts; with the table's `names`, `limits`, size `n` and the calls
+                          that take every slot (`excl`). Any other window, the slot rows and the other tabs read the table
+extra/loop_stalls/dump-NNNN.json each loop stall's py-spy dump of every thread, `dump_rows` stalls per chunk, named in the
+                          extra's `dumps`: read when a stall's dump is opened. A stall keeps the dump's first row (the
+                          loop thread) and its length `nd`
 findings.json             optional, hand-written findings (a findings.json in the capture dir is picked up by the build)
 ```
 
-The viewer reads an extra only when a view needs it (or in the background after the run is shown), so a bundle opens at
-the cost of its manifest, spans, requests and series, plus the first view's extra. `agprof view` serves a bundle written
-in an older layout (one large `extra/teams.json`, an extra over 48 MB in one member, a tool table all JSON) after
+The viewer reads an extra only when a view needs it, never ahead, so over a slow link nothing queues in front of what is
+on screen. A teams run paints its All teams overview from the manifest and the teams index alone, then reads the
+spans, requests and series for the rest of the page; any other run opens at the cost of those plus its first view's
+extra. `agprof view` serves a bundle written
+in an older layout (one large `extra/teams.json`, a teams index with no `more`, an extra over 48 MB in one member, a
+tool table all JSON) after
 rewriting it once to the current one (bundlefile.upgrade_bundle), cached in `~/.cache/agprof/upgraded/` by path, size and
 modification time; the bundle itself is never changed.
 

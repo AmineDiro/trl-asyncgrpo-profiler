@@ -414,6 +414,9 @@ def test_view_lists_a_bundle_that_lands_after_it_started(tmp_path):
     try:
         assert runs_listed() == ["b/0/a.agprof"]
         bundle.build_bundle(write_capture(tmp_path / "b"), str(runs / "b.agprof"))
+        deadline = time.time() + 15  # the server rescans at most every 5 s
+        while runs_listed() != ["b/0/a.agprof", "b/1/b.agprof"] and time.time() < deadline:
+            time.sleep(0.5)
         assert runs_listed() == ["b/0/a.agprof", "b/1/b.agprof"]
         assert urllib.request.urlopen(f"{url}/b/1/b.agprof").read()[:2] == b"PK"
     finally:

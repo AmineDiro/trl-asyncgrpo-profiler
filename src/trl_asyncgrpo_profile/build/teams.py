@@ -468,6 +468,43 @@ def split_teams(T, budget=4 << 20):
     return index, chunks
 
 
+def _add(vals):  # a sum the way the viewer's reduce adds (Python's sum of floats rounds differently since 3.12)
+    s = 0
+    for v in vals:
+        s += v
+    return s
+
+
+def lean_teams(index):
+    """The teams index without what the All teams overview does not draw, so it is the only read before that view. Each
+    team's rounds, agents and box CPU go to a member per detail chunk (`extra/teams/rows-NNNN.json`: {"rounds",
+    "agents", "boxes"}, one list per team of the chunk's range, named by the chunk's `rows`), read with the chunk when a
+    team is opened; the CPU samples (`extra/teams/cpu.json`) and the rollout worker's stacks (`extra/teams/stacks.json`)
+    go to members named in `more`, read by the views that draw them. The index keeps per team the counts the overview
+    shows (`n_rounds`, `n_agents`, `n_model`, `tails`), per timed-out call its agent's name, and in `box_cpu` the CPU
+    sampler's clock for a team's boxes. Returns (index, [(entry, member)])."""
+    teams, cpu = index["teams"], index.get("cpu")
+    for x in (index["summary"].get("timeouts") or {}).get("list", []):
+        x["agent"] = next((a["name"] for a in teams[x["team"]]["agents"] if a["sub"] == x["sub"]), x["sub"])
+    boxes = collections.defaultdict(dict)
+    for k, b in ((cpu or {}).get("boxes") or {}).items():
+        boxes[b.get("ro")][k] = b
+    out = {k: v for k, v in index.items() if k not in ("teams", "cpu", "stacks")}
+    out["teams"] = [{k: v for k, v in t.items() if k not in ("rounds", "agents")} for t in teams]
+    for r, t in zip(out["teams"], teams):
+        r.update(n_rounds=len(t["rounds"]), n_agents=len(t["agents"]), n_model=sum(a["n_model"] for a in t["agents"]),
+                 tails=_add(x.get("wait_tail") or 0 for x in t["rounds"]))  # fmt: skip
+    members, out["detail"] = [], [dict(d) for d in index["detail"]]
+    for k, d in enumerate(out["detail"]):
+        ts = teams[d["t0"] : d["t1"]]
+        d["rows"] = f"extra/teams/rows-{k:04d}.json"
+        members.append((d["rows"], {"rounds": [t["rounds"] for t in ts], "agents": [t["agents"] for t in ts], "boxes": [boxes.get(t["ro"], {}) for t in ts]}))
+    if cpu:
+        out["box_cpu"] = {k: cpu.get(k) for k in ("t", "box_how", "n_boxes")}
+    out["more"] = {k: f"extra/teams/{k}.json" for k in ("cpu", "stacks") if index.get(k) is not None}
+    return out, members + [(e, index[k]) for k, e in out["more"].items()]
+
+
 def dumps(o):
     return json.dumps(o, separators=(",", ":"), allow_nan=False, default=lambda x: None)
 
