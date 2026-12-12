@@ -17,7 +17,7 @@ import zipfile
 
 import pytest
 
-from trl_asyncgrpo_profile import actor, teams, track
+from trl_asyncgrpo_profile import actor, bundlefile, teams, track
 from trl_asyncgrpo_profile.build import bundle
 from trl_asyncgrpo_profile.capture import auto, tools
 from trl_asyncgrpo_profile.capture.spanlog import SpanLog
@@ -172,11 +172,16 @@ def test_a_team_in_rounds_with_a_board(cap, tmp_path):
     trainer.close()
     path, manifest, _ = bundle.build_bundle(cap.out, str(tmp_path / "cap.agprof"))
     assert "teams" not in manifest["capture"]["build_problems"]
-    T = entries(path)["extra/teams.json"]
+    E = entries(path)
+    T = E["extra/teams.json"]  # the index; the team's calls are in its detail chunk, with indexes local to it
     (t,) = T["teams"]
+    (d,) = T["detail"]
+    assert (d["t0"], d["t1"]) == (0, 1)
+    C = E[d["entry"]]
+    assert bundlefile.check_bundle(path)[0] == []
     assert t["ro"] == 3 and [r["crit"] for r in t["rounds"]] == [a2, a1]  # agent-002 held round 1's barrier, agent-001 round 2's
     kinds = T["kinds"]
-    seg = T["seg"]
+    seg = C["seg"]
     by = {}
     for i, k in enumerate(seg["kind"]):
         by.setdefault((seg["sub"][i], kinds[k]), 0.0)
@@ -187,8 +192,8 @@ def test_a_team_in_rounds_with_a_board(cap, tmp_path):
     # each agent's states add up to the team's wall
     for s in (a1, a2):
         assert abs(sum(v for (sub, _), v in by.items() if sub == s) - t["wall"]) < 0.01
-    B = T["board"]
-    assert sorted(B["cmd"]) == ["post", "post", "wait"] and all(x is not None for x in B["x"])
+    B, X = C["board"], C["execs"]
+    assert sorted(B["cmd"]) == ["post", "post", "wait"] and all(X["board"][x] == j for j, x in enumerate(B["x"]))
     S = T["summary"]
     assert S["board"]["post"]["wall"]["n"] == 2 and S["exec_start"]["board"]["n"] == 3 and S["findings"]
     # every model call, render and exec is joined to its agent; what is left is the stand-in agent loop's own time

@@ -128,6 +128,16 @@ const AG = (() => {
     const t = performance.now();
     const M = b.manifest, S = M.sections, problems = [];
     const safe = (what, p, fallback) => p.catch((e) => { problems.push(`${what}: ${e.message}`); console.warn("section failed", what, e); return fallback; });
+    const failed = {};
+    // an extra is one member, or parts whose lists join end to end (bundlefile.split_parts)
+    const memberBytes = (ex) => (typeof ex === "string" ? [ex] : ex.parts).reduce((a, n) => a + (b.entries.get(n)?.size || 0), 0);
+    async function extra(k) {
+      const ex = M.extras[k];
+      if (typeof ex === "string") return b.json(ex);
+      const out = {};
+      for (const p of await Promise.all(ex.parts.map((n) => b.json(n)))) for (const [c, v] of Object.entries(p)) out[c] = Array.isArray(v) && Array.isArray(out[c]) ? out[c].concat(v) : v;
+      return out;
+    }
     const flameNames = Object.keys(S.flames || {});
     const extraNames = Object.keys(M.extras || {});
     const [spanParts, spanAttrs, reqParts, serParts, serExtra, steps, kernels, flames, extras] = await Promise.all([
@@ -136,7 +146,12 @@ const AG = (() => {
       safe("series", S.series?.extra ? b.json(S.series.extra) : Promise.resolve(null), null),
       safe("steps", b.json("steps.json"), []), safe("kernels", S.kernels ? b.json(S.kernels.entry) : Promise.resolve(null), null),
       Promise.all(flameNames.map((p) => safe("flame " + p, b.json(S.flames[p].entry), null))),
-      Promise.all(extraNames.map((k) => safe(k, b.json(M.extras[k]), null))),
+      Promise.all(extraNames.map((k) => extra(k).catch((e) => {
+        // a member over ~512 MB decodes to a string longer than the browser allows: say so, the view stays visible
+        const mb = Math.round(memberBytes(M.extras[k]) / 1e6);
+        failed[k] = k === "teams" && (mb > 400 || e instanceof RangeError) ? `Teams data too large for the browser (${mb} MB): rebuild with this agprof` : `${mb} MB, ${e.message}`;
+        problems.push(`${k}: ${failed[k]}`); console.warn("extra failed", k, e); return null;
+      }))),
     ]);
     mark("entries read", t);
     const run = { meta: M.meta, steps: steps || [], kernels, flames: {}, spans: [], requests: [], series: { t: [] } };
@@ -165,6 +180,8 @@ const AG = (() => {
     }
     run.meta.capture_status = M.capture;
     run.meta.load_problems = problems;
+    run.meta.failed_extras = failed;
+    run.member = (name) => b.json(name);   // members a view loads when it needs them (the teams' detail chunks)
     mark("run object", t);
     return run;
   }

@@ -93,6 +93,14 @@ extra/<key>.json          other parts of the run, e.g. extra/health_probes.json,
                           loop thread first), `pd` (seconds from the stall's start to py-spy's start, and how long it
                           took), `gil` and `gst` (the thread holding the GIL when it isn't the loop thread, and its
                           stack); the OpenEnv server's are in extra/envsrv.json)
+extra/<key>/part-NNNN.json an extra over 48 MB of JSON, in parts: its `extras` entry is then {"parts": [...]}; every list
+                          is cut into one slice per part, in order, the other keys are in the first part, and joining
+                          the lists of the parts end to end gives the extra back (bundlefile.split_parts / join_parts)
+extra/teams/detail-NNNN.json the teams' per-call detail (build/teams.py: split_teams), a few MB each: `extra/teams.json` is
+                          the index the viewer loads with the run (team rows, summary, CPU, stacks, `detail`: each chunk's
+                          entry and team range [t0, t1)); a chunk holds `seg`, `calls`, `toks`, `execs`, `cmds`, `board`
+                          and `box_spy` for its teams, its indexes local to it. A bundle built before the split has all of
+                          it in `extra/teams.json`, with no `detail`
 findings.json             optional, hand-written findings (a findings.json in the capture dir is picked up by the build)
 ```
 

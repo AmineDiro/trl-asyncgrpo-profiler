@@ -20,12 +20,23 @@ const tmC = (k) => { const c = (TM_KIND[k] || [null, "#aab6bd"])[1]; return c.st
 const tmFill = (k) => (TM_KIND[k] || [null, "#aab6bd"])[1];
 const tmBoard = new Set(["board", "board_lock", "board_io", "board_poll"]);
 
+// The per-call detail of the open team (TMV.d): lane segments, model calls, renders, execs, commands, board calls, box
+// processes. A bundle holds it in chunks of whole teams (extra/teams/detail-NNNN.json, build/teams.py: split_teams), each
+// loaded the first time one of its teams is opened and kept; its indexes point into its own tables. A bundle built
+// before the split holds it all in extra/teams.json itself.
 function tmPrep() {
-  const D = R.teams;
+  const D = TMV.d;
   if (D._p) return D._p;
   const S = D.seg, byTeam = new Map();
   for (let i = 0; i < S.team.length; i++) { const t = S.team[i]; if (!byTeam.has(t)) byTeam.set(t, []); byTeam.get(t).push(i); }
   return (D._p = { byTeam });
+}
+function tmChunk(i) {
+  const D = R.teams;
+  if (!D.detail) return { data: D };
+  const d = D.detail.find((c) => i >= c.t0 && i < c.t1), cache = (D._chunks ||= {});
+  if (!cache[d.entry]) { const c = (cache[d.entry] = {}); c.p = R.member(d.entry).then((x) => (c.data = x), (e) => { delete cache[d.entry]; throw e; }); }
+  return cache[d.entry];
 }
 
 function tmTabsFor(T) {
@@ -138,14 +149,17 @@ function tmTeam(el) {
   $$(".tm-nav button", el).forEach((x) => (x.onclick = () => { const n = clamp(TMV.cur + +x.dataset.d, 0, D.teams.length - 1); tmOpen(n); }));
   const uz = $("#tm-unzoom", el); if (uz) uz.onclick = () => { TMV.zoom = null; renderDrill(true); };
   tipify(el);
-  tmLanes(t);
-  if (TMV.sel != null) tmDetail(TMV.sel);
+  const c = tmChunk(t.i), draw = () => { TMV.d = c.data; tmLanes(t); if (TMV.sel != null) tmDetail(TMV.sel); };
+  if (c.data) return draw();
+  $("#tm-lanes").innerHTML = `<p class="small faint">Loading this team's calls…</p>`;
+  const cur = TMV.cur;
+  c.p.then(() => { if (TMV.cur === cur && $("#tm-lanes")) draw(); }, (e) => { const x = $("#tm-lanes"); if (x) x.innerHTML = `<p class="fl">Could not load this team's calls: ${esc(e.message)}</p>`; });
 }
 
 // the lanes: a critical-path row, then one row per agent; round barriers across all rows
 function tmLanes(t) {
   const box = $("#tm-lanes"); if (!box) return;
-  const D = R.teams, S = D.seg, idx = tmPrep().byTeam.get(t.i) || [];
+  const D = R.teams, S = TMV.d.seg, idx = tmPrep().byTeam.get(t.i) || [];
   const [va, vb] = TMV.zoom || [t.t0, t.t1];
   const W = Math.max(400, box.clientWidth || 1200), L = 110, RW = W - 8, axisH = 22, lh = 26, gap = 6;
   const rows = [{ name: "critical path", crit: true }, ...t.agents.map((a) => ({ name: a.name, sub: a.sub }))];
@@ -175,7 +189,7 @@ function tmLanes(t) {
       if (b < va || a > vb || b <= a) continue;
       const k = D.kinds[S.kind[i]], x0 = Math.max(L, x(a)), x1 = Math.min(RW, x(b));
       if (x1 - x0 < 0.15) continue;
-      const to = S.ref[i] != null && !["model", "tokenize", "tok_queue", "team_wait"].includes(k) && D.execs.to?.[S.ref[i]];
+      const to = S.ref[i] != null && !["model", "tokenize", "tok_queue", "team_wait"].includes(k) && TMV.d.execs.to?.[S.ref[i]];
       out.push(`<rect x="${f1(x0)}" y="${y}" width="${f1(Math.max(0.6, x1 - x0))}" height="${lh}" fill="${tmFill(k)}" data-i="${i}" class="tm-s${to ? " to" : ""}${TMV.sel === i ? " sel" : ""}"/>`);
       if (to && x1 - x0 > 50) out.push(`<text x="${f1(x0 + 4)}" y="${y + lh / 2 + 4}" class="tm-tot s11">timed out · ${esc(fmtS(b - a))}</text>`);
       segs.push(i);
@@ -206,7 +220,7 @@ function tmLanes(t) {
 }
 // what the barrier's holder did during [a, b]: "agent-004 (bash timed out after 2m 0s)", or its main state
 function tmHolder(t, r, a, b) {
-  const D = R.teams, S = D.seg, X = D.execs, parts = {};
+  const D = R.teams, S = TMV.d.seg, X = TMV.d.execs, parts = {};
   let to = null;
   for (const j of tmPrep().byTeam.get(t.i) || []) {
     if (S.sub[j] !== r.crit) continue;
@@ -221,7 +235,7 @@ function tmHolder(t, r, a, b) {
 }
 // Python processes py-spy sampled inside this agent's box during [a, b] (the teams sampler, from the host)
 function tmBoxProcs(t, agent, a, b) {
-  const P = R.teams.box_spy?.procs || [];
+  const B = TMV.d.box_spy, P = Array.isArray(B) ? B : B?.procs || [];
   return P.filter((p) => p.team === t.board && p.agent === agent && p.t0 <= b && (p.t1 ?? p.t0) >= a);
 }
 function tmBoxProc(p) {
@@ -230,32 +244,32 @@ function tmBoxProc(p) {
     + (p.top.length ? tmFlameBox(Object.fromEntries(p.top), r, `pid ${p.pid}`, null, `py-spy from the host at ${r} Hz, its top stacks.`) : `<p class="small faint">no samples: ${esc(p.why || "")}</p>`);
 }
 function tmTip(i) {
-  const D = R.teams, S = D.seg, k = D.kinds[S.kind[i]], t = D.teams[S.team[i]], ag = t.agents.find((a) => a.sub === S.sub[i]);
+  const D = R.teams, S = TMV.d.seg, k = D.kinds[S.kind[i]], t = D.teams[S.team[i]], ag = t.agents.find((a) => a.sub === S.sub[i]);
   const r = k === "team_wait" ? t.rounds.find((x) => x.r === S.ref[i]) : null;
   return `<b>${esc(r ? "waiting for " + tmHolder(t, r, S.t0[i], S.t1[i]) : tmL(k))}</b> · ${esc(ag?.name || "")}<br>${fmtS(S.t1[i] - S.t0[i])} at +${fmtS(S.t0[i] - t.t0)}${tmRefLine(i)}`;
 }
 function tmRefLine(i) {
-  const D = R.teams, S = D.seg, k = D.kinds[S.kind[i]], ref = S.ref[i];
+  const D = R.teams, S = TMV.d.seg, k = D.kinds[S.kind[i]], ref = S.ref[i];
   if (ref == null) return "";
-  if (k === "model") { const C = D.calls; return C.open?.[ref] ? `<br>${fmtI(C.p[ref])} prompt tokens · still running when the capture ended` : `<br>${fmtI(C.p[ref])} prompt → ${fmtI(C.c[ref])} completion tokens`; }
-  if (k === "tokenize" || k === "tok_queue") { const T = D.toks; return `<br>queued ${fmtS(T.t0[ref] - T.tq[ref])}, ran ${fmtS(T.t1[ref] - T.t0[ref])}`; }
+  if (k === "model") { const C = TMV.d.calls; return C.open?.[ref] ? `<br>${fmtI(C.p[ref])} prompt tokens · still running when the capture ended` : `<br>${fmtI(C.p[ref])} prompt → ${fmtI(C.c[ref])} completion tokens`; }
+  if (k === "tokenize" || k === "tok_queue") { const T = TMV.d.toks; return `<br>queued ${fmtS(T.t0[ref] - T.tq[ref])}, ran ${fmtS(T.t1[ref] - T.t0[ref])}`; }
   if (k === "team_wait") return `<br>round ${ref + 1}`;
-  const X = D.execs; if (X.t0[ref] == null) return "";
-  const txt = X.txt?.[ref] != null ? D.cmds.cmd[X.txt[ref]] : null;
+  const X = TMV.d.execs; if (X.t0[ref] == null) return "";
+  const txt = X.txt?.[ref] != null ? TMV.d.cmds.cmd[X.txt[ref]] : null;
   return `<br>${X.to?.[ref] ? '<b class="fl">TIMED OUT</b> · ' : ""}${esc(X.name[ref])}${txt ? `<br><span class="mono">${esc(txt.slice(0, 160))}</span>` : ""}<br>exec ${fmtS(X.t1[ref] - X.t0[ref])}${X.sh[ref] != null ? `, podman exec start ${fmtS(X.sh[ref])}` : ""}${X.rc[ref] ? `, exit ${X.rc[ref]}` : ""}`;
 }
 // what the clicked segment was: the request, the command, the board call, who it waited for; and the rollout
 // worker's stacks in its time
 function tmDetail(i) {
   const el = $("#tm-det"); if (!el) return;
-  const D = R.teams, S = D.seg, k = D.kinds[S.kind[i]], t = D.teams[S.team[i]], ref = S.ref[i], a = S.t0[i], b = S.t1[i];
+  const D = R.teams, S = TMV.d.seg, k = D.kinds[S.kind[i]], t = D.teams[S.team[i]], ref = S.ref[i], a = S.t0[i], b = S.t1[i];
   const ag = t.agents.find((x) => x.sub === S.sub[i]), row = (l, v) => `<tr><td class="faint">${esc(l)}</td><td class="mono">${v}</td></tr>`;
   let h = `<div class="sbx-detail tm-detail" style="border-left-color:${tmC(k)}"><b>${esc(tmL(k))}</b> · ${esc(ag?.name || "")} · ${fmtS(b - a)} at +${fmtS(a - t.t0)}<table class="tlp-t small"><tbody>`;
   if (k === "model" && ref != null) {
-    const C = D.calls, w = C.t1[ref] - C.t0[ref];
+    const C = TMV.d.calls, w = C.t1[ref] - C.t0[ref];
     h += row("request", `${fmtS(w)} wall, ${fmtI(C.p[ref])} prompt tokens, ${fmtI(C.c[ref])} completion tokens`) + row("decode rate", C.c[ref] && w > 0 ? `${(C.c[ref] / w).toFixed(0)} tok/s (completion / wall; prefill not split: the call is not streamed)` : "–") + row("status", C.open?.[ref] ? "still running when the capture ended (its wall is cut there)" : esc(C.st[ref] ?? "ok"));
   } else if ((k === "tokenize" || k === "tok_queue") && ref != null) {
-    const T = D.toks; h += row("chat template render", `queued ${fmtS(T.t0[ref] - T.tq[ref])} for the tokenize thread, ran ${fmtS(T.t1[ref] - T.t0[ref])}`);
+    const T = TMV.d.toks; h += row("chat template render", `queued ${fmtS(T.t0[ref] - T.tq[ref])} for the tokenize thread, ran ${fmtS(T.t1[ref] - T.t0[ref])}`);
   } else if (k === "team_wait") {
     const r = t.rounds.find((r) => r.r === ref), hold = t.agents.find((x) => x.sub === r?.crit);
     if (r) {
@@ -265,22 +279,22 @@ function tmDetail(i) {
       const parts = {}; for (const j of tmPrep().byTeam.get(t.i)) { if (S.sub[j] !== r.crit) continue; const o = Math.min(S.t1[j], b) - Math.max(S.t0[j], a); if (o > 0) parts[D.kinds[S.kind[j]]] = (parts[D.kinds[S.kind[j]]] || 0) + o; }
       h += `</tbody></table><div class="small">What ${esc(hold?.name || "it")} did meanwhile:</div>${tmBar(tmParts(parts), b - a, "thin")}<table class="tlp-t small"><tbody>`;
     }
-  } else if (ref != null && D.execs.t0[ref] != null) {
-    const X = D.execs;
+  } else if (ref != null && TMV.d.execs.t0[ref] != null) {
+    const X = TMV.d.execs;
     h += row("host exec", `${esc(X.name[ref])} (${esc(tmL(X.kind[ref]))}), ${fmtS(X.t1[ref] - X.t0[ref])}, exit ${X.rc[ref] ?? "–"}${X.rt_err[ref] ? ` · <b class="fl">${esc(X.rt_err[ref])}</b>` : ""}`)
       + row("podman exec start", X.sh[ref] != null ? `${fmtS(X.sh[ref])} until the command's bash started` : "no bash stamp (no BASH_ENV hook in this exec)")
       + row("execs in flight on the node", fmtI(X.infl[ref]));
     if (X.to?.[ref]) h += row("timed out", `<b class="fl">yes: killed by its timeout after ${fmtS(X.t1[ref] - X.t0[ref])} (exit ${X.rc[ref]})</b>`);
     const ci = X.txt?.[ref];
     if (ci != null) {
-      const C = D.cmds;
+      const C = TMV.d.cmds;
       h += row("command", `<pre class="tm-pre">${esc(C.cmd[ci])}</pre>`) + row(`output (${fmtI(C.n_out[ci])} chars)`, `<pre class="tm-pre">${esc(C.head[ci] || "")}${C.tail[ci] ? `\n…\n${esc(C.tail[ci])}` : ""}</pre>`);
     } else h += row("command", '<span class="faint">not recorded (AGPROF_SANDBOX_ARGS=1 records it)</span>');
     const ag = t.agents.find((x) => x.sub === S.sub[i]);
     for (const p of tmBoxProcs(t, ag?.name, X.t0[ref] - 0.5, X.t1[ref] + 0.5)) h += tmBoxProc(p);
     const bi = X.board[ref];
     if (bi != null) {
-      const B = D.board;
+      const B = TMV.d.board;
       h += row("board call", `${esc(B.cmd[bi])} ${esc(JSON.stringify(B.args[bi] || {}))}${B.err[bi] ? ` · <b class="fl">${esc(B.err[bi])}</b>` : ""}${B.n[bi] != null ? ` · ${B.n[bi]} messages returned` : ""}`)
         + row("python start", B.ps[bi] != null ? fmtS(B.t0[bi] - B.ps[bi]) : "–") + row("script", fmtS(B.t1[bi] - B.t0[bi]))
         + row("lock", `${B.ln[bi] || 0} lock${B.ln[bi] === 1 ? "" : "s"} (${B.lwx[bi] || 0} exclusive), waited ${fmtS(B.lw[bi] || 0)}, held ${fmtS(B.lh[bi] || 0)}`)
@@ -404,10 +418,10 @@ function tmStacks(el) {
   h += tmStackTable(TMV.cls, t0, t1, `Top stacks of <b>${esc(TMV.cls)}</b> over the capture`, 15);
   const B = R.teams.box_spy;
   if (B) {
-    const P = [...B.procs].sort((x, y) => y.n - x.n);
-    h += `<h3 class="sbx-h">Python processes inside the boxes <span class="small">py-spy from the host on each box Python process a 1 s tick saw (${P.length} processes${B.skipped ? `, ${B.skipped} skipped at the cap` : ""}); shorter ones are not seen</span></h3>`
+    const P = B.top || [...B.procs].sort((x, y) => y.n - x.n);   // a split bundle keeps the 40 most sampled in its index
+    h += `<h3 class="sbx-h">Python processes inside the boxes <span class="small">py-spy from the host on each box Python process a 1 s tick saw (${B.n ?? P.length} processes${B.skipped ? `, ${B.skipped} skipped at the cap` : ""}); shorter ones are not seen</span></h3>`
       + `<table class="ttab calls"><thead><tr><th>Rollout</th><th>Agent</th><th>Command</th><th class="n">seen at</th><th class="n">sampled</th><th>Innermost frame</th></tr></thead><tbody>${P.slice(0, 40).map((p) => {
-        const t = R.teams.teams.find((x) => x.board === p.team), leaf = p.top[0]?.[0].split(";").pop() || p.why || "";
+        const t = R.teams.teams.find((x) => x.board === p.team), leaf = (p.top ? p.top[0]?.[0].split(";").pop() : p.leaf) || p.why || "";
         return `<tr><td class="mono">${t ? t.ro : "–"}</td><td>${esc(p.agent)}</td><td class="mono small">${esc((p.cmd || "").slice(0, 120))}</td><td class="n mono">${fmtS(p.t0)}</td><td class="n mono">${fmtS(p.n / B.rate)}</td><td class="mono small">${esc(leaf.slice(0, 140))}</td></tr>`;
       }).join("")}</tbody></table>`;
   }

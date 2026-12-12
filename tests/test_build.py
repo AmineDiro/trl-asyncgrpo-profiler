@@ -18,6 +18,7 @@ import zipfile
 
 import pytest
 
+from trl_asyncgrpo_profile import bundlefile
 from trl_asyncgrpo_profile.build import bundle
 from trl_asyncgrpo_profile.build.legacy import BuildError, build_run, public_config
 from trl_asyncgrpo_profile.bundlefile import check_bundle
@@ -415,3 +416,10 @@ def test_view_lists_a_bundle_that_lands_after_it_started(tmp_path):
         assert urllib.request.urlopen(f"{url}/b/1/b.agprof").read()[:2] == b"PK"
     finally:
         server.shutdown()
+
+
+def test_split_parts_join_back():
+    obj = {"t0": list(range(10)), "attrs": [{"a": i} for i in range(3)], "names": ["x"], "rate": 25, "empty": []}
+    for n in (1, 2, 3, 7):
+        parts = bundlefile.split_parts(obj, n)
+        assert len(parts) == n and bundlefile.join_parts(parts) == obj

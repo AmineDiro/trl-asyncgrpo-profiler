@@ -1,7 +1,9 @@
 """
 `extra/teams.json`: the team view of the `async_grpo_teams` example (capture/teams.py). One row per team (TRL
 rollout), each agent's time cut into states, the rounds and who held each barrier, the board's own costs, the
-Podman exec overhead, CPU per process / thread class / box, and the rollout worker's stacks per second.
+Podman exec overhead, CPU per process / thread class / box, and the rollout worker's stacks per second. The bundle
+holds it as a small index plus the per-call detail in chunks of whole teams (`split_teams`), so the viewer opens a run
+of any size at once and loads a team's calls when the team is opened.
 
 Every agent's time in its team is cut in time order into one state per instant:
 
@@ -20,6 +22,7 @@ Every agent's time in its team is cut in time order into one state per instant:
 
 import bisect
 import collections
+import json
 import os
 import re
 
@@ -398,6 +401,75 @@ def build_teams(raw, rollout, done, T0, END, ts, proc_series):
     return {"kinds": KINDS, "teams": teams, "seg": seg, "calls": calls, "toks": toks, "execs": execs, "cmds": cmds, "board": board,
             "summary": summary, "cpu": build_cpu(raw, rollout, T0, ts, proc_series), "stacks": build_stacks(raw, T0),
             "box_spy": build_box_spy(raw, T0)}  # fmt: skip
+
+
+DETAIL = ("seg", "calls", "toks", "execs", "cmds", "board")
+
+
+def split_teams(T, budget=4 << 20):
+    """`build_teams` as the bundle stores it: an index the viewer loads with the run (`extra/teams.json`: kinds, team
+    rows, summary, CPU, the worker's stacks, the most sampled box processes, `detail`) and the per-call detail in chunks
+    of whole teams (`extra/teams/detail-NNNN.json`: `seg`, `calls`, `toks`, `execs`, `cmds`, `board`, `box_spy`), loaded
+    when a team is opened. `detail` lists each chunk's entry and team range [t0, t1). A chunk holds only its teams'
+    rows and its indexes (`seg.ref`, `execs.txt`, `execs.board`, `board.x`) point into its own tables; `team` stays the
+    index into `teams`. Returns (index, [(entry, chunk)])."""
+    n = len(T["teams"])
+    # every table is written team after team, so a team's rows are one range: from the `team` column, and for `cmds`
+    # from the execs that point into it
+    start = {}
+    for tab in ("seg", "calls", "toks", "execs", "board"):
+        col, s = T[tab]["team"], [0] * (n + 1)
+        assert all(a <= b for a, b in zip(col, col[1:])), f"teams: {tab} rows are not in team order"
+        for t in col:
+            s[t + 1] += 1
+        for i in range(n):
+            s[i + 1] += s[i]
+        start[tab] = s
+    s = [0] * (n + 1)
+    for i in range(n):
+        s[i + 1] = s[i] + sum(1 for v in T["execs"]["txt"][start["execs"][i] : start["execs"][i + 1]] if v is not None)
+    start["cmds"] = s
+    team_of_board, procs = {}, collections.defaultdict(list)
+    for t in T["teams"]:
+        team_of_board.setdefault(t["board"], t["i"])
+    for p in (T.get("box_spy") or {}).get("procs") or ():
+        if p["team"] in team_of_board:
+            procs[team_of_board[p["team"]]].append(p)
+
+    def cut(tab, a, b):
+        return {c: v[start[tab][a] : start[tab][b]] for c, v in T[tab].items()}
+
+    ranges, a, acc = [], 0, 0
+    for i in range(n):
+        acc += sum(len(dumps(cut(tab, i, i + 1))) for tab in DETAIL) + len(dumps(procs.get(i, [])))
+        if acc >= budget or i == n - 1:
+            ranges.append((a, i + 1))
+            a, acc = i + 1, 0
+    ref_tab = {K["model"]: "calls", K["tokenize"]: "toks", K["tok_queue"]: "toks", K["team_wait"]: None}  # else an exec
+    chunks, detail = [], []
+    for k, (a, b) in enumerate(ranges):
+        C = {tab: cut(tab, a, b) for tab in DETAIL}
+        off = {tab: start[tab][a] for tab in DETAIL}
+        C["seg"]["ref"] = [r if r is None or ref_tab.get(kd, "execs") is None else r - off[ref_tab.get(kd, "execs")] for r, kd in zip(C["seg"]["ref"], C["seg"]["kind"])]
+        C["execs"]["txt"] = [None if v is None else v - off["cmds"] for v in C["execs"]["txt"]]
+        C["execs"]["board"] = [None if v is None else v - off["board"] for v in C["execs"]["board"]]
+        C["board"]["x"] = [None if v is None else v - off["execs"] for v in C["board"]["x"]]
+        C["box_spy"] = [p for i in range(a, b) for p in procs.get(i, ())]
+        chunks.append((f"extra/teams/detail-{k:04d}.json", C))
+        detail.append({"entry": chunks[-1][0], "t0": a, "t1": b})
+    index = {k: v for k, v in T.items() if k not in DETAIL and k != "box_spy"}
+    index["detail"] = detail
+    B = T.get("box_spy")
+    if B:
+        # the worker-threads tab's table of box processes: the most sampled, their innermost frame in place of stacks
+        top = sorted(B["procs"], key=lambda p: -(p.get("n") or 0))[:40]
+        index["box_spy"] = {"rate": B["rate"], "skipped": B["skipped"], "n": len(B["procs"]),
+                            "top": [{**{k: v for k, v in p.items() if k != "top"}, "leaf": p["top"][0][0].split(";")[-1] if p["top"] else None} for p in top]}  # fmt: skip
+    return index, chunks
+
+
+def dumps(o):
+    return json.dumps(o, separators=(",", ":"), allow_nan=False, default=lambda x: None)
 
 
 def _pct(a, b):

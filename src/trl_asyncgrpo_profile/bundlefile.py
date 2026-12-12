@@ -45,13 +45,13 @@ def index_row(path, file=None):
     with open_bundle(path) as z:
         m = json.loads(z.read("manifest.json"))
         row, ex = dict(m["summary"]), m.get("extras") or {}
-        load = lambda k: json.loads(z.read(ex[k])) if k in ex else None  # noqa: E731
+        load = lambda k: load_extra(z, ex[k]) if k in ex else None  # noqa: E731
         ro = load("rollouts")
         if "sandboxes" in ex:  # the run table counts sandboxes, rollouts and commands run inside them
             row.update(sandboxes=len(load("sandboxes")["sb"]), rollouts=len(ro["id"]) if ro else None, commands=len(load("sbcmds")["sb"]) if "sbcmds" in ex else None)
             if row["commands"] is None and "tools" in ex:  # no in-box kit: the host's exec calls into the boxes are its commands
                 T = load("tools")
-                row["commands"] = sum(1 for k, a in zip(T["name"], T["attrs"]) if (a or {}).get("src") == "sandbox" and T["names"][k].startswith("exec"))
+                row["commands"] = sum(1 for k, a in zip(T["name"], T["attr"]) if a and (T["attrs"][a - 1] or {}).get("src") == "sandbox" and T["names"][k].startswith("exec"))
                 row["commands_host"] = True
         if row.get("step_mean") is None:
             row.update(nostep_row(z, m, ro))
@@ -86,6 +86,39 @@ def nostep_row(z, m, ro):
     return out
 
 
+MEMBER_LIMIT = 64 << 20  # a member over it fails `check`; JSON over ~512 MB is a string no browser can decode
+PART_BYTES = 48 << 20
+
+
+def split_parts(obj, n):
+    """An extra too large for one member, in `n` parts: every list cut into `n` slices in order, everything else in
+    the first part. Concatenating the lists of the parts gives `obj` back (`join_parts`), whatever the lists hold."""
+    out = [{} for _ in range(n)]
+    for k, v in obj.items():
+        if isinstance(v, list):
+            step = -(-len(v) // n)
+            for j in range(n):
+                out[j][k] = v[j * step : (j + 1) * step]
+        else:
+            out[0][k] = v
+    return out
+
+
+def join_parts(parts):
+    out = {}
+    for p in parts:
+        for k, v in p.items():
+            out[k] = out[k] + v if isinstance(v, list) and k in out else v
+    return out
+
+
+def load_extra(z, ex):
+    """One extra of an open bundle: `ex` is its manifest entry, a member name or {"parts": [member, ...]}."""
+    if isinstance(ex, dict):
+        return join_parts([json.loads(z.read(p)) for p in ex["parts"]])
+    return json.loads(z.read(ex))
+
+
 def unpack(buf, schema, rows):
     """Columns sit end to end, each padded to 8 bytes."""
     out, off = {}, 0
@@ -110,8 +143,8 @@ def check_bundle(path):
         if m.get("format") != FORMAT:
             problems.append(f"format {m.get('format')}, this tool reads {FORMAT}")
         for info in z.infolist():
-            if info.file_size > 64 << 20:
-                problems.append(f"{info.filename} is {info.file_size >> 20} MB (limit 64)")
+            if info.file_size > MEMBER_LIMIT:
+                problems.append(f"{info.filename} is {info.file_size >> 20} MB (limit {MEMBER_LIMIT >> 20})")
         if z.getinfo("manifest.json").file_size > 200_000:
             notes.append(f"manifest is {z.getinfo('manifest.json').file_size // 1000} KB (target under 50)")
         S = m["sections"]
@@ -141,6 +174,13 @@ def check_bundle(path):
         for f in (S.get("flames") or {}).values():
             if f["entry"] not in names:
                 problems.append(f"missing entry {f['entry']}")
+        for k, ex in (m.get("extras") or {}).items():
+            missing = [e for e in (ex["parts"] if isinstance(ex, dict) else [ex]) if e not in names]
+            problems += [f"missing entry {e}" for e in missing]
+            if k == "teams" and not missing:
+                p, n = check_teams(z, load_extra(z, ex), names)
+                problems += p
+                notes += n
         cap = m["capture"]
         if cap.get("complete") is False:
             notes.append("capture is incomplete (the run was interrupted)")
@@ -169,6 +209,44 @@ def check_bundle(path):
             f = json.loads(z.read("findings.json"))
             notes.append(f"findings: label {f.get('label')!r}, tag {f.get('tag')!r}, {len(f.get('items') or [])} item(s)")
     return problems, notes
+
+
+def check_teams(z, T, names):
+    """The teams index and its detail chunks: the chunks cover every team once, in order, and each chunk's indexes
+    point inside its own tables."""
+    if "detail" not in T:
+        return [], ["teams: one member (built before the detail was split by team)"]
+    problems, rows, at = [], 0, 0
+    kinds = T["kinds"]
+    for d in T["detail"]:
+        if d["t0"] != at or d["t1"] <= d["t0"]:
+            problems.append(f"teams: {d['entry']} covers teams [{d['t0']}, {d['t1']}), expected to start at {at}")
+        at = d["t1"]
+        if d["entry"] not in names:
+            problems.append(f"missing entry {d['entry']}")
+            continue
+        C = json.loads(z.read(d["entry"]))
+        n = {tab: len(C[tab]["t0"] if "t0" in C[tab] else C[tab]["cmd"]) for tab in ("seg", "calls", "toks", "execs", "board", "cmds")}
+        rows += n["seg"]
+        bad = []
+        for tab in ("seg", "calls", "toks", "execs", "board"):
+            if any(not d["t0"] <= t < d["t1"] for t in C[tab]["team"]):
+                bad.append(f"{tab}.team")
+        for r, k in zip(C["seg"]["ref"], C["seg"]["kind"]):
+            tab = {"model": "calls", "tokenize": "toks", "tok_queue": "toks", "team_wait": None}.get(kinds[k], "execs")
+            if r is not None and tab and not 0 <= r < n[tab]:
+                bad.append(f"seg.ref ({kinds[k]})")
+                break
+        for col, tab in (("txt", "cmds"), ("board", "board")):
+            if any(v is not None and not 0 <= v < n[tab] for v in C["execs"][col]):
+                bad.append(f"execs.{col}")
+        if any(v is not None and not 0 <= v < n["execs"] for v in C["board"]["x"]):
+            bad.append("board.x")
+        if bad:
+            problems.append(f"teams: {d['entry']}: indexes out of range in {', '.join(bad)}")
+    if at != len(T["teams"]):
+        problems.append(f"teams: the detail chunks cover {at} of {len(T['teams'])} teams")
+    return problems, [f"teams: {len(T['teams'])} teams, detail in {len(T['detail'])} chunk(s), {rows} lane segments"]
 
 
 def validate_findings(f):
