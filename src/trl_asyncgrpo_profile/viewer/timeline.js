@@ -433,13 +433,14 @@ function meanwhile(sp) {
   if (depth != null) parts.push(`queue held <b>${fmtN(depth)}</b>`);
   if (hot) parts.push(`hottest CPU ${esc(hot[0])} at <b>${fmtN(hot[1])}%</b>`);
   let h = `<b>${what}</b> lasted <b>${fmtS(d)}</b>. Meanwhile: ${parts.join(" · ")}.`;
+  if (!R.fine) h += ` <span class="muted">The samples (vLLM running, queue, CPU) are read when you zoom in.</span>`;
   if (sp.name === "wait_data" || sp.name === "step") {
     const c = waitCauses(a, b);
     const tot = Object.values(c).reduce((x, y) => x + y, 0);
     if (tot > 0) h += ` Waiting was due to: ${Object.entries(c).filter((e) => e[1] > 0).sort((x, y) => y[1] - x[1]).map(([k, v]) => `${CAUSES[k].label} <b>${pct(v / tot)}</b>`).join(", ")}.`;
   }
   if (step && (sp.name === "wait_data" || sp.name === "step") && step.samples != null) h += ` Step ${step.step} trained on ${fmtN(step.samples)} samples and dropped ${fmtN(step.dropped_stale)} as stale.`;
-  MW.set(key, h);
+  if (R.fine) MW.set(key, h);
   return h;
 }
 
@@ -468,6 +469,13 @@ function panBy(dt) { setView(VIEW[0] + dt, VIEW[1] + dt); }
 function zoomTo(a, b) { const p = (b - a) * 0.08; setView(a - p, b + p, true); }
 let STATS = null;
 function refresh() {
+  if ((!R.fine || !R.fineReq) && preAt(W[0], W[1]) < 0) {   // a window the page overview has no numbers for: the samples first
+    drawOverview(); drawLanes(); renderTlLegend();
+    const lab = `map shows ${fmtS(W[0])} → ${fmtS(W[1])} (${fmtS(W[1] - W[0])})`;
+    $("#winlabel").textContent = lab + " · reading the samples…";
+    const run = R; Promise.all([need("series"), need("reqs")]).then(() => { if (R === run && R.fine && R.fineReq) { $("#winlabel").textContent = lab; refresh(); } });
+    return;
+  }
   STATS = computeStats(W[0], W[1]);
   renderBudget(STATS);
   updateMap(STATS);

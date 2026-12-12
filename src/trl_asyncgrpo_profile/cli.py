@@ -210,7 +210,7 @@ def make_index(bundles, cache=None):
     return rows
 
 
-LAYOUT = 4  # bump when write_extra's layout changes, so bundles rewritten for an older one are rewritten again
+LAYOUT = 5  # bump when write_extra's layout changes, so bundles rewritten for an older one are rewritten again
 UPGRADED = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "agprof", "upgraded")
 
 

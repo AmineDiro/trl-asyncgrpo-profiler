@@ -5,7 +5,7 @@ function renderHeader() {
   const nModel = (R.rollouts?.gen || []).reduce((a, g) => a + (g?.length || 0) / 2, 0);
   const chips = [
     ["model", m.model], ["dataset", m.dataset], ["steps", R.steps.length], ["wall", fmtS(R.T)],
-    R.reqs.length || !nModel ? ["requests", fmtI(R.reqs.length)] : ["model calls", fmtI(nModel)],["trl", (m.versions?.trl || "").slice(0, 9)], ["vLLM", m.versions?.vllm], ["torch", m.versions?.torch],
+    R.nReq || !nModel ? ["requests", fmtI(R.nReq)] : ["model calls", fmtI(nModel)],["trl", (m.versions?.trl || "").slice(0, 9)], ["vLLM", m.versions?.vllm], ["torch", m.versions?.torch],
   ].filter((x) => x[1] != null && x[1] !== "");
   $("#chips").innerHTML = chips.map(([k, v]) => `<span class="chip">${k} <b>${esc(String(v))}</b></span>`).join("");
   $("#notes").innerHTML = (m.findings?.intro ? [m.findings.intro] : []).concat(m.notes || []).map((n) => `<li>${esc(n)}</li>`).join("");
@@ -72,7 +72,7 @@ function budgetGo(k) {
 
 function renderVerdict(S) {
   if (!R.trainers.length) {
-    const n = R.sbx?.S.sb.length || 0;
+    const n = R.sbx ? sbHead().n_sb : 0;
     $("#lede").innerHTML = `No trainer in this capture: an OpenEnv server profiled on its own${n ? `, with <b>${n}</b> sandbox${n === 1 ? "" : "es"}` : ""}. Its rollouts, sandboxes, commands and model calls are in the drilldown's <b>Sandboxes</b> section below.`;
     return;
   }
@@ -263,7 +263,7 @@ async function showRun(file) {
   // the first view's extras before the first paint (a teams run opens on Teams; a capture with no trainer on its
   // sandboxes or tool calls); every other one when a view needs it (waitPane), not before: over a slow link (a
   // forwarded port) a prefetch of every view's data would queue ahead of what is on screen
-  await Promise.all([...(R.has("teams") ? ["teams"] : R.trainers.length ? [] : ["sbx"]), ...(pending("toolsum") ? ["toolsum"] : [])].map(need));
+  await Promise.all([R.has("teams") ? "teams" : R.trainers.length || R.has("sandbox_overview") ? null : "sbx", "toolsum", "sbxsum"].filter((g) => g && pending(g)).map(need));
   if (seq !== LOADSEQ) return;
   R.srvOpen = false;
   R.causeSeg = buildCauseSeg();

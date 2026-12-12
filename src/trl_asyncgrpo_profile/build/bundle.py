@@ -15,6 +15,8 @@ import zipfile
 import numpy as np
 
 from ..bundlefile import FORMAT, sandbox_counts, write_extra
+from .page_overview import page_overview
+from .sandbox_overview import sandbox_overview
 from .tools_overview import tools_overview
 from .legacy import build_run
 
@@ -320,6 +322,13 @@ def write_bundle(run, path, findings=None):
                 sections["overview"] = {"entry": "overview.bin", "buckets": BUCKETS, "cols": schema}
         except Exception as e:  # noqa: BLE001
             problems["overview"] = repr(e)
+        try:  # what the page draws when it opens, without the full series and the requests (build/page_overview.py)
+            if series_cols:
+                cols = lambda c: {k: a.tolist() for k, _, a in c} if c else None  # noqa: E731
+                spans = [(s["lane"], s["name"], s["t0"], s["t1"]) for s in run.get("spans") or []]
+                run["page_overview"] = page_overview(cols(series_cols), cols(request_cols), spans, run.get("steps"), run.get("health_probes"), duration)
+        except Exception as e:  # noqa: BLE001
+            problems["page_overview"] = repr(e)
 
         put_json("steps.json", run.get("steps") or [])
         sections["steps"] = {"entry": "steps.json", "rows": len(run.get("steps") or [])}
@@ -336,6 +345,8 @@ def write_bundle(run, path, findings=None):
         extras = {}
         if run.get("tools"):  # the Tools view's Overview without the call table (build/tools_overview.py)
             run["tools_overview"] = tools_overview(run["tools"], run.get("rollouts"), run.get("task_waits"), run.get("steps"), duration)
+        if run.get("sandboxes") and not run.get("sbcmds"):  # the Sandboxes list without the call table (build/sandbox_overview.py)
+            run["sandbox_overview"] = sandbox_overview(run["sandboxes"], run.get("tools"), run.get("rollouts"), duration)
         for key, val in run.items():
             if key in ("meta", "spans", "requests", "series", "steps", "flames", "kernels", "build_problems") or not val:
                 continue

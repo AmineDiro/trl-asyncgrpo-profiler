@@ -69,7 +69,7 @@ function wire() {
       if (d.moved && d.clip) { const a = Math.min(d.t0, d.t1), b = Math.max(d.t0, d.t1); if (b - a > 0.02) setView(a, b, true); else drawLanes(); }
       else if (!d.moved) {
         const sp = spanAt(h0.row, h0.t);
-        if (h0.row?.kind === "sandboxes" && R.sbx?.ros.some((r) => r.base <= h0.t && r.end >= h0.t)) sbxAlive(h0.t);   // the rollouts alive here, in the drilldown's Sandboxes section
+        if (h0.row?.kind === "sandboxes" && (R.sbx?.ros ? R.sbx.ros.some((r) => r.base <= h0.t && r.end >= h0.t) : !!R.sbx)) sbxAlive(h0.t);   // the rollouts alive here, in the drilldown's Sandboxes section
         else if (h0.row?.group) { R.srvOpen = !R.srvOpen; drawLanes(); }   // the OpenEnv servers' summary row opens or closes the group
         else if (h0.row?.kind === "envsrv") srvOpen(h0.row.srv.i);   // the OpenEnv server's view
         else if (h0.row?.id === "steps" && sp) zoomTo(sp.t0, sp.t1);

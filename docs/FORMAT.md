@@ -104,7 +104,8 @@ extra/teams/detail-NNNN.json the teams' per-call detail (build/teams.py: split_t
 extra/teams/rows-NNNN.json each team's `rounds`, `agents` and `boxes` (its boxes' CPU), one list per team of detail chunk
                           NNNN's range, named by the chunk's `rows`: read with the chunk when a team is opened
 extra/teams/{cpu,stacks}.json the CPU samples and the rollout worker's stacks, named in the index's `more`: read by the
-                          views that draw them. With these out (build/teams.py: lean_teams) the index keeps per team the
+                          views that draw them; extra/teams/stacks_all.json, the worker's stacks summed over the
+                          capture for the overview's flame (`more.stacks_all`). With these out (build/teams.py: lean_teams) the index keeps per team the
                           counts the overview shows (`n_rounds`, `n_agents`, `n_model`, `tails`) and `box_cpu` (the CPU
                           sampler's clock), so the All teams overview opens from the index alone (dp3: 2,318 teams,
                           ~380 KB). A bundle built before has them in the index, with no `more`
@@ -122,15 +123,32 @@ extra/tools_overview.json what the Tools view's Overview draws when the page ope
 extra/loop_stalls/dump-NNNN.json each loop stall's py-spy dump of every thread, `dump_rows` stalls per chunk, named in the
                           extra's `dumps`: read when a stall's dump is opened. A stall keeps the dump's first row (the
                           loop thread) and its length `nd`
+extra/sandbox_overview.json what the Sandboxes view's All rollouts list draws when it opens, so it opens without the call
+                          table (build/sandbox_overview.py, the viewer's numbers, for sandboxes seen from outside: no
+                          `sbcmds`): the list's `head` with the phases summed for the page's finding (`head.sum`); per
+                          rollout its phases in seconds, phase extents, agent-run split, command and model-call counts
+                          (extra/sandbox_overview/rows.json, named by `ros`, read when the view opens); the sandboxes
+                          lane sampled at 2,048 instants
+                          (`lane`) and the lane's steps in time chunks (`steps`: [{"entry", "t0"}], each
+                          extra/sandbox_overview/steps-NNNN.json, read for a zoomed window). One rollout and the details
+                          read the tables
+extra/page_overview.json  what the page draws when it opens, so it opens without the full series and the requests
+                          (build/page_overview.py): `samples`, the series in about 2,048 buckets of consecutive samples,
+                          each the highest of its samples; and for the window the page opens on and for the whole run
+                          (`wins`) each series' mean and peak, each vLLM engine's idle seconds, the queue's empty share and
+                          the request stats (count, tokens, fates, latency quantiles, by engine); requests in flight at
+                          each bucket (`infl`); for the Requests view, a sample of the opening window's requests, all and
+                          by engine (extra/page_overview/requests.json, named by `reqv`). Any other window, a zoom, and
+                          the views of samples read the full series and requests
 findings.json             optional, hand-written findings (a findings.json in the capture dir is picked up by the build)
 ```
 
 The viewer reads an extra only when a view needs it, never ahead, so over a slow link nothing queues in front of what is
 on screen. A teams run paints its All teams overview from the manifest and the teams index alone, then reads the
-spans, requests and series for the rest of the page; any other run opens at the cost of those plus its first view's
-extra. `agprof view` serves a bundle written
+spans, the page overview and the small extras for the rest of the page (dp3: about 1 MB); any other run opens at the
+cost of those plus its first view's extra. `agprof view` serves a bundle written
 in an older layout (one large `extra/teams.json`, a teams index with no `more`, an extra over 48 MB in one member, a
-tool table all JSON) after
+tool table all JSON, no tools, sandbox or page overview) after
 rewriting it once to the current one (bundlefile.upgrade_bundle), cached in `~/.cache/agprof/upgraded/` by path, size and
 modification time; the bundle itself is never changed.
 

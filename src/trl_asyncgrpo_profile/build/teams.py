@@ -502,7 +502,36 @@ def lean_teams(index):
     if cpu:
         out["box_cpu"] = {k: cpu.get(k) for k in ("t", "box_how", "n_boxes")}
     out["more"] = {k: f"extra/teams/{k}.json" for k in ("cpu", "stacks") if index.get(k) is not None}
-    return out, members + [(e, index[k]) for k, e in out["more"].items()]
+    members = members + [(e, index[k]) for k, e in out["more"].items()]
+    whole = _stacks_all(index.get("stacks"))
+    if whole:
+        out["more"]["stacks_all"] = "extra/teams/stacks_all.json"
+        members.append((out["more"]["stacks_all"], whole))
+    return out, members
+
+
+def _stacks_all(K, classes=("MainThread", "tokenize", "sandbox")):
+    """The All teams overview's flame of the rollout worker (teams.js: tmStackTable over the whole capture, these thread
+    classes), summed here so the overview does not read every second's rows: each (thread, stack) once with its
+    samples, in the order the viewer meets them, with the frames and stacks they use."""
+    if not K or not K.get("rows"):
+        return None
+    want, rows, n, busy, idle = {K["threads"].index(c) for c in classes if c in K["threads"]}, K["rows"], {}, 0, 0
+    for j in range(len(rows["t"])):
+        th, st = rows["th"][j], rows["stack"][j]
+        if th not in want:
+            continue
+        n[(th, st)] = n.get((th, st), 0) + rows["n"][j]
+        if K["idle"][st]:
+            idle += rows["n"][j]
+        else:
+            busy += rows["n"][j]
+    sid, fid = {}, {}
+    for _, st in n:
+        sid.setdefault(st, len(sid))
+    stacks = [[fid.setdefault(f, len(fid)) for f in K["stacks"][st]] for st in sid]
+    return {"threads": K["threads"], "frames": [K["frames"][f] for f in fid], "stacks": stacks, "pairs": [[th, sid[st], v] for (th, st), v in n.items()],
+            "busy": busy, "idle": idle, "rate": K.get("rate")}  # fmt: skip
 
 
 def dumps(o):

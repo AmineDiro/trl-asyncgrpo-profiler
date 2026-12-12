@@ -118,13 +118,45 @@ function prep(run) {
   prepSrv();
   // requests carry no engine index when they go through one endpoint: split them evenly over the engines
   R.noServer = R.vllms.length > 1 && R.reqs.every((r) => r[3] == null);
-  // /health probes -> "a request sent at this tick waited this long", on the sample grid
+  R.nReq = R.reqs.length;
+  prepHealth();
+  R.fine = R.fineReq = !run.coarse;   // the full series, the requests
+  if (run.coarse) prepCoarse(run.coarse);
+}
+// /health probes -> "a request sent at this tick waited this long", on the sample grid
+function prepHealth() {
+  const run = R;
   if (run.health_probes?.length && R.st.length) {
     R.health = new Array(R.st.length).fill(null);
     const first = run.health_probes[0][0];
     for (const [t, lat] of run.health_probes) { if (lat == null) continue; let k = idxAt(t); if (R.st[k] < t) k++; for (; k < R.st.length && R.st[k] <= t + Math.max(lat, 0.5); k++) R.health[k] = Math.max(R.health[k] || 0, lat); }
     for (let k = 0; k < R.st.length && R.st[k] < first; k++) R.health[k] = null;
   }
+}
+// A run opened on its page overview (build/page_overview.py): the series are its buckets' highest samples, and the
+// numbers over the window the page opens on and over the whole run are the bundle's, by the array they are of. Any
+// other window reads the full series and the requests first (refresh, need("series"), need("reqs")).
+function prepCoarse(po) {
+  R.pre = new Map(); R.preW = po.wins.map((x) => x.w);
+  const get = (k) => k.split("/").reduce((o, p) => o?.[p], R.series);
+  for (const k of Object.keys(po.wins[0].agg)) { const a = get(k); if (a) R.pre.set(a, po.wins.map((x) => x.agg[k])); }
+  if (R.health) R.pre.set(R.health, po.wins.map((x) => x.health));
+  R.nReq = po.n_req; R.noServer = po.no_server;
+}
+const preAt = (w0, w1) => (R.preW ? R.preW.findIndex(([a, b]) => a === w0 && b === w1) : -1);
+// the full series in place of the overview's buckets
+function prepSeries(series) {
+  R.series = series; R.series.proc ||= {}; R.st = R.series.t || [];
+  R.health = null; prepHealth();
+  R.connSum = null; SA = null; MW.clear(); R.fine = true;
+  if (R.ready?.tools?.done) prepRollouts();
+}
+// the requests themselves
+function prepReqs(reqs) {
+  R.reqs = reqs;
+  if (R.vllms.length === 1) for (const r of R.reqs) r[3] ??= +R.vllms[0].slice(5);
+  R.noServer = R.vllms.length > 1 && R.reqs.every((r) => r[3] == null);
+  R.nReq = R.reqs.length; RQ = null; SA = null; R.fineReq = true;
 }
 
 // The extras behind a view, loaded when a view asks for them (or in the background after the run is shown) and
@@ -133,23 +165,30 @@ const GROUPS = {
   // the Tools Overview as the bundle computed it, and the small tables around it: read with the page
   toolsum: { keys: ["tools_overview", "task_waits", "waits", "task_samples", "http_errors"], prep: () => {} },
   tools: { keys: ["tools", "rollouts"], after: "toolsum", prep: () => { prepTools(); prepRollouts(); } },
+  // the Sandboxes list as the bundle computed it (sandbox_overview), read with the page; the tables for one rollout
+  sbxsum: { keys: ["sandbox_overview", "envsrv"], prep: () => { prepSbxLite(); prepSrv(); } },
+  sbxros: { keys: [], after: "sbxsum", has: () => !!R.sbx?.lite && !R.sbx.ros, load: (run) => run.member(run.sandbox_overview.ros), prep: (c) => prepSbxRows(c) },
   sbx: { keys: ["sandboxes", "sbcmds", "sbprocs", "sbstacks", "envsrv"], after: "tools", prep: () => { prepSandbox(); prepSrv(); } },
   stalls: { keys: ["loop_stalls"], prep: () => (R.loopStalls = prepStalls(R.loop_stalls)) },
   teams: { keys: ["teams"], prep: () => tmNorm() },
+  // the full series and the requests, for a window or a zoom the page overview has no numbers for, and their views
+  series: { keys: [], has: () => !R.fine, load: (run) => run.fullSeries(), prep: (d) => prepSeries(d) },
+  reqs: { keys: [], has: () => !R.fineReq, load: (run) => run.fullRequests(), prep: (d) => prepReqs(d) },
 };
 // a group the bundle has and R does not have yet: its view shows a loading line until need(g) resolves
-const pending = (g) => !R.ready?.[g]?.done && GROUPS[g].keys.some((k) => R.has?.(k));
+const pending = (g) => !R.ready?.[g]?.done && (GROUPS[g].has ? GROUPS[g].has() : GROUPS[g].keys.some((k) => R.has?.(k)));
 function need(g) {
   const run = R, G = GROUPS[g], ready = (run.ready ||= {});
   if (ready[g]) return ready[g].p;
   const st = (ready[g] = { done: false });
   st.p = (async () => {
     if (G.after) await need(G.after);
+    const got = G.load ? await G.load(run) : null;
     const vals = await Promise.all(G.keys.map((k) => (run.extra ? run.extra(k) : null)));
     G.keys.forEach((k, i) => { if (vals[i] != null) run[k] = vals[i]; });
     if (R !== run) { delete ready[g]; return; }   // another run is shown: prepared when this one is shown again
     const t = performance.now();
-    G.prep();
+    G.prep(got);
     st.done = true;
     AG.timing.marks.push(["prep " + g, Math.round(performance.now() - t)]);
   })();
@@ -213,6 +252,7 @@ function idxAt(t) {
 }
 function agg(arr, w0, w1, how = "mean") {
   if (!arr || !arr.length) return null;
+  if (!R.fine) { const j = preAt(w0, w1), v = j < 0 ? null : R.pre.get(arr)?.[j]; return v ? v[how === "max" ? 1 : 0] : null; }
   const [i0, i1] = idxRange(w0, w1);
   let s = 0, n = 0, mx = -Infinity;
   for (let i = i0; i < Math.min(i1, arr.length); i++) { const v = arr[i]; if (v == null) continue; s += v; n++; if (v > mx) mx = v; }
@@ -250,7 +290,8 @@ function vllmBreakdown(lane, w0, w1) {
   const i = lane.slice(5);
   const run = R.series.vllm?.[i]?.running;
   let idle = 0;
-  if (run) {
+  if (run && !R.fine) { const j = preAt(w0, w1); idle = j < 0 ? 0 : R.coarse.wins[j].idle[lane] ?? 0; }
+  else if (run) {
     const [i0, i1] = idxRange(w0, w1);
     const dt = R.st.length > 1 ? R.st[1] - R.st[0] : 0.5;
     for (let k = i0; k < Math.min(i1, run.length); k++) if (run[k] === 0 && !inSpan(lane, "paused", R.st[k])) idle += dt; // a failed scrape (null) is not idle
@@ -275,6 +316,7 @@ let RQ = null;
 function reqStatsAll(w0, w1) {
   if (RQ?.R === R && RQ.w0 === w0 && RQ.w1 === w1) return RQ.out;
   const mk = () => ({ n: 0, tok: 0, fate: [0, 0, 0, 0], fateTok: [0, 0, 0, 0], lat: [] }), all = mk(), by = {};
+  if (!R.fineReq) { const j = preAt(w0, w1); return j < 0 ? { all: { ...all, p50: null, p90: null, p99: null }, by } : R.coarse.wins[j].req; }
   const add = (o, r) => { o.n++; o.tok += r[5] || 0; o.fate[r[7]] = (o.fate[r[7]] || 0) + 1; o.fateTok[r[7]] = (o.fateTok[r[7]] || 0) + (r[5] || 0); if (r[2] != null) o.lat.push(r[2] - r[0]); };
   for (const r of R.reqs) {
     const done = r[2] ?? R.T;
@@ -328,7 +370,8 @@ function computeStats(w0, w1) {
   S.nodes.rollout = { b: rb, gated: rb.backpressure / dur, reqps: rs.n / dur, inflight: agg(R.series.queue?.in_flight, w0, w1) };
   const depth = R.series.queue?.depth;
   let empty = null;
-  if (depth) { const [i0, i1] = idxRange(w0, w1); let z = 0, n = 0; for (let k = i0; k < Math.min(i1, depth.length); k++) { if (depth[k] == null) continue; n++; if (!depth[k]) z++; } empty = n ? z / n : null; }
+  if (depth && !R.fine) { const j = preAt(w0, w1); empty = j < 0 ? null : R.coarse.wins[j].empty; }
+  else if (depth) { const [i0, i1] = idxRange(w0, w1); let z = 0, n = 0; for (let k = i0; k < Math.min(i1, depth.length); k++) { if (depth[k] == null) continue; n++; if (!depth[k]) z++; } empty = n ? z / n : null; }
   S.nodes.queue = { depth: agg(depth, w0, w1), empty };
   const steps = R.steps.filter((s) => s.t1 >= w0 && s.t0 <= w1);
   S.steps = steps;
@@ -366,7 +409,8 @@ function stateAt(t) {
   for (const v of R.vllms) out[v] = { paused: inSpan(v, "paused", t), running: R.series.vllm?.[v.slice(5)]?.running?.[k] };
   let infl = new Array(R.vllms.length).fill(0);
   let nAll = 0;
-  for (const r of R.reqs) if (r[0] <= t && (r[2] ?? Infinity) > t) { nAll++; if (r[3] != null) infl[r[3]] = (infl[r[3]] || 0) + 1; }
+  if (!R.fineReq) { const C = R.coarse; nAll = C.infl_all[k] ?? 0; for (const v in C.infl) infl[+v] = C.infl[v][k] ?? 0; }   // at the bucket's time
+  else for (const r of R.reqs) if (r[0] <= t && (r[2] ?? Infinity) > t) { nAll++; if (r[3] != null) infl[r[3]] = (infl[r[3]] || 0) + 1; }
   if (R.noServer) infl = infl.map(() => nAll / R.vllms.length);
   out.inflight = infl;
   // rollouts running: the worker's own count when it logged one (an agent in a sandbox calls vLLM through a proxy the

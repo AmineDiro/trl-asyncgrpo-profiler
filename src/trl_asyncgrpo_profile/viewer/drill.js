@@ -140,21 +140,21 @@ function renderDrill(force) {
   if (id === "sync") {
     title = "Weight sync"; desc = "After each optimizer step the trainer pauses every vLLM server, streams the new weights over NCCL, then resumes generation.";
     T("sync", "Per step", paneSync);
-    T("res", "NVLink", (p) => paneResources(p, "sync"));
+    T("res", "NVLink", fine((p) => paneResources(p, "sync")));
   } else if (id.startsWith("trainer_r")) {
     title = `Trainer rank ${id.slice(9)}`; desc = "Each step: wait for a token-budget batch from the rollout queue, pack it into rows, forward + backward, optimizer step, then weight sync.";
     T("wall", "Wall-time flame", (p) => paneWall(p, id));
     T("steps", "Per step", paneSteps);
     if (R.kernels && (id === "trainer_r0")) T("gpu", "GPU kernels", paneKernels);
     for (const k of flameKeys(id)) T("cpu:" + k, "CPU stacks", (p) => paneCpu(p, k));
-    T("res", "Resources", (p) => paneResources(p, id));
+    T("res", "Resources", fine((p) => paneResources(p, id)));
   } else if (id.startsWith("vllm_")) {
     title = `vLLM server ${id.slice(5)}`; desc = "OpenAI-compatible vLLM server. Takes completion requests from the rollout worker, pauses during weight sync.";
     T("wall", "Wall-time flame", (p) => paneWall(p, id));
-    T("load", "Load", (p) => paneVllmLoad(p, id));
+    T("load", "Load", fine((p) => paneVllmLoad(p, id)));
     T("req", "Requests", (p) => paneRequests(p, +id.slice(5)));
     for (const k of flameKeys(id)) T("cpu:" + k, `CPU: ${k.replace(/_\d+$/, "").replace("vllm_", "")}`, (p) => paneCpu(p, k));
-    T("res", "Resources", (p) => paneResources(p, id));
+    T("res", "Resources", fine((p) => paneResources(p, id)));
   } else if (id === "rollout") {
     title = "Rollout worker"; desc = R.trainers.length || R.vllms.length || R.lanes.rollout ? "Spawned child process running an asyncio loop: sends prompts to vLLM, gathers groups, computes rewards and advantages, drops stale samples, pushes to the queue." : `No trainer, rollout worker or vLLM in this capture (an OpenEnv server profiled on its own): its rollouts and model calls are under Tools${R.sbx ? ", its sandboxes under Sandboxes" : ""}.`;
     T("req", "Requests", (p) => paneRequests(p, null));
@@ -163,7 +163,7 @@ function renderDrill(force) {
     if (R.loopStalls && R.flames?.rollout) T("loopflame", "Event loop flame", (p) => paneCpu(p, "rollout", loopThread(R.loopStalls)));
     T("wall", "Wall-time flame", (p) => paneWall(p, id));
     for (const k of flameKeys(id)) T("cpu:" + k, /native/.test(k) ? "CPU stacks (native frames)" : /^rollout_w/.test(k) ? `CPU stacks: session worker ${k.slice(9)}` : "CPU stacks", (p) => paneCpu(p, k));
-    T("res", "Resources", (p) => paneResources(p, id));
+    T("res", "Resources", fine((p) => paneResources(p, id)));
   } else if (id === "sandboxes" && (R.sbx || sbxPending())) {
     title = "Sandboxes"; desc = "One sandbox per rollout, started by the OpenEnv server: each rollout's phases (start, agent install, agent run, verifier, stop), the commands the agent ran inside, the processes, and CPU stacks of the Python processes in sampled sandboxes.";
     if (R.sbx) sbxTabsFor(T); else T("all", "All rollouts", waitPane("sbx"));
@@ -184,7 +184,7 @@ function renderDrill(force) {
     }
   } else if (id === "queue") {
     title = "Rollout queue"; desc = "Multiprocessing queue between the rollout child and trainer rank 0. Depth near zero while the trainer waits means generation is the limit.";
-    T("q", "Depth and staleness", paneQueue);
+    T("q", "Depth and staleness", fine(paneQueue));
   } else if (id === "system") {
     title = "Whole system"; desc = "Every lane's wall time in the window, side by side. Click a block to zoom in.";
     T("wall", "Wall-time flame", (p) => paneWall(p, "system"));
@@ -206,6 +206,8 @@ function renderDrill(force) {
 }
 // a pane whose data is not read yet: a line saying so, the read, then the pane itself once need(g) resolves
 const sbxPending = () => pending("sbx") && R.has("sandboxes");
+// a pane of samples or requests: before the full series is read (a run opened on its page overview), a loading line
+const fine = (fn) => (R.fine ? fn : waitPane("series"));
 const waitPane = (g) => (p) => {
   p.innerHTML = `<p class="small ld">Loading…</p>`;
   const id = selNode, tab = DRILL.tab;
@@ -446,25 +448,38 @@ function paneVllmLoad(p, id) {
 // a section left empty by a hook that did not attach: one line saying which, and why
 const hookMissing = (k) => { const v = R.meta.capture_status?.hooks?.[k]; return v && !String(v).startsWith("off") ? ` (hook <code>${esc(k)}</code> did not attach: ${esc(v)})` : ""; };
 function paneRequests(p, server) {
-  if (!R.reqs.length) {
-    const n = R.sbx?.ros.reduce((a, r) => a + r.nModel, 0) || 0;
+  if (!R.nReq) {
+    const n = R.sbx?.ros?.reduce((a, r) => a + r.nModel, 0) || 0;
     p.innerHTML = `<p class="small">No vLLM request was recorded by the rollout worker${hookMissing("loop.requests")}.${n ? ` The agents made <b>${fmtI(n)}</b> model calls straight to vLLM, recorded per rollout: they are in the drilldown's Sandboxes section, and vLLM's own load is in the Load tab.` : ""}</p>${n ? `<button class="sbx-go">Open Sandboxes</button>` : ""}`;
     const b = $(".sbx-go", p); if (b) b.onclick = () => sbxShow("all");
     return;
+  }
+  let v = null;
+  if (!R.fineReq) {   // the page's window: the bundle's sample of its requests (build/page_overview.py), else the requests
+    const e = R.coarse?.reqv;
+    if (!e || preAt(W[0], W[1]) !== 0) return waitPane("reqs")(p);
+    if (!R.reqv?.v) {
+      p.innerHTML = `<p class="small ld">Loading…</p>`;
+      (R.reqv ||= { p: R.member(e).then((x) => (R.reqv.v = x)) }).p.then(() => { if (p.isConnected && p.querySelector(".ld")) paneRequests(p, server); });
+      return;
+    }
+    v = R.reqv.v[server ?? "all"] || { n: 0, mx: 1, my: 1, a: W[0], sc: { t0: [], done: [], prompt: [], comp: [], fate: [] }, g: { t0: [], done: [], prompt: [], comp: [], fate: [], i: [] } };
   }
   const rs = reqStats(W[0], W[1], server);
   p.innerHTML = `<p class="small">${fmtN(rs.n)} requests finished in the window${server != null ? " on this server" : ""}. Latency = dispatch → last token. p50 ${fmtS(rs.p50)}, p90 ${fmtS(rs.p90)}, p99 ${fmtS(rs.p99)}.</p>
   <div class="legend" style="border:0;padding:0">${FATES.map((f, i) => `<span><i style="background:var(${f.c})"></i>${f.k} ${fmtN(rs.fate[i] || 0)}</span>`).join("")}</div>
   <div class="grid2"><div class="mini"><h5>Latency vs completion length<span>each dot is one request</span></h5><canvas class="sc" style="height:260px"></canvas></div>
   <div class="mini"><h5>Requests over time<span>dispatch → done, sorted by dispatch</span></h5><canvas class="gantt" style="height:260px"></canvas></div></div>`;
-  const reqs = R.reqs.filter((r) => (r[2] ?? R.T) >= W[0] && (r[2] ?? R.T) <= W[1] && (server == null || r[3] === server) && r[2] != null);
+  // rows as R.reqs holds them: [t0, t_first, t_done, server, prompt, completion, version, fate]
+  const rows = (c) => c.t0.map((_, i) => [c.t0[i], null, c.done[i], server, c.prompt[i], c.comp[i], null, c.fate[i]]);
+  const reqs = v ? null : R.reqs.filter((r) => (r[2] ?? R.T) >= W[0] && (r[2] ?? R.T) <= W[1] && (server == null || r[3] === server) && r[2] != null);
   { // scatter
     const c = $(".sc", p); const [ctx, w, h] = setupCanvas(c, 260);
     ctx.fillStyle = cssv("--bg"); ctx.fillRect(0, 0, w, h);
-    let mx = 1, my = 1; for (const r of reqs) { mx = Math.max(mx, r[5]); my = Math.max(my, r[2] - r[0]); }
+    let mx = v ? v.mx : 1, my = v ? v.my : 1; if (!v) for (const r of reqs) { mx = Math.max(mx, r[5]); my = Math.max(my, r[2] - r[0]); }
     const X = (v) => 34 + (v / mx) * (w - 40), Y = (v) => h - 16 - (v / my) * (h - 24);
     const cols = FATES.map((f) => cssv(f.c));
-    const sample = reqs.length > 20000 ? reqs.filter((_, i) => i % Math.ceil(reqs.length / 20000) === 0) : reqs;
+    const sample = v ? rows(v.sc) : reqs.length > 20000 ? reqs.filter((_, i) => i % Math.ceil(reqs.length / 20000) === 0) : reqs;
     ctx.globalAlpha = 0.45;
     for (const r of sample) { ctx.fillStyle = cols[r[7]] || cols[3]; ctx.fillRect(X(r[5]) - 1.2, Y(r[2] - r[0]) - 1.2, 2.4, 2.4); }
     ctx.globalAlpha = 1; ctx.fillStyle = cssv("--muted"); ctx.font = `10px ${cssv("--font-mono")}`;
@@ -481,16 +496,17 @@ function paneRequests(p, server) {
   { // gantt
     const c = $(".gantt", p); const [ctx, w, h] = setupCanvas(c, 260);
     ctx.fillStyle = cssv("--bg"); ctx.fillRect(0, 0, w, h);
-    const rr = reqs.slice().sort((a, b) => a[0] - b[0]);
-    const a = arrMin(rr.slice(0, 1).map((r) => r[0]), W[0]), b = W[1];
+    // the sample: every k-th request in dispatch order, each on its own row of all of them
+    const rr = v ? rows(v.g) : reqs.slice().sort((a, b) => a[0] - b[0]), at = v ? v.g.i : null;
+    const a = v ? v.a : arrMin(rr.slice(0, 1).map((r) => r[0]), W[0]), b = W[1];
     const X = (t) => ((t - a) / (b - a)) * w;
     const cols = FATES.map((f) => cssv(f.c));
-    const n = rr.length, rh = (h - 4) / Math.max(1, n);
+    const n = v ? v.n : rr.length, rh = (h - 4) / Math.max(1, n);
     for (const [x0, x1] of pausedShade(R.vllms, a, b)) { ctx.fillStyle = stageColor("paused"); ctx.globalAlpha = 0.2; ctx.fillRect(X(x0), 0, X(x1) - X(x0), h); }
     ctx.globalAlpha = 0.7;
-    rr.forEach((r, i) => { ctx.fillStyle = cols[r[7]] || cols[3]; ctx.fillRect(X(r[0]), 2 + i * rh, Math.max(0.5, X(r[2]) - X(r[0])), Math.max(0.5, rh)); });
+    rr.forEach((r, i) => { ctx.fillStyle = cols[r[7]] || cols[3]; ctx.fillRect(X(r[0]), 2 + (at ? at[i] : i) * rh, Math.max(0.5, X(r[2]) - X(r[0])), Math.max(0.5, at ? rh * (at[1] || 1) : rh)); });
     ctx.globalAlpha = 1;
-    c.onmousemove = (e) => { const bb = c.getBoundingClientRect(); const r = rr[Math.floor((e.clientY - bb.top - 2) / rh)]; if (!r) return hideTip(); showTip(e, reqTip(r, cols)); };
+    c.onmousemove = (e) => { const bb = c.getBoundingClientRect(), y = Math.floor((e.clientY - bb.top - 2) / rh), r = rr[at ? Math.floor(y / (at[1] || 1)) : y]; if (!r) return hideTip(); showTip(e, reqTip(r, cols)); };
     c.onmouseleave = hideTip;
   }
 }

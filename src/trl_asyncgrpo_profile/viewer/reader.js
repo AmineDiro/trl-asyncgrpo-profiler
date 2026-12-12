@@ -179,13 +179,18 @@ const AG = (() => {
       for (const p of await Promise.all(ex.parts.map((n) => b.json(n)))) for (const [c, v] of Object.entries(p)) out[c] = Array.isArray(v) && Array.isArray(out[c]) ? out[c].concat(v) : v;
       return out;
     }
-    const flameNames = Object.keys(S.flames || {});
-    const [spanParts, spanAttrs, reqParts, serParts, serExtra, steps, kernels, flames] = await Promise.all([
+    const flameNames = Object.keys(S.flames || {}), PO = M.extras?.page_overview;
+    // a bundle with the page's overview (build/page_overview.py) opens on it: the full series and the requests are read
+    // for another window or a zoom (run.detail)
+    const reqFull = () => safe("requests", b.chunks("requests"), null), serFull = () => safe("series", b.chunks("series"), null);
+    const full = () => Promise.all([reqFull(), serFull()]);
+    const [spanParts, spanAttrs, [reqParts, serParts], serExtra, steps, kernels, flames, po] = await Promise.all([
       safe("spans", b.chunks("spans"), null), safe("span attrs", S.spans?.attrs ? b.json(S.spans.attrs) : Promise.resolve(null), null),
-      safe("requests", b.chunks("requests"), null), safe("series", b.chunks("series"), null),
+      PO ? [null, null] : full(),
       safe("series", S.series?.extra ? b.json(S.series.extra) : Promise.resolve(null), null),
       safe("steps", b.json("steps.json"), []), safe("kernels", S.kernels ? b.json(S.kernels.entry) : Promise.resolve(null), null),
       Promise.all(flameNames.map((p) => safe("flame " + p, b.json(S.flames[p].entry), null))),
+      PO ? safe("page overview", extra(PO), null) : null,
     ]);
     mark("entries read", t);
     const run = { meta: M.meta, steps: steps || [], kernels, flames: {}, spans: [], requests: [], series: { t: [] } };
@@ -199,17 +204,28 @@ const AG = (() => {
       }
     }
     run.spans.sort((x, y) => (x.lane < y.lane ? -1 : x.lane > y.lane ? 1 : x.t0 - y.t0));
-    for (const c of reqParts || []) {
-      for (let i = 0; i < c.t0.length; i++) run.requests.push([c.t0[i], num(c.t_first[i]), num(c.t_done[i]), int(c.server[i]), int(c.prompt_tokens[i]), int(c.completion_tokens[i]), int(c.version[i]), int(c.fate[i])]);
-    }
-    if (serParts?.length) {
-      const cols = S.series.cols;
-      for (const col of cols) {
+    const requestsOf = (parts) => { const out = []; for (const c of parts || []) for (let i = 0; i < c.t0.length; i++) out.push([c.t0[i], num(c.t_first[i]), num(c.t_done[i]), int(c.server[i]), int(c.prompt_tokens[i]), int(c.completion_tokens[i]), int(c.version[i]), int(c.fate[i])]); return out; };
+    const seriesOf = (parts) => {
+      const out = { t: [] };
+      if (!parts?.length) return out;
+      for (const col of S.series.cols) {
         const arr = [];
-        for (const c of serParts) { const a = c[col.name]; for (let i = 0; i < a.length; i++) arr.push(col.name === "t" ? a[i] : r3(a[i])); }
-        setPath(run.series, col.name.split("/"), arr);
+        for (const c of parts) { const a = c[col.name]; for (let i = 0; i < a.length; i++) arr.push(col.name === "t" ? a[i] : r3(a[i])); }
+        setPath(out, col.name.split("/"), arr);
       }
+      if (serExtra) mergeInto(out, serExtra);
+      return out;
+    };
+    if (po) {
+      for (const [k, a] of Object.entries(po.samples)) setPath(run.series, k.split("/"), a);
       if (serExtra) mergeInto(run.series, serExtra);
+      run.coarse = po;
+      run.fullSeries = async () => seriesOf(await serFull());
+      run.fullRequests = async () => requestsOf(await reqFull());
+    } else {
+      const [rp, sp] = PO ? await full() : [reqParts, serParts];   // the overview failed: the whole series
+      run.requests = requestsOf(rp);
+      if (S.series && sp?.length) run.series = seriesOf(sp);
     }
     run.meta.capture_status = M.capture;
     run.meta.load_problems = problems;

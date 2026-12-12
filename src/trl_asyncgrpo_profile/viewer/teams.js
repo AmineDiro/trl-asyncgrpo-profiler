@@ -354,6 +354,15 @@ function tmFlames(el) { $$(".tm-fl[data-f]", el).forEach((d) => { const f = TMF[
 // the rollout worker's py-spy samples of some thread classes in [a, b], one root per class (waiting samples
 // included, as in the other CPU flames: their blocking leaf frames are hatched)
 function tmStackTable(classes, a, b, title) {
+  // the whole capture (the overview): summed by the builder (build/teams.py: _stacks_all) until the rows are read
+  const D = R.teams;
+  if (a === -1e9 && D.more?.stacks_all && D._got?.stacks !== true) {
+    if (!tmGot("stacks_all")) return tmWait("stacks");
+    const K = D.stacks_all, stacks = {};
+    if (!K.busy && !K.idle) return `<p class="small faint">No py-spy sample of the ${esc(classes.filter((c) => K.threads.includes(c)).join(", "))} thread in this time.</p>`;
+    for (const [th, s, n] of K.pairs) stacks[`thread: ${K.threads[th]};` + K.stacks[s].map((f) => K.frames[f]).join(";")] = n;
+    return tmFlameBox(stacks, K.rate || 25, "rollout worker", null, `${title}: py-spy at ${K.rate} Hz, ${fmtN(K.busy + K.idle)} samples, ${pct(K.busy / (K.busy + K.idle))} running, ${pct(K.idle / (K.busy + K.idle))} waiting.`);
+  }
   if (!tmGot("stacks")) return tmWait("stacks");
   const K = R.teams.stacks;
   if (!K || !K.rows) return `<p class="small faint">No stacks of the rollout worker: ${esc(K?.why || "py-spy did not run")}.</p>`;

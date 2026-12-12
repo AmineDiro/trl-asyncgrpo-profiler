@@ -419,7 +419,7 @@ function toolRollout(p) {
   const pick = `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:6px"><label class="small">Rollout <input id="ro-id" type="number" value="${Ro.id[k]}" style="width:90px"></label><button id="ro-prev">‹ previous</button><button id="ro-next">next ›</button>`;
   const go = (id) => { if (Ro.id.includes(id)) { TOOLS.ro = id; toolRollout(p); } };
   const wirePick = () => { $("#ro-id", p).onchange = (e2) => go(+e2.target.value); $("#ro-prev", p).onclick = () => go(Ro.id[Math.max(0, k - 1)]); $("#ro-next", p).onclick = () => go(Ro.id[Math.min(Ro.id.length - 1, k + 1)]); };
-  if (R.sbx?.byRo.has(Ro.id[k])) {
+  if (R.sbx?.byRo?.has(Ro.id[k]) || (R.sbx?.lite && !R.sbx.ros)) {
     p.innerHTML = `${pick}<button id="ro-sbx">Open rollout ${Ro.id[k]} in Sandboxes</button></div><p class="small">Rollout ${Ro.id[k]} ran in a sandbox: its phases, model calls, commands and stacks are drawn on one axis in the drilldown's Sandboxes section.</p>`;
     wirePick(); $("#ro-sbx", p).onclick = () => sbxOpen(Ro.id[k]);
     return;

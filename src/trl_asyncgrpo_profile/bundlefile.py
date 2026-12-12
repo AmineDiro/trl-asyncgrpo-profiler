@@ -99,6 +99,7 @@ def nostep_row(z, m, ro):
 MEMBER_LIMIT = 64 << 20  # a member over it fails `check`; JSON over ~512 MB is a string no browser can decode
 PART_BYTES = 48 << 20
 DUMP_ROWS = 128  # loop stalls per chunk of py-spy dumps (write_extra)
+STEP_ROWS = 20000  # sandboxes lane steps per chunk (write_extra)
 
 
 def split_parts(obj, n):
@@ -184,6 +185,17 @@ def write_extra(z, key, val):
         for j, a in enumerate(range(0, len(dumps), DUMP_ROWS)):
             val["dumps"].append(f"extra/{key}/dump-{j:04d}.json")
             z.writestr(val["dumps"][-1], _dumps(dumps[a : a + DUMP_ROWS]))
+    if key == "sandbox_overview" and isinstance(val.get("steps"), dict):
+        # the sandboxes lane's steps (hundreds of thousands in a long run) in time chunks, read for a zoomed window
+        # and the list's rows, read when the Sandboxes view is opened
+        z.writestr(f"extra/{key}/rows.json", _dumps(val["ros"]))
+        st, val = val["steps"], {**val, "steps": [], "ros": f"extra/{key}/rows.json"}
+        for j, a in enumerate(range(0, len(st["t"]), STEP_ROWS)):
+            val["steps"].append({"entry": f"extra/{key}/steps-{j:04d}.json", "t0": st["t"][a]})
+            z.writestr(val["steps"][-1]["entry"], _dumps({k: v[a : a + STEP_ROWS] for k, v in st.items()}))
+    if key == "page_overview" and isinstance(val.get("reqv"), dict):  # the Requests view's sample, read when it is opened
+        z.writestr(f"extra/{key}/requests.json", _dumps(val["reqv"]))
+        val = {**val, "reqv": f"extra/{key}/requests.json"}
     if key in COLUMN_EXTRAS and isinstance(val, dict):
         val = intern_attrs(val)
         cols = number_columns(val)
@@ -224,7 +236,7 @@ def old_extras(z, m):
 
     def old(k, ex):
         if k in COLUMN_EXTRAS:
-            return not (isinstance(ex, dict) and "cols" in ex) or (k == "tools" and "tools_overview" not in m["extras"])
+            return not (isinstance(ex, dict) and "cols" in ex)
         if k == "loop_stalls" and isinstance(ex, dict):  # in parts: its dumps are still inline
             return True
         if not isinstance(ex, str) or ex not in names:
@@ -238,26 +250,65 @@ def old_extras(z, m):
     return [k for k, ex in (m.get("extras") or {}).items() if old(k, ex)]
 
 
+def missing_overviews(m):
+    """The overview extras the builder writes now that a bundle of an older layout lacks: their keys."""
+    ex = m.get("extras") or {}
+    out = ["tools_overview"] if "tools" in ex and "tools_overview" not in ex else []
+    if "sandboxes" in ex and "tools" in ex and "sbcmds" not in ex and "sandbox_overview" not in ex:
+        out.append("sandbox_overview")
+    if "series" in (m.get("sections") or {}) and "page_overview" not in ex:
+        out.append("page_overview")
+    return out
+
+
+def read_table(z, sec):
+    """A section's columns, its chunks end to end (lists)."""
+    out = {}
+    for c in sec["chunks"]:
+        for k, v in unpack(z.read(c["entry"]), sec["cols"], c["rows"]).items():
+            out.setdefault(k, []).extend(v)
+    return out
+
+
 def upgrade_bundle(path, out):
     """Rewrite a bundle of an older layout (`old_extras`) to `out` in the current one: the same members, those extras
     rewritten by `write_extra`. Returns False, writing nothing, when the bundle has no old extra."""
     with open_bundle(path) as src:
         m = json.loads(src.read("manifest.json"))
-        keys = old_extras(src, m)
-        if not keys:
+        keys, adds = old_extras(src, m), missing_overviews(m)
+        if not keys and not adds:
             return False
         old = set()
         for k in keys:
             old.update(extra_members(m["extras"][k]))
-        vals = {k: load_extra(src, m["extras"][k]) for k in keys}
-        ov = None
-        if "tools" in keys and "tools_overview" not in m["extras"]:
+        ex, sec, dur = m["extras"], m.get("sections") or {}, m["meta"]["duration_s"]
+        vals = {k: load_extra(src, ex[k]) for k in keys}
+        got = dict(vals)
+
+        def val(k):
+            if k not in got:
+                got[k] = load_extra(src, ex[k]) if k in ex else None
+            return got[k]
+
+        new = {}
+        if "tools_overview" in adds:
             from .build.tools_overview import tools_overview
 
-            ex, sec = m["extras"], m.get("sections") or {}
             steps = json.loads(src.read(sec["steps"]["entry"])) if "steps" in sec else []
-            ro, tw = (load_extra(src, ex[k]) if k in ex else None for k in ("rollouts", "task_waits"))
-            ov = tools_overview(vals["tools"], ro, tw, steps, m["meta"]["duration_s"])
+            new["tools_overview"] = tools_overview(val("tools"), val("rollouts"), val("task_waits"), steps, dur)
+        if "sandbox_overview" in adds:
+            from .build.sandbox_overview import sandbox_overview
+
+            new["sandbox_overview"] = sandbox_overview(val("sandboxes"), val("tools"), val("rollouts"), dur)
+        if "page_overview" in adds:
+            from .build.page_overview import page_overview
+
+            steps = json.loads(src.read(sec["steps"]["entry"])) if "steps" in sec else []
+            sp = read_table(src, sec["spans"]) if "spans" in sec else {"t0": []}
+            lanes, names = m["dict"]["lanes"], m["dict"]["names"]
+            spans = [(lanes[sp["lane"][i]], names[sp["name"][i]], sp["t0"][i], sp["t1"][i]) for i in range(len(sp["t0"]))]
+            req = read_table(src, sec["requests"]) if "requests" in sec else None
+            new["page_overview"] = page_overview(read_table(src, sec["series"]), req, spans, steps, val("health_probes"), dur)
         tmp = out + ".tmp"
         with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as dst:
             for info in src.infolist():
@@ -265,8 +316,9 @@ def upgrade_bundle(path, out):
                     dst.writestr(info.filename, src.read(info.filename))
             for k in keys:
                 m["extras"][k] = write_extra(dst, k, vals.pop(k))
-            if ov:
-                m["extras"]["tools_overview"] = write_extra(dst, "tools_overview", ov)
+            for k, v in new.items():
+                if v:
+                    m["extras"][k] = write_extra(dst, k, v)
             dst.writestr("manifest.json", _dumps(m))
     os.replace(tmp, out)
     return True
