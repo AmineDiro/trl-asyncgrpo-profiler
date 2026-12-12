@@ -42,11 +42,21 @@ const AG = (() => {
   }
 
   // ---------------------------------------------------------------- zip
+  // slice-by-4: four bytes per step (a large bundle checks hundreds of MB here)
   let CRC = null;
   function crc32(u8) {
-    if (!CRC) { CRC = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; CRC[n] = c >>> 0; } }
-    let c = 0xffffffff;
-    for (let i = 0; i < u8.length; i++) c = CRC[(c ^ u8[i]) & 0xff] ^ (c >>> 8);
+    if (!CRC) {
+      CRC = [0, 1, 2, 3].map(() => new Uint32Array(256));
+      for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; CRC[0][n] = c >>> 0; }
+      for (let n = 0; n < 256; n++) for (let t = 1; t < 4; t++) CRC[t][n] = (CRC[t - 1][n] >>> 8) ^ CRC[0][CRC[t - 1][n] & 0xff];
+    }
+    const [T0, T1, T2, T3] = CRC, n4 = u8.length & ~3;
+    let c = 0xffffffff, i = 0;
+    for (; i < n4; i += 4) {
+      c ^= u8[i] | (u8[i + 1] << 8) | (u8[i + 2] << 16) | (u8[i + 3] << 24);
+      c = T3[c & 0xff] ^ T2[(c >>> 8) & 0xff] ^ T1[(c >>> 16) & 0xff] ^ T0[c >>> 24];
+    }
+    for (; i < u8.length; i++) c = T0[(c ^ u8[i]) & 0xff] ^ (c >>> 8);
     return (c ^ 0xffffffff) >>> 0;
   }
   async function inflateRaw(buf) {
