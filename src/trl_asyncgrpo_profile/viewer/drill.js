@@ -460,7 +460,8 @@ function paneRequests(p, server) {
     if (!e || preAt(W[0], W[1]) !== 0) return waitPane("reqs")(p);
     if (!R.reqv?.v) {
       p.innerHTML = `<p class="small ld">Loading…</p>`;
-      (R.reqv ||= { p: R.member(e).then((x) => (R.reqv.v = x)) }).p.then(() => { if (p.isConnected && p.querySelector(".ld")) paneRequests(p, server); });
+      const id = selNode, tab = DRILL.tab;
+      (R.reqv ||= { p: R.member(e).then((x) => (R.reqv.v = x)) }).p.then(() => { if (selNode === id && DRILL.tab === tab && p.querySelector(".ld")) paneRequests(p, server); });
       return;
     }
     v = R.reqv.v[server ?? "all"] || { n: 0, mx: 1, my: 1, a: W[0], sc: { t0: [], done: [], prompt: [], comp: [], fate: [] }, g: { t0: [], done: [], prompt: [], comp: [], fate: [], i: [] } };
