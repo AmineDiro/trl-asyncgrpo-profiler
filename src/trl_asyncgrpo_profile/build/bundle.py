@@ -5,6 +5,7 @@ run, the span / request / series tables as typed-array columns in time chunks, a
 
 import datetime
 import functools
+import gc
 import json
 import math
 import os
@@ -35,23 +36,37 @@ _PATH = re.compile(r"(?<!\w)/(?:%s)/[^\s\"';:)]*" % "|".join(sorted(map(re.escap
 _HOST = re.compile(r"\bip-\d+-\d+-\d+-\d+\b")
 _NODE, _USER = os.uname().nodename, os.environ.get("USER", "")
 _USER_RE = re.compile(r"(?<=/)%s(?=/|$)" % re.escape(_USER)) if _USER else None
+_MAYBE = re.compile("/|ip-" + ("|" + re.escape(_NODE) if len(_NODE) > 3 else ""))  # one pass over most strings
 
 
 @functools.lru_cache(maxsize=1 << 16)
 def scrub(text: str) -> str:
     """Bundles get shared: take absolute paths, host names and the user name (as a path component) out of one string
     value or key. It is applied before serializing, never to JSON text, so it cannot break the JSON."""
-    if "/" not in text and "ip-" not in text and (len(_NODE) <= 3 or _NODE not in text):
+    if not _MAYBE.search(text):
         return text
-    text = _PATH.sub("<path>", text)
-    text = _HOST.sub("node", text)
+    slash = "/" in text  # the path and user patterns need one, and no replacement adds one
+    if slash:
+        text = _PATH.sub("<path>", text)
+    if "ip-" in text:
+        text = _HOST.sub("node", text)
     if len(_NODE) > 3:
         text = text.replace(_NODE, "node")
-    return _USER_RE.sub("user", text) if _USER_RE else text
+    return _USER_RE.sub("user", text) if _USER_RE and slash else text
+
+
+_KEEP = {int, bool, type(None)}
 
 
 def clean(o):
     """A copy of `o` that JSON can hold and a bundle can publish: non-finite floats become null, strings are scrubbed."""
+    # the plain containers first, their items inline without a call (most of a run is lists and dicts of plain values)
+    t = type(o)
+    if t is list or t is tuple:
+        return [v if (tv := type(v)) in _KEEP or (tv is float and math.isfinite(v)) else scrub(v) if tv is str else clean(v) for v in o]
+    if t is dict:
+        return {(scrub(k) if isinstance(k, str) else k): v if (tv := type(v)) in _KEEP or (tv is float and math.isfinite(v)) else scrub(v) if tv is str else clean(v)
+                for k, v in o.items()}  # fmt: skip
     if isinstance(o, str):
         return scrub(o)
     if isinstance(o, float):
@@ -396,9 +411,17 @@ def build_bundle(capture_dir, path=None, name=None, findings=None, also_json=Fal
     name = name or os.path.basename(capture_dir)
     if findings is None and os.path.exists(os.path.join(capture_dir, "findings.json")):
         findings = json.load(open(os.path.join(capture_dir, "findings.json")))
-    run, summ = build_run(capture_dir, name)
-    if also_json:
-        with open(path[: -len(".agprof")] + ".run.json", "w") as f:
-            f.write(dumps(clean(run)))
-    manifest = write_bundle(run, path, findings)
+    # millions of records, all freed by reference counting: the cyclic collector's passes over them were 15-20% of the
+    # build, so it is off meanwhile
+    collect = gc.isenabled()
+    gc.disable()
+    try:
+        run, summ = build_run(capture_dir, name)
+        if also_json:
+            with open(path[: -len(".agprof")] + ".run.json", "w") as f:
+                f.write(dumps(clean(run)))
+        manifest = write_bundle(run, path, findings)
+    finally:
+        if collect:
+            gc.enable()
     return path, manifest, summ

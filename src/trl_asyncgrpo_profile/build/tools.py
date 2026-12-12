@@ -1,24 +1,22 @@
 """Tool calls and rollouts, from the `tool` / `rollout` / `tool_limit` records of the rollout log."""
 
-import bisect
 import collections
+
+import numpy as np
 
 from .util import merge, quantile
 
 
 def count_at(ts, starts, ends, weights=None):
     """At each time of `ts`, the sum of the weights (1 each by default) of the intervals started and not yet ended."""
-    ev = sorted([(s, w) for s, w in zip(starts, weights or [1] * len(starts))] + [(e, -w) for e, w in zip(ends, weights or [1] * len(ends))])
-    t = [e[0] for e in ev]
-    acc, run = [], 0
-    for _, w in ev:
-        run += w
-        acc.append(run)
-    out = []
-    for x in ts:
-        i = bisect.bisect_right(t, x) - 1
-        out.append(acc[i] if i >= 0 else 0)
-    return out
+    if not len(starts):
+        return [0] * len(ts)
+    w = np.asarray(weights if weights is not None else [1] * len(starts), dtype=np.int64)
+    t = np.concatenate([np.asarray(starts, dtype=np.float64), np.asarray(ends, dtype=np.float64)])
+    order = np.argsort(t, kind="stable")
+    acc = np.cumsum(np.concatenate([w, -w])[order])
+    i = np.searchsorted(t[order], ts, side="right") - 1
+    return np.where(i >= 0, acc[np.maximum(i, 0)], 0).tolist()
 
 
 def covered(turns):
@@ -268,6 +266,8 @@ def build_tools(rollout, req_done, T0, END, ts):
         return r["t0"] - r["tq"] + shift, run - shift
 
     tot = [r for r in recs if counted(r)]
+    waits = [(r, *wait_run(r)) for r in tot]
+    wr = {id(r): (w, x) for r, w, x in waits}  # each counted record's (wait, run)
 
     names = sorted({r["name"] for r in recs})
     ni = {n: i for i, n in enumerate(names)}
@@ -316,7 +316,7 @@ def build_tools(rollout, req_done, T0, END, ts):
                                 "pre_s", "between_s", "post_s")}
     per_name = {n: {"wait": [], "run": [], "fail": 0} for n in names}
     for r in tot:
-        w, x = wait_run(r)
+        w, x = wr[id(r)]
         per_name[r["name"]]["wait"].append(w)
         per_name[r["name"]]["run"].append(x)
         per_name[r["name"]]["fail"] += 0 if r["ok"] else 1
@@ -331,7 +331,7 @@ def build_tools(rollout, req_done, T0, END, ts):
         split = collections.defaultdict(lambda: [0.0, 0.0])  # per tool: call seconds waiting and running
         running, waiting = [], []
         for c in calls:
-            w, x = wait_run(c)
+            w, x = wr[id(c)]
             split[c["name"]][0] += w
             split[c["name"]][1] += x
             running.append((c["t1"] - x, c["t1"]))
@@ -410,9 +410,8 @@ def build_tools(rollout, req_done, T0, END, ts):
         for n, v in per_name.items() if v["run"]
     }  # fmt: skip
     keep = lambda r, keys: {k: v for k, v in (r.get("a") or {}).items() if k in keys}  # noqa: E731
-    split = [(r, *wait_run(r)) for r in tot]
     summ["worst_waits"] = [{"name": r["name"], "t": rel(r["tq"]), "wait_s": round(w, 2), "run_s": round(x, 2), **keep(r, ("db", "outcome", "slots"))}
-                           for r, w, x in sorted(split, key=lambda s: -s[1])[:8]]  # fmt: skip
+                           for r, w, x in sorted(waits, key=lambda s: -s[1])[:8]]  # fmt: skip
     summ["slowest_runs"] = [{"name": r["name"], "t": rel(r["t0"]), "run_s": round(x, 2), "wait_s": round(w, 2), **keep(r, ("db", "outcome", "slots", "fp"))}
-                            for r, w, x in sorted(split, key=lambda s: -s[2])[:8]]  # fmt: skip
+                            for r, w, x in sorted(waits, key=lambda s: -s[2])[:8]]  # fmt: skip
     return (tools if recs else None), rollouts, series, summ

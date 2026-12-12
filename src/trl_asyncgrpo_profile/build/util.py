@@ -4,18 +4,31 @@ import json
 import re
 
 
+try:  # 2-3x faster than json on the large JSONL files; json reads what it rejects (NaN, lone surrogates)
+    from orjson import loads as _fast_loads
+except ImportError:
+    _fast_loads = json.loads
+
+
+def _loads(line):
+    try:
+        return _fast_loads(line)
+    except ValueError:
+        return json.loads(line.decode("utf-8", "replace"))
+
+
 def jl(path, need_k=True):
     """Records of one JSONL file (with a `k` unless `need_k` is False); a line that does not parse (cut by a crash or
     a copy) is skipped, and a missing file has none."""
     out = []
     try:
-        with open(path, errors="replace") as f:
+        with open(path, "rb") as f:
             for line in f:
                 line = line.strip()
                 if line:
                     try:
-                        r = json.loads(line)
-                    except json.JSONDecodeError:
+                        r = _loads(line)
+                    except ValueError:
                         continue
                     if isinstance(r, dict) and (not need_k or "k" in r):
                         out.append(r)
