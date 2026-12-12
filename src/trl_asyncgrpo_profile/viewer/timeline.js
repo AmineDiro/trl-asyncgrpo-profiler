@@ -271,10 +271,16 @@ function drawHeat(ctx, X, arr, r, v0, v1, color, max) {
   let mx = max; if (!mx) { mx = 0; for (const v of arr) mx = Math.max(mx, v || 0); mx = mx || 1; }
   const dt = R.st.length > 1 ? R.st[1] - R.st[0] : 0.5;
   ctx.fillStyle = color;
+  // samples narrower than a pixel: one rect per pixel column, at the highest of its samples (a long run zoomed out
+  // has tens of thousands, and a rect each made every redraw slow)
+  let px = null, pa = 0, pw = 0;
+  const flush = () => { if (px != null && pa >= 0.02) { ctx.globalAlpha = pa; ctx.fillRect(px, r.y, pw, r.h); } };
   for (let k = Math.max(0, i0 - 1); k < Math.min(arr.length, i1 + 1); k++) {
-    const a = clamp((arr[k] || 0) / mx, 0, 1); if (a < 0.02) continue;
-    ctx.globalAlpha = a; ctx.fillRect(X(R.st[k]), r.y, Math.max(0.6, X(R.st[k] + dt) - X(R.st[k])), r.h);
+    const a = clamp((arr[k] || 0) / mx, 0, 1), x = X(R.st[k]), w = Math.max(0.6, X(R.st[k] + dt) - x);
+    if (w < 1 && px != null && Math.floor(x) === Math.floor(px)) { pa = Math.max(pa, a); pw = Math.max(pw, x + w - px); continue; }
+    flush(); px = x; pa = a; pw = w;
   }
+  flush();
   ctx.globalAlpha = 1;
 }
 function tlHit(ev) {

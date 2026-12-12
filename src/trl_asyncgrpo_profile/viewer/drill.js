@@ -158,18 +158,19 @@ function renderDrill(force) {
   } else if (id === "rollout") {
     title = "Rollout worker"; desc = R.trainers.length || R.vllms.length || R.lanes.rollout ? "Spawned child process running an asyncio loop: sends prompts to vLLM, gathers groups, computes rewards and advantages, drops stale samples, pushes to the queue." : `No trainer, rollout worker or vLLM in this capture (an OpenEnv server profiled on its own): its rollouts and model calls are under Tools${R.sbx ? ", its sandboxes under Sandboxes" : ""}.`;
     T("req", "Requests", (p) => paneRequests(p, null));
-    if (R.tl) T("tools", "Tools", paneTools);
-    if (R.loopStalls) T("loop", "Event loop stalls", (p) => paneStalls(p, R.loopStalls, "rollout"));
+    if (R.tl || pending("tools")) T("tools", "Tools", R.tl ? paneTools : waitPane("tools"));
+    if (R.loopStalls || pending("stalls")) T("loop", "Event loop stalls", R.loopStalls ? (p) => paneStalls(p, R.loopStalls, "rollout") : waitPane("stalls"));
     if (R.loopStalls && R.flames?.rollout) T("loopflame", "Event loop flame", (p) => paneCpu(p, "rollout", loopThread(R.loopStalls)));
     T("wall", "Wall-time flame", (p) => paneWall(p, id));
     for (const k of flameKeys(id)) T("cpu:" + k, /native/.test(k) ? "CPU stacks (native frames)" : /^rollout_w/.test(k) ? `CPU stacks: session worker ${k.slice(9)}` : "CPU stacks", (p) => paneCpu(p, k));
     T("res", "Resources", (p) => paneResources(p, id));
-  } else if (id === "sandboxes" && R.sbx) {
+  } else if (id === "sandboxes" && (R.sbx || sbxPending())) {
     title = "Sandboxes"; desc = "One sandbox per rollout, started by the OpenEnv server: each rollout's phases (start, agent install, agent run, verifier, stop), the commands the agent ran inside, the processes, and CPU stacks of the Python processes in sampled sandboxes.";
-    sbxTabsFor(T);
-  } else if (id === "teams" && (R.teams || R.meta.failed_extras?.teams)) {
+    if (R.sbx) sbxTabsFor(T); else T("all", "All rollouts", waitPane("sbx"));
+  } else if (id === "teams" && (R.teams || R.meta.failed_extras?.teams || pending("teams"))) {
     title = "Teams"; desc = "Teams of agents on a shared board (the async_grpo_teams example): each agent's time by state (model calls, tokenize, bash, board, podman exec, waiting for teammates), the round barriers and who held them, the board's own costs, CPU per process, thread and box, and the rollout worker's stacks.";
     if (R.teams) tmTabsFor(T);
+    else if (pending("teams")) T("all", "All teams", waitPane("teams"));
     else T("all", "All teams", (p) => (p.innerHTML = `<p class="fl">${esc(R.meta.failed_extras.teams)}</p>`));
   } else if (id === "envsrv" && R.srv.length) {
     // several servers: a table of them first, then one server's view with previous / next and back to the table
@@ -191,7 +192,7 @@ function renderDrill(force) {
   $("#d-eyebrow").textContent = `drilldown · window ${fmtS(S.w0)} → ${fmtS(S.w1)}`;
   $("#d-title").textContent = title; $("#d-desc").textContent = desc;
   // component picker: the only way to change component while the system map is collapsed
-  const comps = [...R.trainers.map((t) => [t, `Trainer rank ${t.slice(9)}`]), ["rollout", "Rollout worker"], ...(R.sbx ? [["sandboxes", "Sandboxes"]] : []), ...(R.teams || R.meta.failed_extras?.teams ? [["teams", "Teams"]] : []), ...(R.srv.length ? [["envsrv", R.srv.length > 1 ? `OpenEnv servers (${R.srv.length})` : "OpenEnv server"]] : []), ["queue", "Rollout queue"], ...R.vllms.map((v) => [v, `vLLM ${v.slice(5)}`]), ["sync", "Weight sync"], ...(R.kernels ? [["__gpu", "GPU kernels"]] : []), ["system", "Whole system"]];
+  const comps = [...R.trainers.map((t) => [t, `Trainer rank ${t.slice(9)}`]), ["rollout", "Rollout worker"], ...(R.sbx || sbxPending() ? [["sandboxes", "Sandboxes"]] : []), ...(R.has("teams") ? [["teams", "Teams"]] : []), ...(R.srv.length ? [["envsrv", R.srv.length > 1 ? `OpenEnv servers (${R.srv.length})` : "OpenEnv server"]] : []), ["queue", "Rollout queue"], ...R.vllms.map((v) => [v, `vLLM ${v.slice(5)}`]), ["sync", "Weight sync"], ...(R.kernels ? [["__gpu", "GPU kernels"]] : []), ["system", "Whole system"]];
   $("#d-pick").innerHTML = comps.map(([k, l]) => `<button data-n="${k}" aria-pressed="${k === "__gpu" ? id === "trainer_r0" && DRILL.tab === "gpu" : k === id && !(k === "trainer_r0" && DRILL.tab === "gpu" && R.kernels)}">${l}</button>`).join("");
   $$("#d-pick button").forEach((b) => (b.onclick = () => { if (b.dataset.n === "envsrv") SRVV.cur = null; if (b.dataset.n !== "__gpu") return select(b.dataset.n); select("trainer_r0"); DRILL.tab = "gpu"; renderDrill(); }));
   if (!DRILL.tab || !tabs.find((t) => t.k === DRILL.tab)) DRILL.tab = tabs[0].k;
@@ -201,8 +202,15 @@ function renderDrill(force) {
   if (key && !force && DRILL.drawn === key && pane.firstChild) return;
   pane.innerHTML = "";
   tabs.find((t) => t.k === DRILL.tab).fn(pane);
-  DRILL.drawn = key;
+  DRILL.drawn = pane.querySelector(".ld") ? null : key;   // a pane waiting for its data is drawn again when it lands
 }
+// a pane whose data is still loading: a line saying so, then the pane itself once need(g) resolves
+const sbxPending = () => pending("sbx") && R.has("sandboxes");
+const waitPane = (g) => (p) => {
+  p.innerHTML = `<p class="small ld">Loading…</p>`;
+  const id = selNode, tab = DRILL.tab;
+  need(g).then(() => { if (selNode === id && DRILL.tab === tab && p.querySelector(".ld")) renderDrill(true); });
+};
 function paneWall(p, id) {
   p.innerHTML = `<div class="crumbs"></div><canvas class="flame"></canvas><p class="small">Width = wall time in the window. Red blocks are time spent blocked on another component. Click to zoom, click the top bar to zoom out.</p>`;
   new Flame($("canvas", p), wallTree(id, STATS), { color: wallColor, fmt: fmtS, onZoom: (a, f) => crumbs($(".crumbs", p), a, f), label: (n) => (STAGES[n.name] ? stageLabel(n.name) : n.name), hatch: (n) => STAGES[n.name]?.blocked, kind: (n) => (STAGES[n.name]?.blocked ? "blocked on another component" : (typeof WHAT !== "undefined" && WHAT[n.name]) || "") });

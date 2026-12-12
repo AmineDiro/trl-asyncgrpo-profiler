@@ -114,12 +114,48 @@ function prep(run) {
   }
   R.gpuMeta = Object.fromEntries((run.meta.gpus || []).map((g) => [String(g.index), g]));
   R.procIds = Object.keys(run.series?.proc || {});
-  prepTools();
-  prepSandbox();
+  R.tl = null; R.sbx = null; R.loopStalls = null;
   prepSrv();
-  R.loopStalls = prepStalls(R.loop_stalls);
-  // no gauge from the worker (its hook did not attach, or a harness drives the rollouts): rollouts running and model calls
-  // in flight from the rollouts' own records, on the sample grid
+  // requests carry no engine index when they go through one endpoint: split them evenly over the engines
+  R.noServer = R.vllms.length > 1 && R.reqs.every((r) => r[3] == null);
+  // /health probes -> "a request sent at this tick waited this long", on the sample grid
+  if (run.health_probes?.length && R.st.length) {
+    R.health = new Array(R.st.length).fill(null);
+    const first = run.health_probes[0][0];
+    for (const [t, lat] of run.health_probes) { if (lat == null) continue; let k = idxAt(t); if (R.st[k] < t) k++; for (; k < R.st.length && R.st[k] <= t + Math.max(lat, 0.5); k++) R.health[k] = Math.max(R.health[k] || 0, lat); }
+    for (let k = 0; k < R.st.length && R.st[k] < first; k++) R.health[k] = null;
+  }
+}
+
+// The extras behind a view, loaded when a view asks for them (or in the background after the run is shown) and
+// prepared once per run: each group's members, then what it prepares. `need(g)` resolves when R has them.
+const GROUPS = {
+  tools: { keys: ["tools", "rollouts", "task_waits", "waits", "task_samples", "http_errors"], prep: () => { prepTools(); prepRollouts(); } },
+  sbx: { keys: ["sandboxes", "sbcmds", "sbprocs", "sbstacks", "envsrv"], after: "tools", prep: () => { prepSandbox(); prepSrv(); } },
+  stalls: { keys: ["loop_stalls"], prep: () => (R.loopStalls = prepStalls(R.loop_stalls)) },
+  teams: { keys: ["teams"], prep: () => {} },
+};
+// a group the bundle has and R does not have yet: its view shows a loading line until need(g) resolves
+const pending = (g) => !R.ready?.[g]?.done && GROUPS[g].keys.some((k) => R.has?.(k));
+function need(g) {
+  const run = R, G = GROUPS[g], ready = (run.ready ||= {});
+  if (ready[g]) return ready[g].p;
+  const st = (ready[g] = { done: false });
+  st.p = (async () => {
+    if (G.after) await need(G.after);
+    const vals = await Promise.all(G.keys.map((k) => (run.extra ? run.extra(k) : null)));
+    G.keys.forEach((k, i) => { if (vals[i] != null) run[k] = vals[i]; });
+    if (R !== run) { delete ready[g]; return; }   // another run is shown: prepared when this one is shown again
+    const t = performance.now();
+    G.prep();
+    st.done = true;
+    AG.timing.marks.push(["prep " + g, Math.round(performance.now() - t)]);
+  })();
+  return st.p;
+}
+// no gauge from the worker (its hook did not attach, or a harness drives the rollouts): rollouts running and model calls
+// in flight from the rollouts' own records, on the sample grid
+function prepRollouts() {
   const Ro = R.rollouts;
   if (!R.series.queue?.in_flight?.some((v) => v != null) && Ro?.t0?.length && R.st.length) {
     const onGrid = (iv) => {
@@ -130,15 +166,6 @@ function prep(run) {
     R.roRun = onGrid(Ro.t0.map((t, k) => [t, Ro.t1[k] ?? R.T]));
     const mc = []; for (const g of Ro.gen || []) for (let q = 0; q + 1 < (g?.length || 0); q += 2) mc.push([g[q], g[q + 1]]);
     if (mc.length) R.mcRun = onGrid(mc);
-  }
-  // requests carry no engine index when they go through one endpoint: split them evenly over the engines
-  R.noServer = R.vllms.length > 1 && R.reqs.every((r) => r[3] == null);
-  // /health probes -> "a request sent at this tick waited this long", on the sample grid
-  if (run.health_probes?.length && R.st.length) {
-    R.health = new Array(R.st.length).fill(null);
-    const first = run.health_probes[0][0];
-    for (const [t, lat] of run.health_probes) { if (lat == null) continue; let k = idxAt(t); if (R.st[k] < t) k++; for (; k < R.st.length && R.st[k] <= t + Math.max(lat, 0.5); k++) R.health[k] = Math.max(R.health[k] || 0, lat); }
-    for (let k = 0; k < R.st.length && R.st[k] < first; k++) R.health[k] = null;
   }
 }
 
@@ -240,21 +267,32 @@ function rolloutBreakdown(w0, w1) {
     score_block: sumLane("rollout", ["score_block"], w0, w1),
   };
 }
-function reqStats(w0, w1, server = null) {
-  const out = { n: 0, tok: 0, fate: [0, 0, 0, 0], fateTok: [0, 0, 0, 0], lat: [] };
+// requests done in [w0, w1]: counts, tokens, fates and latency quantiles, of all of them and of each server's, in one
+// pass (a large run has hundreds of thousands); the last window's answer is kept, the drilldown asks for it again
+let RQ = null;
+function reqStatsAll(w0, w1) {
+  if (RQ?.R === R && RQ.w0 === w0 && RQ.w1 === w1) return RQ.out;
+  const mk = () => ({ n: 0, tok: 0, fate: [0, 0, 0, 0], fateTok: [0, 0, 0, 0], lat: [] }), all = mk(), by = {};
+  const add = (o, r) => { o.n++; o.tok += r[5] || 0; o.fate[r[7]] = (o.fate[r[7]] || 0) + 1; o.fateTok[r[7]] = (o.fateTok[r[7]] || 0) + (r[5] || 0); if (r[2] != null) o.lat.push(r[2] - r[0]); };
   for (const r of R.reqs) {
     const done = r[2] ?? R.T;
     if (done < w0 || done > w1) continue;
-    if (server != null && r[3] !== server) continue;
-    out.n++; out.tok += r[5] || 0;
-    out.fate[r[7]] = (out.fate[r[7]] || 0) + 1;
-    out.fateTok[r[7]] = (out.fateTok[r[7]] || 0) + (r[5] || 0);
-    if (r[2] != null) out.lat.push(r[2] - r[0]);
+    add(all, r);
+    if (r[3] != null) add((by[r[3]] ||= mk()), r);
   }
-  out.lat.sort((a, b) => a - b);
-  const q = (p) => (out.lat.length ? out.lat[Math.min(out.lat.length - 1, Math.floor(p * out.lat.length))] : null);
-  out.p50 = q(0.5); out.p90 = q(0.9); out.p99 = q(0.99);
-  return out;
+  for (const o of [all, ...Object.values(by)]) {
+    o.lat.sort((a, b) => a - b);
+    const q = (p) => (o.lat.length ? o.lat[Math.min(o.lat.length - 1, Math.floor(p * o.lat.length))] : null);
+    o.p50 = q(0.5); o.p90 = q(0.9); o.p99 = q(0.99);
+  }
+  RQ = { R, w0, w1, out: { all, by } };
+  return RQ.out;
+}
+function reqStats(w0, w1, server = null) {
+  const s = reqStatsAll(w0, w1);
+  if (server == null) return s.all;
+  const o = s.by[server];
+  return o || { n: 0, tok: 0, fate: [0, 0, 0, 0], fateTok: [0, 0, 0, 0], lat: [], p50: null, p90: null, p99: null };
 }
 
 // Why is the trainer waiting? The seconds of each cause in [w0, w1], from R.causeSeg (the "waiting because" strip).
@@ -307,7 +345,8 @@ function esc(s) { return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&am
 // which every template escapes.
 const numOnly = (v) => (typeof v === "number" ? (isFinite(v) ? v : null) : typeof v === "boolean" ? v : Array.isArray(v) ? v.map(numOnly)
   : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, numOnly(x)])) : null);
-function numCols(T, keep = []) { if (T && typeof T === "object") for (const k in T) if (!keep.includes(k)) T[k] = numOnly(T[k]); return T; }
+// (a typed array, a column read from a .bin chunk, holds numbers only)
+function numCols(T, keep = []) { if (T && typeof T === "object") for (const k in T) if (!keep.includes(k) && !ArrayBuffer.isView(T[k])) T[k] = numOnly(T[k]); return T; }
 // the largest and smallest of a list, without spreading it into arguments (a long list throws RangeError)
 const arrMax = (a, init = -Infinity) => a.reduce((m, v) => (v > m ? v : m), init);
 const arrMin = (a, init = Infinity) => a.reduce((m, v) => (v < m ? v : m), init);

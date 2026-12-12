@@ -42,23 +42,6 @@ const AG = (() => {
   }
 
   // ---------------------------------------------------------------- zip
-  // slice-by-4: four bytes per step (a large bundle checks hundreds of MB here)
-  let CRC = null;
-  function crc32(u8) {
-    if (!CRC) {
-      CRC = [0, 1, 2, 3].map(() => new Uint32Array(256));
-      for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; CRC[0][n] = c >>> 0; }
-      for (let n = 0; n < 256; n++) for (let t = 1; t < 4; t++) CRC[t][n] = (CRC[t - 1][n] >>> 8) ^ CRC[0][CRC[t - 1][n] & 0xff];
-    }
-    const [T0, T1, T2, T3] = CRC, n4 = u8.length & ~3;
-    let c = 0xffffffff, i = 0;
-    for (; i < n4; i += 4) {
-      c ^= u8[i] | (u8[i + 1] << 8) | (u8[i + 2] << 16) | (u8[i + 3] << 24);
-      c = T3[c & 0xff] ^ T2[(c >>> 8) & 0xff] ^ T1[(c >>> 16) & 0xff] ^ T0[c >>> 24];
-    }
-    for (; i < u8.length; i++) c = T0[(c ^ u8[i]) & 0xff] ^ (c >>> 8);
-    return (c ^ 0xffffffff) >>> 0;
-  }
   async function inflateRaw(buf) {
     if (typeof DecompressionStream === "undefined") throw new Error("This browser cannot inflate zip entries (no DecompressionStream).");
     return new Response(new Blob([buf]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer();
@@ -77,7 +60,7 @@ const AG = (() => {
       if (cd.getUint32(p, true) !== 0x02014b50) throw new Error("Corrupt zip directory.");
       const n = cd.getUint16(p + 28, true), x = cd.getUint16(p + 30, true), c = cd.getUint16(p + 32, true);
       const name = dec.decode(new Uint8Array(cd.buffer, cd.byteOffset + p + 46, n));
-      entries.set(name, { name, method: cd.getUint16(p + 10, true), crc: cd.getUint32(p + 16, true), csize: cd.getUint32(p + 20, true), size: cd.getUint32(p + 24, true), local: cd.getUint32(p + 42, true), nameLen: n });
+      entries.set(name, { name, method: cd.getUint16(p + 10, true), csize: cd.getUint32(p + 20, true), size: cd.getUint32(p + 24, true), local: cd.getUint32(p + 42, true), nameLen: n });
       p += 46 + n + x + c;
     }
     return entries;
@@ -109,9 +92,8 @@ const AG = (() => {
       const off = 30 + dv.getUint16(26, true) + dv.getUint16(28, true);
       if (off + e.csize > raw.byteLength) throw new SectionError(name, "entry is cut short");
       const data = raw.slice(off, off + e.csize);
-      const buf = e.method === 0 ? data : await inflateRaw(data).catch(() => { throw new SectionError(name, "does not inflate"); });
-      if (crc32(new Uint8Array(buf)) !== e.crc) throw new SectionError(name, "checksum mismatch");
-      return buf;
+      // no CRC check here: a corrupt entry fails to inflate or to parse, and `agprof check` verifies every CRC
+      return e.method === 0 ? data : inflateRaw(data).catch(() => { throw new SectionError(name, "does not inflate"); });
     }
     async json(name) { const b = await this.entry(name); return b ? JSON.parse(new TextDecoder().decode(b)) : null; }
     // Columns sit end to end, each padded to 8 bytes; the manifest gives name and dtype, the chunk its row count.
@@ -139,34 +121,36 @@ const AG = (() => {
     const M = b.manifest, S = M.sections, problems = [];
     const safe = (what, p, fallback) => p.catch((e) => { problems.push(`${what}: ${e.message}`); console.warn("section failed", what, e); return fallback; });
     const failed = {};
-    // an extra is one member, or parts whose lists join end to end (bundlefile.split_parts)
-    const memberBytes = (ex) => (typeof ex === "string" ? [ex] : ex.parts).reduce((a, n) => a + (b.entries.get(n)?.size || 0), 0);
-    async function extra(k) {
-      const ex = M.extras[k];
+    // an extra is one member; or parts whose lists join end to end (bundlefile.split_parts); or a table whose number
+    // columns are in .bin chunks, read as typed arrays, and the rest in JSON (bundlefile.write_extra)
+    const members = (ex) => (typeof ex === "string" ? [ex] : ex.cols ? [...members(ex.json), ...ex.chunks.map((c) => c.entry)] : ex.parts);
+    const memberBytes = (ex) => members(ex).reduce((a, n) => a + (b.entries.get(n)?.size || 0), 0);
+    async function extra(ex) {
       if (typeof ex === "string") return b.json(ex);
+      if (ex.cols) {
+        const [out, tabs] = await Promise.all([extra(ex.json), Promise.all(ex.chunks.map(async (c) => b.table(await b.entry(c.entry), ex.cols, c.rows)))]);
+        for (const c of ex.cols) {
+          if (tabs.length === 1) { out[c.name] = tabs[0][c.name]; continue; }
+          const a = (out[c.name] = new TYPES[c.dtype](tabs.reduce((n, t) => n + t[c.name].length, 0)));
+          tabs.reduce((at, t) => (a.set(t[c.name], at), at + t[c.name].length), 0);
+        }
+        return out;
+      }
       const out = {};
       for (const p of await Promise.all(ex.parts.map((n) => b.json(n)))) for (const [c, v] of Object.entries(p)) out[c] = Array.isArray(v) && Array.isArray(out[c]) ? out[c].concat(v) : v;
       return out;
     }
     const flameNames = Object.keys(S.flames || {});
-    const extraNames = Object.keys(M.extras || {});
-    const [spanParts, spanAttrs, reqParts, serParts, serExtra, steps, kernels, flames, extras] = await Promise.all([
+    const [spanParts, spanAttrs, reqParts, serParts, serExtra, steps, kernels, flames] = await Promise.all([
       safe("spans", b.chunks("spans"), null), safe("span attrs", S.spans?.attrs ? b.json(S.spans.attrs) : Promise.resolve(null), null),
       safe("requests", b.chunks("requests"), null), safe("series", b.chunks("series"), null),
       safe("series", S.series?.extra ? b.json(S.series.extra) : Promise.resolve(null), null),
       safe("steps", b.json("steps.json"), []), safe("kernels", S.kernels ? b.json(S.kernels.entry) : Promise.resolve(null), null),
       Promise.all(flameNames.map((p) => safe("flame " + p, b.json(S.flames[p].entry), null))),
-      Promise.all(extraNames.map((k) => extra(k).catch((e) => {
-        // a member over ~512 MB decodes to a string longer than the browser allows: say so, the view stays visible
-        const mb = Math.round(memberBytes(M.extras[k]) / 1e6);
-        failed[k] = k === "teams" && (mb > 400 || e instanceof RangeError) ? `Teams data too large for the browser (${mb} MB): rebuild with this agprof` : `${mb} MB, ${e.message}`;
-        problems.push(`${k}: ${failed[k]}`); console.warn("extra failed", k, e); return null;
-      }))),
     ]);
     mark("entries read", t);
     const run = { meta: M.meta, steps: steps || [], kernels, flames: {}, spans: [], requests: [], series: { t: [] } };
     flameNames.forEach((p, i) => { if (flames[i]) run.flames[p] = flames[i]; });
-    extraNames.forEach((k, i) => { if (extras[i] != null) run[k] = extras[i]; });
     const lanes = M.dict.lanes, names = M.dict.names;
     for (const c of spanParts || []) {
       for (let i = 0; i < c.t0.length; i++) {
@@ -191,7 +175,21 @@ const AG = (() => {
     run.meta.capture_status = M.capture;
     run.meta.load_problems = problems;
     run.meta.failed_extras = failed;
+    run.has = (k) => !!M.extras?.[k];
     run.member = (name) => b.json(name);   // members a view loads when it needs them (the teams' detail chunks)
+    // extras are read when a view asks for one (core.js: need), once; null when the bundle has none or it failed
+    const got = new Map();
+    run.extra = (k) => {
+      if (!run.has(k)) return Promise.resolve(null);
+      if (!got.has(k)) got.set(k, extra(M.extras[k]).catch((e) => {
+        // a member over ~512 MB decodes to a string longer than the browser allows: say so, the view stays visible
+        const mb = Math.round(memberBytes(M.extras[k]) / 1e6);
+        failed[k] = k === "teams" && (mb > 400 || e instanceof RangeError) ? `Teams data too large for the browser (${mb} MB): open it with agprof view, which serves it in pieces` : `${mb} MB, ${e.message}`;
+        problems.push(`${k}: ${failed[k]}`); console.warn("extra failed", k, e); return null;
+      }));
+      return got.get(k);
+    };
+    run.health_probes = await run.extra("health_probes");   // small, and the timeline draws it
     mark("run object", t);
     return run;
   }

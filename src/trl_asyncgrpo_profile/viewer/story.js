@@ -259,6 +259,10 @@ async function showRun(file) {
   playing = false; playT = null; selNode = null; STATS = null; DRILL.tab = null; DRILL.drawn = null; BUD.zoom = null; MW.clear();
   TL.pin = null; TL.hover = null; TL.drag = null; TOOLS = TOOLS_DEFAULT(); SBV = SBV_DEFAULT();
   if (run.lanes) R = run; else prep(run);
+  // the first view's extras before the first paint (a teams run opens on Teams; a capture with no trainer on its
+  // sandboxes or tool calls), every other one in the background after it
+  await Promise.all((R.has("teams") ? ["teams"] : R.trainers.length ? [] : ["sbx"]).map(need));
+  if (seq !== LOADSEQ) return;
   R.srvOpen = false;
   R.causeSeg = buildCauseSeg();
   R.hot = {};
@@ -273,7 +277,7 @@ async function showRun(file) {
   W = [a, b]; VIEW = [a, b];
   $("#winlabel").textContent = `map shows ${fmtS(a)} → ${fmtS(b)} (${fmtS(b - a)})`;
   refresh();
-  select(R.teams || R.meta.failed_extras?.teams ? "teams" : R.trainers[0] || "rollout");   // a teams run opens on its Teams section
+  select(R.has("teams") ? "teams" : R.trainers[0] || "rollout");   // a teams run opens on its Teams section
   // no trainer (an OpenEnv server profiled on its own): the drilldown opens on its sandboxes, else on its tool calls
   if (!R.trainers.length && R.sbx && !R.teams) sbxShow("all", false);
   else if (!R.trainers.length && R.tl) { DRILL.tab = "tools"; renderDrill(); }
@@ -282,6 +286,15 @@ async function showRun(file) {
   window.__timing = { file, load_ms: Math.round(t1 - t0), render_ms: Math.round(performance.now() - t1), marks: AG.timing.marks.slice() };
   window.AGPROF_SHOWN = (window.AGPROF_SHOWN || 0) + 1;
   try { const u = new URL(location.href); u.searchParams.set("run", file); history.replaceState(null, "", u); } catch (e) {}
+  // the rest in the background, one group at a time, each drawn in as it lands (the page stays usable between them)
+  for (const g of ["teams", "tools", "sbx", "stalls"]) {
+    if (!pending(g)) continue;
+    await new Promise((r) => setTimeout(r, 0));
+    await need(g);
+    if (R !== run) return;
+    renderHeader(); refresh(); renderCapture(run.meta.capture_status, run.meta.load_problems);
+  }
+  window.AGPROF_LOADED = (window.AGPROF_LOADED || 0) + 1;
 }
 // what was not captured, and why: an interrupted run, a hook that did not attach, a section that failed to load
 function renderCapture(c, problems) {

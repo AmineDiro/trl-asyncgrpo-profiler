@@ -52,7 +52,7 @@ function prepSandbox() {
   // (see the top of this file), with `out` the time outside them
   const Ro = R.rollouts;
   // no inside records: the host's exec calls into a sandbox are its commands, seen from outside the box
-  const hostCmds = (g) => (X.calls.get(g) || []).filter((j) => R.tl.T.names[R.tl.T.name[j]].startsWith("exec"));
+  const hc = new Map(), hostCmds = (g) => hc.get(g) || hc.set(g, (X.calls.get(g) || []).filter((j) => R.tl.T.names[R.tl.T.name[j]].startsWith("exec"))).get(g);
   X.hostCmds = !C && R.tl ? hostCmds : null;
   // a phase of several sandboxes runs from the first one's start of it to the last one's end
   const extOf = (gs) => { const e = {}; for (const g of gs) for (const [p, v] of Object.entries(X.ext.get(g) || {})) { const w = (e[p] ||= [Infinity, -Infinity]); w[0] = Math.min(w[0], v[0]); w[1] = Math.max(w[1], v[1]); } return e; };
@@ -74,8 +74,8 @@ function prepSandbox() {
       let ms = 0; for (let q = 0; q < gsub.length; q++) if (gsub[q] === sub) { lg.push(gen[2 * q], gen[2 * q + 1]); ms += gen[2 * q + 1] - gen[2 * q]; }
       const l = { ...r, key: `${r.id}:${sub}`, ln, sub, name: String(Ro.names?.[k]?.[sub] ?? `agent ${sub + 1}`), g: mine[0], i: X.row.get(mine[0]), gs: mine, ext: extOf(mine), gen: lg, modelS: ms, nModel: lg.length / 2, lanes: null };
       if (X.hostCmds) { const hs = mine.flatMap(X.hostCmds); l.nCmd = hs.length; l.nFail = hs.filter((j) => sbHostFail(j)).length; }
-      phOf(l);
-      return l;
+      // an agent's phases are read only in its rollout's view: worked out then (a team run has thousands of agents)
+      return Object.defineProperty(l, "ph", { configurable: true, enumerable: true, get() { delete this.ph; phOf(this); return this.ph; } });
     });
     X.ros.push(r); X.byRo.set(r.id, r);
   }
@@ -417,16 +417,18 @@ function sbTrack(r) {
   if (!w || !(w[1] > w[0])) { X.trk.set(key, null); return null; }
   const [w0, w1] = w, cl = (t) => clamp(t, w0, w1), items = [];
   for (let q = 0; q + 1 < gen.length; q += 2) items.push({ kind: "model", n: q / 2 + 1, t0: gen[q], t1: gen[q + 1], p: tok[q] ?? null, c: tok[q + 1] ?? null, st: st[q / 2] ?? null });
-  const starts = items.map((m) => m.t0);
+  const starts = items.map((m) => m.t0), ss = starts.slice().sort((a, b) => a - b);
+  // model calls starting before t (or at it, with le): a binary search, so a team's thousands of calls stay cheap
+  const nBefore = (t, le) => { let lo = 0, hi = ss.length; while (lo < hi) { const m = (lo + hi) >> 1; if (ss[m] < t || (le && ss[m] === t)) lo = m + 1; else hi = m; } return lo; };
   const top = run != null ? (X.kids.get(run) || []).filter((c) => C.t0[c] != null).sort((a, b) => C.t0[a] - C.t0[b]) : null;
   const host = !top && X.hostCmds ? r.gs.flatMap(X.hostCmds).filter((j) => R.tl.A(j).phase === "agent") : null;
   for (const j of host || []) { const T = R.tl.T, nm = T.names[T.name[j]]; items.push({ kind: "cmd", host: true, j, name: nm === "exec ?" ? "exec (unnamed)" : nm.slice(5), t0: T.t0[j], t1: T.t1[j], t1r: T.t1[j], tail: null, noEnd: false, fail: sbHostFail(j) }); }
   for (const c of top || []) {
-    const t0 = C.t0[c], nx = arrMin(starts.filter((t) => t >= t0), Infinity), t1 = C.t1[c], hi = C.t1_hi[c];
+    const t0 = C.t0[c], nx = ss[nBefore(t0)] ?? Infinity, t1 = C.t1[c], hi = C.t1_hi[c];
     items.push({ kind: "cmd", c, name: C.name[c], t0, t1: t1 == null ? Math.min(nx, w1) : Math.max(t1, Math.min(sbEnd(c), nx)), t1r: t1, tail: t1 != null && hi != null && hi > t1 ? Math.min(hi, Math.max(t1, nx)) : null, noEnd: t1 == null, fail: sbFail(c) });
   }
   items.sort((a, b) => a.t0 - b.t0 || (a.kind === "model") - (b.kind === "model"));
-  const turnAt = (t) => starts.filter((s) => s <= t + 1e-9).length;
+  const turnAt = (t) => nBefore(t + 1e-9, true);
   for (const it of items) it.turn = it.kind === "model" ? it.n : turnAt(it.t0);
   const M = sbUnion(items.filter((x) => x.kind === "model").map((x) => [cl(x.t0), cl(x.t1)])), A = sbUnion(items.map((x) => [cl(x.t0), cl(x.t1)]));
   const first = arrMin(starts, Infinity), last = A.length ? A[A.length - 1][1] : -Infinity, own = [];

@@ -323,9 +323,12 @@ function tmStackTable(classes, a, b, title) {
   if (!K || !K.rows) return `<p class="small faint">No stacks of the rollout worker: ${esc(K?.why || "py-spy did not run")}.</p>`;
   const want = new Set((Array.isArray(classes) ? classes : [classes]).map((c) => K.threads.indexOf(c))), Rw = K.rows, stacks = {};
   let busy = 0, idle = 0;
+  const keys = new Map();   // (thread, stack) -> its folded line, built once (a long capture has hundreds of thousands of rows)
   for (let j = 0; j < Rw.t.length; j++) {
     if (!want.has(Rw.th[j]) || Rw.t[j] + 1 <= Math.floor(a) || Rw.t[j] >= Math.ceil(b)) continue;
-    const s = Rw.stack[j], key = `thread: ${K.threads[Rw.th[j]]};` + K.stacks[s].map((f) => K.frames[f]).join(";");
+    const s = Rw.stack[j], kk = Rw.th[j] * K.stacks.length + s;
+    let key = keys.get(kk);
+    if (key === undefined) keys.set(kk, (key = `thread: ${K.threads[Rw.th[j]]};` + K.stacks[s].map((f) => K.frames[f]).join(";")));
     stacks[key] = (stacks[key] || 0) + Rw.n[j];
     if (K.idle[s]) idle += Rw.n[j]; else busy += Rw.n[j];
   }

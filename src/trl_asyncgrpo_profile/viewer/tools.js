@@ -143,7 +143,8 @@ function paneTools(p) {
   const q = $("#tool-pane", p);
   ({ overview: toolOverview, flame: toolFlame, cpu: toolCpu, calls: toolCalls, rollout: toolRollout })[TOOLS.sub](q);
 }
-const quant = (v, q) => { if (!v.length) return null; const s = [...v].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.floor(q * s.length))]; };
+// numbers only: sorted as a typed array, natively, several times faster than with a comparator
+const quant = (v, q) => { if (!v.length) return null; const s = v.every((x) => typeof x === "number") ? Float64Array.from(v).sort() : [...v].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.floor(q * s.length))]; };
 const hatchCss = (c) => `repeating-linear-gradient(135deg, ${c} 0 2px, color-mix(in srgb, ${c} 25%, transparent) 2px 6px)`;
 
 function toolOverview(p) {
