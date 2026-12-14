@@ -264,8 +264,8 @@ function taskTimeHtml() {
     <div class="tbar">${seg.map(([l, v, c, hat]) => (v > 0.002 ? `<i style="flex:${v};background:${hat ? hatchCss(c) : c}" data-tip="${esc(l)}: ${pct(v, 1)} of task time"></i>` : "")).join("")}</div>
     <div class="legend" style="border:0;padding:4px 0 0">${seg.map(([l, v, c, hat]) => `<span><i style="background:${hat ? hatchCss(c) : c}"></i>${l} <b>${pct(v, 1)}</b></span>`).join("")}</div>`;
   if (TW.by_name?.length) {
-    const cols = [["generate", "Generating"], ["parked", "Parked"], ["call_wait", toolsHead().limit ? "Calls waiting for a slot" : "Calls waiting"], ["call_run", "Calls running"], ["done", "Done"], ["other", "Other"]];
-    h += `<h4 class="th">The same, per task name <span class="small">tasks are called by the name their asyncio task was given; shares of each name's own task time</span></h4><table class="ttab"><thead><tr><th>Task</th><th>Tasks</th>${cols.map(([, l]) => `<th>${l}</th>`).join("")}</tr></thead><tbody>${TW.by_name.map((r) => `<tr><td>${esc(r.name)}</td><td>${fmtN(r.tasks)}</td>${cols.map(([k]) => `<td class="mono">${pct(r[k], 1)}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
+    const cols = [["generate", "Generating"], ["parked", "Parked"], ["call_wait", toolsHead().limit ? "Calls waiting for a slot" : "Calls waiting"], ["call_run", "Calls running"], ["done", "Done"], ["other", "Other"]], [byName, byNameBar] = pgRows("tw-name", TW.by_name);
+    h += `<h4 class="th">The same, per task name <span class="small">tasks are called by the name their asyncio task was given; shares of each name's own task time</span></h4><table class="ttab"><thead><tr><th>Task</th><th>Tasks</th>${cols.map(([, l]) => `<th>${l}</th>`).join("")}</tr></thead><tbody>${byName.map((r) => `<tr><td>${esc(r.name)}</td><td>${fmtN(r.tasks)}</td>${cols.map(([k]) => `<td class="mono">${pct(r[k], 1)}</td>`).join("")}</tr>`).join("")}</tbody></table>${byNameBar}`;
   }
   if (TW.rows?.length) {
     const src = (r) => (r.src === "span" ? "tool_span(kind=\"wait\")" : "sampled once a second");
@@ -445,7 +445,7 @@ function toolRollout(p) {
     <span class="small">group ${Ro.g[k]} · ${fmtS(a)} → ${fmtS(b)} (${fmtS(b - a)}) · ${gen.length / 2} generation turn${gen.length === 2 ? "" : "s"} (${fmtS(Ro.gen_s[k])}${multi ? ` with a request in flight, ${subs.length} tasks` : ""}) · ${calls.length} tool calls (waited ${fmtS(Ro.wait_s[k])}, ran ${fmtS(Ro.run_s[k])})${tws.length ? ` · ${tws.length} task waits` : ""}</span></div>
     <canvas id="ro-gantt" style="width:100%"></canvas>
     <div class="legend" style="border:0;padding:4px 0"><span><i style="background:${cssv("--c-gen")}"></i>generating</span><span><i style="background:${hatchCss(cssv("--c-wait"))}"></i>hatched: call ${R.tl.waitWord}</span><span><i style="background:${cssv("--c-score")}"></i>solid: call running</span>${tws.length ? `<span><i style="background:${hatchCss(cssv("--c-other"))}"></i>task parked, waiting for something that is not a call</span>` : ""}${multi ? used.map((n) => `<span><i style="background:${toolColor(n)}"></i>${esc(T.names[n])}</span>`).join("") : ""}</div>
-    <table class="ttab"><thead><tr><th>At</th><th>What</th><th>Waited</th><th>Took</th><th>Detail</th></tr></thead><tbody id="ro-list"></tbody></table>`;
+    <table class="ttab"><thead><tr><th>At</th><th>What</th><th>Waited</th><th>Took</th><th>Detail</th></tr></thead><tbody id="ro-list"></tbody></table><div id="ro-pg"></div>`;
   const c = $("#ro-gantt", p), RH = 24, [ctx, w] = setupCanvas(c, lanes.length * RH + 20), L = 170;
   const X = (t) => L + ((t - a) / Math.max(1e-9, b - a)) * (w - L - 6);
   ctx.font = `11.5px ${cssv("--font-mono")}`; ctx.textBaseline = "middle";
@@ -469,7 +469,8 @@ function toolRollout(p) {
   for (let j = 0; j < gen.length; j += 2) ev.push([gen[j], `<tr><td class="mono">${fmtS(gen[j])}</td><td>${SW(cssv("--c-gen"))}generation turn ${j / 2 + 1}${multi ? ` · ${esc(R.tl.taskLabel(Ro.id[k], gsub[j / 2]))}` : ""}</td><td>–</td><td class="mono">${fmtS(gen[j + 1] - gen[j])}</td><td></td></tr>`]);
   for (const i of allCalls) { const at = A(i); ev.push([T.tq[i], `<tr><td class="mono">${fmtS(T.tq[i])}</td><td>${SW(toolColor(T.name[i]))}${esc(T.names[T.name[i]])}${multi && subOf(i) >= 0 ? ` · ${esc(R.tl.taskLabel(Ro.id[k], subOf(i)))}` : ""}</td><td class="mono">${fmtS(T.t0[i] - T.tq[i])}</td><td class="mono">${fmtS(T.t1[i] - T.t0[i])}</td><td class="q mono" title="${esc(String(at.q ?? at.fp ?? ""))}">${at.db ? esc(String(at.db)) + " · " : ""}${esc(R.tl.outcome(i))}${at.rows != null ? ` · ${fmtI(at.rows)} rows` : ""}${at.fp ? " · " + esc(String(at.fp)) : ""}${otherAttrs(at) ? " · " + esc(otherAttrs(at)) : ""}</td></tr>`]); }
   for (const i of tws) ev.push([TW.t0[i], `<tr><td class="mono">${fmtS(TW.t0[i])}</td><td>${SW(cssv("--c-other"))}parked at ${esc(TW.sites[TW.site[i]])}${multi ? ` · ${esc(R.tl.taskLabel(Ro.id[k], TW.sub[i]))}` : ""}</td><td class="mono">${fmtS(TW.t1[i] - TW.t0[i])}</td><td>–</td><td class="q mono">${TW.src[i] ? "sampled" : "span"}${TW.attr[i] ? " · " + esc(otherAttrs(TW.attrs[TW.attr[i] - 1] || {})) : ""}</td></tr>`]);
-  $("#ro-list", p).innerHTML = ev.sort((x, y) => x[0] - y[0]).map((x) => x[1]).join("");
+  const [evRows, evBar] = pgRows("ro-list", ev.sort((x, y) => x[0] - y[0]), Ro.id[k]);
+  $("#ro-list", p).innerHTML = evRows.map((x) => x[1]).join(""); $("#ro-pg", p).innerHTML = evBar;
   wirePick();
   $("#ro-show", p).onclick = () => { TOOLS.pin = { tq: a, t0: a, t1: b }; const pad = Math.max(2, (b - a) * 0.3); setView(a - pad, b + pad, true); };
 }

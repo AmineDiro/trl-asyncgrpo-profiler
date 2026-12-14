@@ -69,6 +69,21 @@ const FATES = [
   { k: "unfinished", c: "--c-idle" },
 ];
 
+// ---------------------------------------------------------------- paged tables
+// A drilldown table shows one page of its rows: pgRows(key, all, sig) gives [this page's rows, the bar to put under the
+// table] (no bar when one page holds them all); the bar's buttons move the page and draw the drilldown again. The page
+// is kept per key until `sig` (what sorted or picked `all`: a sort order, a team, a rollout) changes.
+const PG_PER = 25;
+let PG = {};
+function pgRows(key, all, sig = "") {
+  const g = PG[key]?.sig === sig ? PG[key] : (PG[key] = { p: 0, sig }), pages = Math.max(1, Math.ceil(all.length / PG_PER));
+  g.p = clamp(g.p, 0, pages - 1);
+  const a = g.p * PG_PER, rows = all.slice(a, a + PG_PER);
+  const b = (d, l, on) => `<button class="pg-b" data-k="${key}" data-p="${g.p + d}"${on ? "" : " disabled"}>${l}</button>`;
+  return [rows, pages < 2 ? "" : `<div class="pg-bar">${b(-1, "‹ previous", g.p > 0)}<span class="small">rows <b>${a + 1}–${a + rows.length}</b> of ${all.length}</span>${b(1, "next ›", g.p < pages - 1)}</div>`];
+}
+document.addEventListener("click", (e) => { const b = e.target.closest?.(".pg-b"); if (b && PG[b.dataset.k]) { PG[b.dataset.k].p = +b.dataset.p; renderDrill(true); } });
+
 // ---------------------------------------------------------------- state
 let R = null;
 let W = [0, 1];

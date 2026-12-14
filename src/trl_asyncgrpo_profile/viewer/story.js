@@ -258,7 +258,7 @@ async function showRun(file) {
   if (seq !== LOADSEQ) return;   // another run was clicked meanwhile
   const t1 = performance.now();
   playing = false; playT = null; selNode = null; STATS = null; DRILL.tab = null; DRILL.drawn = null; BUD.zoom = null; MW.clear();
-  TL.pin = null; TL.hover = null; TL.drag = null; TOOLS = TOOLS_DEFAULT(); SBV = SBV_DEFAULT();
+  TL.pin = null; TL.hover = null; TL.drag = null; TOOLS = TOOLS_DEFAULT(); SBV = SBV_DEFAULT(); PG = {};
   if (run.lanes) R = run; else prep(run);
   // the first view's extras before the first paint (a teams run opens on Teams; a capture with no trainer on its
   // sandboxes or tool calls); every other one when a view needs it (waitPane), not before: over a slow link (a

@@ -331,11 +331,11 @@ function sbxDetails() {
         const m = (k) => ids.reduce((s, i) => s + val(k, i), 0) / ids.length;
         return `<tr><td class="nowrap">${lb}</td><td class="n">${ids.length}</td><td class="n">${ids.filter((i) => S.cold[i]).length}</td><td class="n">${fmtS(ids.reduce((s, i) => s + S.ready_s[i], 0) / ids.length)}</td>${used.map(([k]) => `<td class="n">${fmtS(m(k))}</td>`).join("")}</tr>`;
       }).join("")}</tbody></table></div>`;
-    const imgs = [...new Set(S.image.filter((x) => x != null))];
-    if (imgs.length) h += `<div class="sbx-scroll"><table class="ttab" style="margin-top:6px"><thead><tr><th>Image (hash)</th><th class="n">Starts</th><th class="n">Cold</th><th class="n">Ready p50</th><th class="n">Ready p90</th><th class="n">Failed</th></tr></thead><tbody>${imgs.map((im) => {
+    const imgs = [...new Set(S.image.filter((x) => x != null))], [imgRows, imgBar] = pgRows("sb-img", imgs);
+    if (imgs.length) h += `<div class="sbx-scroll"><table class="ttab" style="margin-top:6px"><thead><tr><th>Image (hash)</th><th class="n">Starts</th><th class="n">Cold</th><th class="n">Ready p50</th><th class="n">Ready p90</th><th class="n">Failed</th></tr></thead><tbody>${imgRows.map((im) => {
       const ids = S.sb.map((_, i) => i).filter((i) => S.image[i] === im), rv = ids.map((i) => S.ready_s[i]).filter((x) => x != null), bad = ids.filter((i) => S.ok[i] === false).length;
       return `<tr><td class="mono">${esc(im)}</td><td class="n">${ids.length}</td><td class="n">${ids.filter((i) => S.cold[i]).length}</td><td class="n">${fmtS(quant(rv, 0.5))}</td><td class="n">${fmtS(quant(rv, 0.9))}</td><td class="n">${bad ? `<b class="fl">${bad}</b>` : 0}</td></tr>`;
-    }).join("")}</tbody></table></div>`;
+    }).join("")}</tbody></table></div>${imgBar}`;
   }
   // programs: self time = wall minus the wall of the commands it started, so a bash that waits on its sleep is not counted twice
   const C = X.C;
@@ -352,21 +352,21 @@ function sbxDetails() {
         if (C.u[i] != null || C.s[i] != null) { b.cpu += (C.u[i] || 0) + (C.s[i] || 0); b.cw += w; }
       }
     }
-    const rows = [...by.entries()].sort((x, y) => y[1].self - x[1].self);
-    h += `<h4 class="th">Programs <span class="small">every command the agent ran, by program, ${fmtI(C.sb.length)} commands. Self time leaves out the commands a command started. CPU = on-CPU time over wall time.</span></h4><div class="sbx-scroll"><table class="ttab"><thead><tr><th>Program</th><th class="n">Calls</th><th class="n">Exit ≠ 0</th><th class="n">Wall p50</th><th class="n">Wall p90</th><th class="n">Longest</th><th class="n">Self time</th><th class="n">CPU</th></tr></thead><tbody>${rows.slice(0, 20).map(([nm, b]) =>
-      `<tr><td class="mono">${esc(nm)}</td><td class="n">${fmtI(b.n)}</td><td class="n">${b.fail ? `<b class="fl">${b.fail}</b>` : b.rc ? 0 : "–"}</td><td class="n">${fmtS(quant(b.wall, 0.5))}</td><td class="n">${fmtS(quant(b.wall, 0.9))}</td><td class="n">${b.wall.length ? fmtS(arrMax(b.wall)) : "–"}</td><td class="n">${fmtS(b.self)}</td><td class="n">${b.cw > 0 ? pct(b.cpu / b.cw) : "–"}</td></tr>`).join("")}</tbody></table></div>${rows.length > 20 ? `<p class="small">${rows.length - 20} more programs not shown.</p>` : ""}`;
+    const [rows, bar] = pgRows("sb-prog", [...by.entries()].sort((x, y) => y[1].self - x[1].self));
+    h += `<h4 class="th">Programs <span class="small">every command the agent ran, by program, ${fmtI(C.sb.length)} commands. Self time leaves out the commands a command started. CPU = on-CPU time over wall time.</span></h4><div class="sbx-scroll"><table class="ttab"><thead><tr><th>Program</th><th class="n">Calls</th><th class="n">Exit ≠ 0</th><th class="n">Wall p50</th><th class="n">Wall p90</th><th class="n">Longest</th><th class="n">Self time</th><th class="n">CPU</th></tr></thead><tbody>${rows.map(([nm, b]) =>
+      `<tr><td class="mono">${esc(nm)}</td><td class="n">${fmtI(b.n)}</td><td class="n">${b.fail ? `<b class="fl">${b.fail}</b>` : b.rc ? 0 : "–"}</td><td class="n">${fmtS(quant(b.wall, 0.5))}</td><td class="n">${fmtS(quant(b.wall, 0.9))}</td><td class="n">${b.wall.length ? fmtS(arrMax(b.wall)) : "–"}</td><td class="n">${fmtS(b.self)}</td><td class="n">${b.cw > 0 ? pct(b.cpu / b.cw) : "–"}</td></tr>`).join("")}</tbody></table></div>${bar}`;
   }
   // host calls into the sandboxes, by name
   if (R.tl) {
     const { T, A } = R.tl, by = new Map();
     for (const js of X.calls.values()) for (const j of js) { const nm = T.names[T.name[j]]; if (!by.has(nm)) by.set(nm, { w: [], q: [], fail: 0 }); const b = by.get(nm); b.w.push(T.t1[j] - T.t0[j]); b.q.push(T.t0[j] - T.tq[j]); if (!T.ok[j] || (A(j).rc ?? 0) !== 0) b.fail++; }
-    const rows = [...by.entries()].sort((x, y) => y[1].w.reduce((a, v) => a + v, 0) - x[1].w.reduce((a, v) => a + v, 0));
+    const [rows, bar] = pgRows("sb-host", [...by.entries()].sort((x, y) => y[1].w.reduce((a, v) => a + v, 0) - x[1].w.reduce((a, v) => a + v, 0)));
     h += `<h4 class="th">Host calls into the sandboxes <span class="small">the host's calls (start, exec, upload, stop), from the OpenEnv server or the harness, by name</span></h4><div class="sbx-scroll"><table class="ttab"><thead><tr><th>Call</th><th class="n">Calls</th><th class="n">Failed</th><th class="n">p50</th><th class="n">p90</th><th class="n">Longest</th><th class="n">Waited, longest</th></tr></thead><tbody>${rows.map(([nm, b]) =>
-      `<tr><td class="mono">${esc(nm === "exec ?" ? "exec (unnamed)" : nm)}</td><td class="n">${fmtI(b.w.length)}</td><td class="n">${b.fail ? `<b class="fl">${b.fail}</b>` : 0}</td><td class="n">${fmtS(quant(b.w, 0.5))}</td><td class="n">${fmtS(quant(b.w, 0.9))}</td><td class="n">${fmtS(arrMax(b.w))}</td><td class="n">${fmtS(arrMax(b.q))}</td></tr>`).join("")}</tbody></table></div>`;
+      `<tr><td class="mono">${esc(nm === "exec ?" ? "exec (unnamed)" : nm)}</td><td class="n">${fmtI(b.w.length)}</td><td class="n">${b.fail ? `<b class="fl">${b.fail}</b>` : 0}</td><td class="n">${fmtS(quant(b.w, 0.5))}</td><td class="n">${fmtS(quant(b.w, 0.9))}</td><td class="n">${fmtS(arrMax(b.w))}</td><td class="n">${fmtS(arrMax(b.q))}</td></tr>`).join("")}</tbody></table></div>${bar}`;
   }
-  const alive = S.sb.map((_, i) => i).filter((i) => S.alive_at_end[i]);
-  if (alive.length) h += `<h4 class="th">Left running <span class="small">no stop recorded when the capture ended (still running, or the OpenEnv server died with them)</span></h4><div class="sbx-scroll"><table class="ttab"><thead><tr><th>Sandbox</th><th>Rollout</th><th>Backend</th><th class="n">Asked at</th><th class="n">Age at the end</th><th class="n">Last inside record</th><th>Level</th></tr></thead><tbody>${alive.map((i) =>
-    `<tr><td>${S.sb[i]}</td><td>${S.ro[i] >= 0 && R.sbx.byRo.has(S.ro[i]) ? `<a href="#" data-ro="${S.ro[i]}">${S.ro[i]}</a>` : "–"}</td><td>${esc(S.backend[i] || "?")}</td><td class="n">${fmtS(S.t_ask[i])}</td><td class="n">${fmtS(R.T - (S.t_ask[i] ?? R.T))}</td><td class="n">${S.t_last_pull[i] != null ? fmtS(S.t_last_pull[i]) : "–"}</td><td class="small">${esc(S.level[i])}${S.why[i] ? ": " + esc(S.why[i]) : ""}</td></tr>`).join("")}</tbody></table></div>`;
+  const alive = S.sb.map((_, i) => i).filter((i) => S.alive_at_end[i]), [aliveRows, aliveBar] = pgRows("sb-alive", alive);
+  if (alive.length) h += `<h4 class="th">Left running <span class="small">no stop recorded when the capture ended (still running, or the OpenEnv server died with them)</span></h4><div class="sbx-scroll"><table class="ttab"><thead><tr><th>Sandbox</th><th>Rollout</th><th>Backend</th><th class="n">Asked at</th><th class="n">Age at the end</th><th class="n">Last inside record</th><th>Level</th></tr></thead><tbody>${aliveRows.map((i) =>
+    `<tr><td>${S.sb[i]}</td><td>${S.ro[i] >= 0 && R.sbx.byRo.has(S.ro[i]) ? `<a href="#" data-ro="${S.ro[i]}">${S.ro[i]}</a>` : "–"}</td><td>${esc(S.backend[i] || "?")}</td><td class="n">${fmtS(S.t_ask[i])}</td><td class="n">${fmtS(R.T - (S.t_ask[i] ?? R.T))}</td><td class="n">${S.t_last_pull[i] != null ? fmtS(S.t_last_pull[i]) : "–"}</td><td class="small">${esc(S.level[i])}${S.why[i] ? ": " + esc(S.why[i]) : ""}</td></tr>`).join("")}</tbody></table></div>${aliveBar}`;
   return h;
 }
 function countBy(arr) { const o = {}; for (const x of arr) o[x] = (o[x] || 0) + 1; return o; }
@@ -1370,9 +1370,10 @@ function paneSrvTable(p) {
   const fmt = { i: (s) => `<b>OpenEnv server ${s.i}</b> <span class="small mono">${s.host != null ? `host ${s.host} · pid ${fmtI(s.pid)}` : esc(s.name)}</span>`,
     cap: (s) => (s.caps.envs != null ? fmtI(s.caps.envs) : "–") + (s.caps.starts != null ? ` <span class="faint">${fmtI(s.caps.starts)} starts</span>` : ""), trials: (s) => fmtI(s.trials), sandboxes: (s) => fmtI(s.sandboxes), model_calls: (s) => (s.model_calls ? fmtI(s.model_calls) : "–"),
     busy: (s) => (s.stacks?.busy != null ? pct(s.stacks.busy) : "–"), cpu_share: (s) => pct(s.cpu_share), lag_s: (s) => `${fmtS(s.lag_s)} <span class="faint">${pct(s.lag_s / Math.max(1e-9, s.span_s))}</span>`, lag_max_s: (s) => fmtS(s.lag_max_s ?? 0), lag_n: (s) => fmtI(s.lag_n) };
+  const [srvRows, srvBar] = pgRows("srv", srvList(), SRVV.sort + SRVV.desc);
   const th = ([k, l]) => `<th class="${k === "i" ? "" : "n"}" aria-sort="${SRVV.sort === k ? (SRVV.desc ? "descending" : "ascending") : "none"}"><button class="srv-sort" data-s="${k}">${l}${SRVV.sort === k ? (SRVV.desc ? " ↓" : " ↑") : ""}</button></th>`;
   p.innerHTML = `<p class="small">One row per OpenEnv server under <code>agprof exec --out</code>: its host (numbered in this capture) and pid, its MAX_CONCURRENT_ENVS (and start slots when set), the sessions (trials) and sandboxes it ran, the model calls through its capture proxy, its event loop's busy share in its own py-spy samples, the CPU of its loop thread, and its loop's stalls (a 100 ms heartbeat woken 50 ms or more late). Click a header to sort, a row to open the server.</p>
-  <table class="ttab srv-tab"><thead><tr>${SRV_COLS.map(th).join("")}</tr></thead><tbody>${srvList().map((s) => `<tr data-srv="${s.i}" tabindex="0">${SRV_COLS.map(([k]) => `<td class="${k === "i" ? "" : "n"}">${fmt[k](s)}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
+  <table class="ttab srv-tab"><thead><tr>${SRV_COLS.map(th).join("")}</tr></thead><tbody>${srvRows.map((s) => `<tr data-srv="${s.i}" tabindex="0">${SRV_COLS.map(([k]) => `<td class="${k === "i" ? "" : "n"}">${fmt[k](s)}</td>`).join("")}</tr>`).join("")}</tbody></table>${srvBar}`;
   $$(".srv-sort", p).forEach((b) => (b.onclick = () => { if (SRVV.sort === b.dataset.s) SRVV.desc = !SRVV.desc; else { SRVV.sort = b.dataset.s; SRVV.desc = b.dataset.s !== "i"; } paneSrvTable(p); }));
   $$("tr[data-srv]", p).forEach((tr) => { tr.onclick = () => srvOpen(+tr.dataset.srv); tr.onkeydown = (e) => { if (e.key === "Enter") srvOpen(+tr.dataset.srv); }; });
 }

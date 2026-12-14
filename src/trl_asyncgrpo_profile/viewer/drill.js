@@ -315,9 +315,9 @@ function kernelTables(box, K) {
   const bar = (o, mx) => `<div class="kstack" style="width:${(100 * sum(o)) / mx}%">${KPH.map(([k, , c]) => o[k] ? `<span style="flex:${o[k]};background:var(${c})"></span>` : "").join("")}${o.other ? `<span style="flex:${o.other};background:var(--c-other)"></span>` : ""}</div>`;
   const cell = (v, c) => `<td class="n">${v ? `<i class="kdot" style="background:var(${c})"></i>${fmtS(v / 1000)}` : "–"}</td>`;
   const table = (title, note, rows, first, click) => {
-    const mx = arrMax(rows.map(([, o]) => sum(o)), 1e-9);
+    const mx = arrMax(rows.map(([, o]) => sum(o)), 1e-9), [shown, pgBar] = pgRows("km-" + first, rows);
     return `<h4 style="margin:14px 0 0;font-size:14px">${title}</h4><div class="small">${note}</div><table class="klt"><tr><th>${first}</th><th class="n">forward</th><th class="n">recompute</th><th class="n">gradients</th><th class="n">total</th><th class="n">share</th><th style="width:34%"></th></tr>` +
-      rows.map(([k, o, id]) => `<tr ${tip(String(k), o)} ${click && id != null ? `data-layer="${id}" class="clk${KM.layer === id ? " on" : ""}"` : ""}><td class="mono">${esc(String(k))}</td>${cell(o.forward, "--c-fwd")}${cell(o.recompute, "--c-collate")}${cell(o.backward, "--c-bwd")}<td class="n"><b>${fmtS(sum(o) / 1000)}</b></td><td class="n">${pct(sum(o) / total, 1)}</td><td>${bar(o, mx)}</td></tr>`).join("") + `</table>`;
+      shown.map(([k, o, id]) => `<tr ${tip(String(k), o)} ${click && id != null ? `data-layer="${id}" class="clk${KM.layer === id ? " on" : ""}"` : ""}><td class="mono">${esc(String(k))}</td>${cell(o.forward, "--c-fwd")}${cell(o.recompute, "--c-collate")}${cell(o.backward, "--c-bwd")}<td class="n"><b>${fmtS(sum(o) / 1000)}</b></td><td class="n">${pct(sum(o) / total, 1)}</td><td>${bar(o, mx)}</td></tr>`).join("") + `</table>${pgBar}`;
   };
   const legend = `<div class="bl" style="margin-top:6px;display:flex;gap:16px;flex-wrap:wrap">${KPH.map(([, l, c]) => `<span><i style="display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;background:var(${c})"></i>${l}</span>`).join("")}</div>`;
   const lrows = [...layers.entries()].sort((a, b) => a[0] - b[0]).map(([k, o]) => ["layer " + k, o, k]);
