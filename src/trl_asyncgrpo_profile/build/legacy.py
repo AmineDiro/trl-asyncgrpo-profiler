@@ -948,12 +948,15 @@ def build_run(RAW, NAME, warmup_steps=5):
     meta["tool_frames"] = tool_frames
 
     teams = None
-    try:  # teams of agents on a shared board (the async_grpo_teams example, capture/teams.py)
+    try:  # teams of agents on a shared board (capture/teams.py) or pi-swarm subagent teams (capture/subagents.py)
+        from .subagents import build_swarm_teams
         from .teams import build_teams
 
         teams = build_teams(RAW, rollout, done, T0, END, ts, series.get("proc"))
+        if teams is None:
+            teams = build_swarm_teams(sbx, rollout, T0, END)
         un = teams["summary"]["unattributed"] if teams else None
-        if un is not None and un > 0.2:  # model calls, renders or execs not joined to their agent
+        if un is not None and un > 0.2 and (teams.get("mode") != "swarm"):  # model calls, renders or execs not joined to their agent
             problems["teams"] = f"{100 * un:.0f}% of the agents' time outside barrier waits is unattributed (capture gap)"
     except Exception as e:  # noqa: BLE001
         problems["teams"] = repr(e)

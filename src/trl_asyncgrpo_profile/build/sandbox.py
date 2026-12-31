@@ -149,6 +149,7 @@ class Model:
         self.trials = {}  # trial hash -> trial record (+ "file")
         self.tevs = collections.defaultdict(list)  # trial hash -> [(t, ev)]
         self.exts, self.preqs, self.caps, self.status = [], [], {}, {}
+        self.tkeys, self.tswarms, self.key_role = [], {}, {}
         self.stacks_every = None  # AGPROF_SANDBOX_STACKS: N samples one agent sandbox in N, 0 off; None in older captures
         self.tools = []  # (file index, record): every tool record of ext files, and sandbox ones of the rollout child
         self.limits = []
@@ -179,6 +180,10 @@ class Model:
                     self.exts.append(r)
                 elif k == "preq":
                     self.preqs.append(r)
+                elif k == "tkey" and r.get("trial") and r.get("cap"):
+                    self.tkeys.append(r)
+                elif k == "tswarm" and r.get("trial"):
+                    self.tswarms[r["trial"]] = r
                 elif k == "sbsrv":
                     caps_of[name] = r.get("caps") or {}
                     self.stacks_every = r.get("stacks_every", self.stacks_every)
@@ -226,6 +231,9 @@ class Model:
             elif isinstance(r.get("ro"), str):
                 self.trial_rows[r["ro"]].append(r)
         self.keys = {k: th for th, tr in self.trials.items() for k in tr.get("keys") or []}
+        for tk in self.tkeys:
+            self.keys[tk["cap"]] = tk["trial"]
+            self.key_role[tk["cap"]] = tk.get("role") or "worker"
         self.calls = collections.defaultdict(list)  # trial hash -> its model calls
         self.orphan_calls = []
         for p in self.preqs:
@@ -1133,7 +1141,8 @@ def build_sandbox(raw, rollout, req_done, T0, END, ts):
 
     return {"rollout": out_rollout, "req_done": req_done, "sandboxes": sandboxes, "series": series, "summary": summ,
             "annotate": annotate, "sbcmds": sbcmds, "sbprocs": sbprocs, "sbstacks": sbstacks, "envsrv": envsrv,
-            "flames": srv_flames, "flame_status": srv_status}  # fmt: skip
+            "flames": srv_flames, "flame_status": srv_status,
+            "swarm_ctx": {"model": m, "trial_ro": trial_ro, "ins": ins} if m.tswarms else None}  # fmt: skip
 
 
 # --------------------------------------------------------------------------------------------- text timeline

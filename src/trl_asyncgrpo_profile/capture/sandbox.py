@@ -66,7 +66,7 @@ import sys
 import threading
 import time
 
-from . import auto, sandbox_parse, sandbox_stacks
+from . import auto, sandbox_parse, sandbox_stacks, subagents
 from . import teams
 from . import tools as T
 from .compat import MODEL_ROUTES, SANDBOX_ENV_METHODS, SANDBOX_MODULES, SANDBOX_READS, resolves
@@ -797,6 +797,15 @@ def _patch_factory(mod):
     _replace(cls, "create_environment_from_config", classmethod(create_environment_from_config))
 
 
+def _collect_swarm(th, agent_dir, rewards):
+    """Parse a finished trial's downloaded pi/subagent logs off the event loop and write one `tswarm` record."""
+    data = subagents.collect_trial(agent_dir)
+    if data is not None:
+        if rewards:
+            data["rewards"] = rewards
+        _rec("tswarm", trial=th, **data)
+
+
 async def _on_event(th, ev, trial, event):
     st = _STATE
     if st is None:
@@ -820,9 +829,24 @@ async def _on_event(th, ev, trial, event):
                 box.phase = phase
         if ev == "agent-start":
             agent_phase.set(True)
+            # SwarmPi creates its worker capture session during setup(), after Trial.run recorded trial.keys:
+            # register its session hash so worker model calls through the proxy join this trial.
+            ws = getattr(getattr(trial, "agent", None), "_worker_session", None)
+            sid = getattr(ws, "session_id", None)
+            if sid:
+                _rec("tkey", trial=th, cap=h8(sid), role="worker")
         elif ev == "agent-end":
             agent_phase.set(False)
         if ev in ("end", "cancel"):
+            tr_info = st.trials.get(th) or {}
+            if not tr_info.get("swarm_done"):
+                tr_info["swarm_done"] = True
+                agent_dir = getattr(getattr(trial, "paths", None), "agent_dir", None)
+                if agent_dir is not None and os.path.isdir(str(agent_dir)):
+                    vr = getattr(getattr(trial, "result", None), "verifier_result", None)
+                    raw_r = getattr(vr, "rewards", None) if vr is not None else None
+                    rewards = {k: float(v) for k, v in raw_r.items() if isinstance(v, (int, float))} if isinstance(raw_r, dict) else None
+                    await sandbox_stacks.off_loop(_collect_swarm, th, str(agent_dir), rewards)
             with st.lock:
                 st.boxes.pop(th, None)
                 st.trials.pop(th, None)

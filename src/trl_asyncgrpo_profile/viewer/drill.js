@@ -168,7 +168,11 @@ function renderDrill(force) {
     title = "Sandboxes"; desc = "One sandbox per rollout, started by the OpenEnv server: each rollout's phases (start, agent install, agent run, verifier, stop), the commands the agent ran inside, the processes, and CPU stacks of the Python processes in sampled sandboxes.";
     if (R.sbx) sbxTabsFor(T); else T("all", "All rollouts", waitPane("sbx"));
   } else if (id === "teams" && (R.teams || R.meta.failed_extras?.teams || pending("teams"))) {
-    title = "Teams"; desc = "Teams of agents on a shared board (the async_grpo_teams example): each agent's time by state (model calls, tokenize, bash, board, podman exec, waiting for teammates), the round barriers and who held them, the board's own costs, CPU per process, thread and box, and the rollout worker's stacks.";
+    const isSwarm = R.teams?.mode === "swarm";
+    title = isSwarm ? "Swarm teams" : "Teams";
+    desc = isSwarm
+      ? "Orchestrator and subagent workers (pi-subagents): each actor's timeline (model calls, bash, file tools, subagent orchestration, waiting on children), parallel waves and straggler tails, orchestrator vs worker vLLM contention, and tool breakdowns."
+      : "Teams of agents on a shared board (the async_grpo_teams example): each agent's time by state (model calls, tokenize, bash, board, podman exec, waiting for teammates), the round barriers and who held them, the board's own costs, CPU per process, thread and box, and the rollout worker's stacks.";
     if (R.teams) tmTabsFor(T);
     else if (pending("teams")) T("all", "All teams", waitPane("teams"));
     else T("all", "All teams", (p) => (p.innerHTML = `<p class="fl">${esc(R.meta.failed_extras.teams)}</p>`));
