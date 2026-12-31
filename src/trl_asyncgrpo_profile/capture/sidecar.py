@@ -16,6 +16,7 @@ the rollout child's session worker processes (`rollout_w<k>`), from the moment `
 """
 
 import argparse
+import ctypes
 import json
 import os
 import re
@@ -26,6 +27,7 @@ import subprocess
 import threading
 import time
 import traceback
+import types
 import urllib.parse
 import urllib.request
 
@@ -44,9 +46,195 @@ def _on_term(*_):
 
 
 # ----------------------------------------------------------------------------------------------------------------- NVML
+class _CtypesNVMLError(Exception):
+    pass
+
+
+class _NvmlPciInfo(ctypes.Structure):
+    _fields_ = [
+        ("busIdLegacy", ctypes.c_char * 16),
+        ("domain", ctypes.c_uint),
+        ("bus", ctypes.c_uint),
+        ("device", ctypes.c_uint),
+        ("pciDeviceId", ctypes.c_uint),
+        ("pciSubSystemId", ctypes.c_uint),
+        ("busId", ctypes.c_char * 32),
+    ]
+
+
+class _NvmlUtilization(ctypes.Structure):
+    _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+
+
+class _NvmlMemory(ctypes.Structure):
+    _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
+
+
+class _NvmlProcessInfoV2(ctypes.Structure):
+    _fields_ = [
+        ("pid", ctypes.c_uint),
+        ("usedGpuMemory", ctypes.c_ulonglong),
+        ("gpuInstanceId", ctypes.c_uint),
+        ("computeInstanceId", ctypes.c_uint),
+    ]
+
+
+class _NvmlProcessInfoV1(ctypes.Structure):
+    _fields_ = [("pid", ctypes.c_uint), ("usedGpuMemory", ctypes.c_ulonglong)]
+
+
+class _NvmlValue(ctypes.Union):
+    _fields_ = [
+        ("dVal", ctypes.c_double),
+        ("siVal", ctypes.c_int),
+        ("uiVal", ctypes.c_uint),
+        ("ulVal", ctypes.c_ulong),
+        ("ullVal", ctypes.c_ulonglong),
+        ("sllVal", ctypes.c_longlong),
+        ("usVal", ctypes.c_ushort),
+    ]
+
+
+class _NvmlFieldValue(ctypes.Structure):
+    _fields_ = [
+        ("fieldId", ctypes.c_uint),
+        ("scopeId", ctypes.c_uint),
+        ("timestamp", ctypes.c_longlong),
+        ("latencyUsec", ctypes.c_longlong),
+        ("valueType", ctypes.c_int),
+        ("nvmlReturn", ctypes.c_int),
+        ("value", _NvmlValue),
+    ]
+
+
+class _CtypesNVML:
+    """Stdlib ctypes fallback for pynvml using libnvidia-ml.so.1 so GPU telemetry works even when pynvml is absent."""
+
+    NVMLError = _CtypesNVMLError
+    NVML_CLOCK_SM = 1
+    NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_TX = 138
+    NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_RX = 139
+    NVML_FI_DEV_PCIE_COUNT_TX_BYTES = 197
+    NVML_FI_DEV_PCIE_COUNT_RX_BYTES = 198
+    NVML_FI_DEV_NVLINK_COUNT_XMIT_BYTES = 202
+    NVML_FI_DEV_NVLINK_COUNT_RCV_BYTES = 204
+    _NVML_ERROR_INSUFFICIENT_SIZE = 7
+
+    def __init__(self):
+        self._lib = ctypes.CDLL("libnvidia-ml.so.1")
+        self._errstr = getattr(self._lib, "nvmlErrorString", None)
+        if self._errstr is not None:
+            self._errstr.argtypes = [ctypes.c_int]
+            self._errstr.restype = ctypes.c_char_p
+
+    def _fn(self, *names):
+        for n in names:
+            fn = getattr(self._lib, n, None)
+            if fn is not None:
+                return fn
+        raise _CtypesNVMLError(f"missing NVML symbol: {names}")
+
+    def _check(self, rc):
+        if rc != 0:
+            msg = self._errstr(rc).decode("utf-8", "replace") if self._errstr is not None else f"rc={rc}"
+            raise _CtypesNVMLError(msg)
+
+    def nvmlInit(self):
+        self._check(self._fn("nvmlInit_v2", "nvmlInit")())
+
+    def nvmlDeviceGetCount(self):
+        n = ctypes.c_uint()
+        self._check(self._fn("nvmlDeviceGetCount_v2", "nvmlDeviceGetCount")(ctypes.byref(n)))
+        return n.value
+
+    def nvmlDeviceGetHandleByIndex(self, idx):
+        h = ctypes.c_void_p()
+        self._check(self._fn("nvmlDeviceGetHandleByIndex_v2", "nvmlDeviceGetHandleByIndex")(ctypes.c_uint(idx), ctypes.byref(h)))
+        return h
+
+    def nvmlDeviceGetName(self, h):
+        buf = ctypes.create_string_buffer(96)
+        self._check(self._fn("nvmlDeviceGetName")(h, buf, ctypes.c_uint(len(buf))))
+        return buf.value.decode("utf-8", "replace")
+
+    def nvmlDeviceGetUUID(self, h):
+        buf = ctypes.create_string_buffer(96)
+        self._check(self._fn("nvmlDeviceGetUUID")(h, buf, ctypes.c_uint(len(buf))))
+        return buf.value.decode("utf-8", "replace")
+
+    def nvmlDeviceGetPciInfo(self, h):
+        info = _NvmlPciInfo()
+        self._check(self._fn("nvmlDeviceGetPciInfo_v3", "nvmlDeviceGetPciInfo_v2", "nvmlDeviceGetPciInfo")(h, ctypes.byref(info)))
+        return types.SimpleNamespace(busId=info.busId.decode("utf-8", "replace"))
+
+    def nvmlDeviceGetMemoryInfo(self, h):
+        m = _NvmlMemory()
+        self._check(self._fn("nvmlDeviceGetMemoryInfo")(h, ctypes.byref(m)))
+        return m
+
+    def nvmlDeviceGetUtilizationRates(self, h):
+        u = _NvmlUtilization()
+        self._check(self._fn("nvmlDeviceGetUtilizationRates")(h, ctypes.byref(u)))
+        return u
+
+    def nvmlDeviceGetPowerUsage(self, h):
+        mw = ctypes.c_uint()
+        self._check(self._fn("nvmlDeviceGetPowerUsage")(h, ctypes.byref(mw)))
+        return mw.value
+
+    def nvmlDeviceGetClockInfo(self, h, clock):
+        mhz = ctypes.c_uint()
+        self._check(self._fn("nvmlDeviceGetClockInfo")(h, ctypes.c_int(clock), ctypes.byref(mhz)))
+        return mhz.value
+
+    def nvmlSystemGetDriverVersion(self):
+        buf = ctypes.create_string_buffer(96)
+        self._check(self._fn("nvmlSystemGetDriverVersion")(buf, ctypes.c_uint(len(buf))))
+        return buf.value.decode("utf-8", "replace")
+
+    def nvmlSystemGetCudaDriverVersion_v2(self):
+        v = ctypes.c_int()
+        self._check(self._fn("nvmlSystemGetCudaDriverVersion_v2", "nvmlSystemGetCudaDriverVersion")(ctypes.byref(v)))
+        return v.value
+
+    def nvmlDeviceGetComputeRunningProcesses(self, h):
+        for name, st in (
+            ("nvmlDeviceGetComputeRunningProcesses_v3", _NvmlProcessInfoV2),
+            ("nvmlDeviceGetComputeRunningProcesses_v2", _NvmlProcessInfoV2),
+            ("nvmlDeviceGetComputeRunningProcesses", _NvmlProcessInfoV1),
+        ):
+            fn = getattr(self._lib, name, None)
+            if fn is None:
+                continue
+            count = ctypes.c_uint(64)
+            arr = (st * count.value)()
+            rc = fn(h, ctypes.byref(count), arr)
+            if rc == self._NVML_ERROR_INSUFFICIENT_SIZE:
+                arr = (st * count.value)()
+                rc = fn(h, ctypes.byref(count), arr)
+            self._check(rc)
+            return [types.SimpleNamespace(pid=int(arr[i].pid), usedGpuMemory=int(arr[i].usedGpuMemory)) for i in range(count.value)]
+        return []
+
+    def nvmlDeviceGetFieldValues(self, h, specs):
+        n = len(specs)
+        arr = (_NvmlFieldValue * n)()
+        for i, (fid, scope) in enumerate(specs):
+            arr[i].fieldId = fid
+            arr[i].scopeId = scope
+        self._check(self._fn("nvmlDeviceGetFieldValues")(h, ctypes.c_int(n), arr))
+        return [arr[i] for i in range(n)]
+
+
 class Gpus:
     def __init__(self, status):
-        import pynvml as nv
+        try:
+            import pynvml as nv
+
+            status["nvml_backend"] = "pynvml"
+        except ImportError:
+            nv = _CtypesNVML()
+            status["nvml_backend"] = "ctypes"
 
         self.nv = nv
         nv.nvmlInit()
@@ -134,6 +322,12 @@ class Procs:
             return f"vllm_engine_{m.group(1)}"
         if cmd.startswith("VLLM::EngineCore"):
             return "vllm_engine_0"
+        m = re.match(r"VLLM::Worker_DP(\d+)", cmd)
+        if m:
+            return f"vllm_worker_{m.group(1)}"
+        m = re.match(r"VLLM::Worker_TP(\d+)", cmd)
+        if m:
+            return f"vllm_worker_tp{m.group(1)}"
         if cmd.startswith("VLLM::DPCoordinator"):
             return "vllm_coordinator"
         return None
@@ -141,6 +335,15 @@ class Procs:
     @staticmethod
     def _is_launcher(cmd):
         return bool(re.search(r"(^|[\s/])vllm serve\b", cmd)) or bool(re.search(r"bin/vllm\s+serve\b", cmd))
+
+    @staticmethod
+    def _is_profiler_helper(cmd):
+        return (
+            cmd.startswith("py-spy")
+            or "/py-spy" in cmd
+            or "trl_asyncgrpo_profile/capture/stalls.py" in cmd
+            or "trl_asyncgrpo_profile.capture.sidecar" in cmd
+        )
 
     def scan(self):
         pidfiles = {}
@@ -150,6 +353,18 @@ class Procs:
                     pidfiles[int(open(os.path.join(self.out, name)).read().strip())] = name[:-4]
                 except (OSError, ValueError):
                     pass
+        ext_dir = os.path.join(self.out, "ext")
+        if os.path.isdir(ext_dir):
+            env_idx = 0
+            for name in sorted(os.listdir(ext_dir)):
+                if name.endswith(".pid"):
+                    try:
+                        ep = int(open(os.path.join(ext_dir, name)).read().strip())
+                        pidfiles.setdefault(ep, f"envsrv_{env_idx}" if name.startswith("envsrv-") else name[:-4])
+                        if name.startswith("envsrv-"):
+                            env_idx += 1
+                    except (OSError, ValueError):
+                        pass
         mine = {}  # this user's processes: the owner of /proc/<pid> first, so only those are read
         for pid in os.listdir("/proc"):
             try:
@@ -164,16 +379,21 @@ class Procs:
             # no --port on any launcher's command line: the server runs on its default port, take what there is
             launchers = ours or {pid for pid in launchers if "--port" not in mine[pid][2]}
 
-        def under_launcher(pid):
+        def under(pid, roots):
             seen = 0
-            while pid in mine and seen < 12:
-                if pid in launchers:
-                    return True
-                pid = mine[pid][1]
+            cur = mine[pid][1] if pid in mine else None
+            while cur in mine and seen < 12:
+                if cur in roots:
+                    return cur
+                cur = mine[cur][1]
                 seen += 1
-            return False
+            return None
+
+        rollout_roots = {pid for pid, role in pidfiles.items() if role == "rollout"}
+        envsrv_roots = {pid for pid, role in pidfiles.items() if role.startswith("envsrv_")}
 
         found = {}
+        self.ppids = getattr(self, "ppids", {})
         for pid, (p, ppid, cmd) in mine.items():
             role = pidfiles.get(pid)
             if role is None and pid == os.getpid():
@@ -184,17 +404,23 @@ class Procs:
                 role = "accelerate_launcher"
             if role is None:
                 r = self._vllm_role(cmd)
-                if r and (under_launcher(pid) or not launchers):
+                if r and (under(pid, launchers) is not None or not launchers):
                     role = r
             if role is None and (cmd.startswith("py-spy") or "/py-spy" in cmd) and ppid == os.getpid():
                 role = "py-spy"
-            if role is None and launchers and under_launcher(pid):
-                # an unnamed process of the server, e.g. the GPU worker each engine spawns under data parallelism: the
-                # builder names it from its parent and from the GPU NVML lists it on
-                role = f"other:{pid}"
+            if role is None and not self._is_profiler_helper(cmd):
+                if launchers and under(pid, launchers) is not None:
+                    # an unnamed process of the server, e.g. the GPU worker each engine spawns under data parallelism:
+                    # the builder names it from its parent and from the GPU NVML lists it on
+                    role = f"other:{pid}"
+                elif rollout_roots and under(pid, rollout_roots) is not None:
+                    role = f"rollout_child_{pid}"
+                elif envsrv_roots and under(pid, envsrv_roots) is not None:
+                    role = f"envsrv_child_{pid}"
             if role is not None:
                 found[pid] = (p, ppid, cmd, role)
         for pid, (p, ppid, cmd, role) in found.items():
+            self.ppids[pid] = ppid
             if self.roles.get(pid) == role:
                 continue
             self.roles[pid] = role
@@ -346,8 +572,18 @@ class PySpy:
             self.t0 = time.time()
             by_role = {r: pid for pid, r in self.procs.roles.items()}
             targets = {lane: by_role.get(lane) for lane in self.LANES}
-            targets.update(sorted((r, pid) for r, pid in by_role.items() if r.startswith("rollout_w")))  # capture/workers.py
-            targets.update(sorted((r, pid) for r, pid in by_role.items() if r.startswith("trainer_r")))  # every rank
+            for prefix in ("rollout_w", "rollout_child_", "trainer_r", "vllm_api_", "vllm_engine_", "vllm_worker_"):
+                targets.update(sorted((r, pid) for r, pid in by_role.items() if r.startswith(prefix)))
+            if "vllm_coordinator" in by_role:
+                targets["vllm_coordinator"] = by_role["vllm_coordinator"]
+            # Under DP=2, each VLLM::EngineCore_DPk spawns an unnamed GPU worker (`other:<pid>`): sample it as vllm_worker_k
+            ppids = getattr(self.procs, "ppids", {})
+            for pid, role in list(self.procs.roles.items()):
+                if role.startswith("other:"):
+                    prole = self.procs.roles.get(ppids.get(pid))
+                    if prole and prole.startswith("vllm_engine_"):
+                        wlane = "vllm_worker_" + prole.split("_")[-1]
+                        targets.setdefault(wlane, pid)
             # one API server (vLLM's default without data parallelism) runs in the `vllm serve` process itself: there is
             # no VLLM::APIServer_0 child, so the launcher is the API server
             if targets["vllm_api_0"] is None and not any(r.startswith("vllm_api_") for r in by_role):

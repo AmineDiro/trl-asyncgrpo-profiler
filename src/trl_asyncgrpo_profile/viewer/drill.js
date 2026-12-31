@@ -124,7 +124,10 @@ function flameKeys(node) {
   const F = R.flames || {};
   if (node === "rollout") return Object.keys(F).filter((k) => k.startsWith("rollout"));
   if (node.startsWith("trainer_r")) return Object.keys(F).filter((k) => k === node);
-  if (node.startsWith("vllm_")) return Object.keys(F).filter((k) => k.startsWith("vllm") && k.endsWith("_" + node.slice(5)));
+  if (node.startsWith("vllm_")) {
+    const suf = "_" + node.slice(5);
+    return Object.keys(F).filter((k) => (k.startsWith("vllm") && k.endsWith(suf)) || (node === "vllm_0" && k === "vllm_coordinator"));
+  }
   if (node.startsWith("envsrv_")) return F[node] ? [node] : [];
   return [];
 }
@@ -162,7 +165,7 @@ function renderDrill(force) {
     if (R.loopStalls || pending("stalls")) T("loop", "Event loop stalls", R.loopStalls ? (p) => paneStalls(p, R.loopStalls, "rollout") : waitPane("stalls"));
     if (R.loopStalls && R.flames?.rollout) T("loopflame", "Event loop flame", (p) => paneCpu(p, "rollout", loopThread(R.loopStalls)));
     T("wall", "Wall-time flame", (p) => paneWall(p, id));
-    for (const k of flameKeys(id)) T("cpu:" + k, /native/.test(k) ? "CPU stacks (native frames)" : /^rollout_w/.test(k) ? `CPU stacks: session worker ${k.slice(9)}` : "CPU stacks", (p) => paneCpu(p, k));
+    for (const k of flameKeys(id)) T("cpu:" + k, /native/.test(k) ? "CPU stacks (native frames)" : /^rollout_w/.test(k) ? `CPU stacks: session worker ${k.slice(9)}` : /^rollout_child_/.test(k) ? `CPU stacks: child ${k.slice(14)}` : "CPU stacks", (p) => paneCpu(p, k));
     T("res", "Resources", fine((p) => paneResources(p, id)));
   } else if (id === "sandboxes" && (R.sbx || sbxPending())) {
     title = "Sandboxes"; desc = "One sandbox per rollout, started by the OpenEnv server: each rollout's phases (start, agent install, agent run, verifier, stop), the commands the agent ran inside, the processes, and CPU stacks of the Python processes in sampled sandboxes.";

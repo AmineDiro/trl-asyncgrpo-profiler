@@ -799,9 +799,15 @@ async def heartbeat(period=0.1, cpu_every=None):
 
 
 def _start_heartbeat():
-    """`heartbeat` on the running event loop, once per loop."""
+    """`heartbeat` on the running event loop, once per loop.
+
+    Only hooks the process's main-thread loop by default (set AGPROF_ALL_LOOPS=1 to hook background loops too):
+    libraries like OpenEnv's SyncEnvClient spawn one private event-loop thread per concurrent session, which would
+    otherwise create N redundant watchdog threads with no py-spy companion and multiply every GIL stall by N."""
     st, loop = _STATE, asyncio.get_running_loop()
     if st is None or loop in st.hb_loops:
+        return
+    if os.environ.get("AGPROF_ALL_LOOPS") != "1" and threading.current_thread() is not threading.main_thread():
         return
     st.hb_loops.add(loop)
     # in an empty context: it belongs to no rollout

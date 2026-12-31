@@ -555,9 +555,26 @@ def build_run(RAW, NAME, warmup_steps=5):
     flame_status = {}
     tool_frames = [f for f in (cap.get("tool_frames") or []) if f]
     try:
-        # the rollout child's session worker processes (capture/workers.py) after it
-        workers = sorted((f[6:-4] for f in os.listdir(RAW) if re.fullmatch(r"flame_rollout_w\d+\.txt", f)), key=lambda n: (len(n), n))
-        for lane in ("trainer_r0", "rollout", "rollout_native", *workers, "vllm_api_0", "vllm_engine_0"):
+        # Discover every flame_<lane>.txt (all trainer ranks, rollout + workers/children, all DP vLLM engines/workers/API/coordinator)
+        discovered = {
+            f[6:-4]
+            for f in os.listdir(RAW)
+            if f.startswith("flame_") and f.endswith(".txt") and not f.startswith("flame_envsrv-")
+        }
+        discovered |= {
+            f[6:-4]
+            for f in os.listdir(RAW)
+            if f.startswith("pyspy_") and f.endswith(".log")
+        }
+        base_lanes = ("trainer_r0", "rollout", "vllm_api_0", "vllm_engine_0")
+        for b in base_lanes:
+            discovered.add(b)
+        def _lane_order(name):
+            for idx, pfx in enumerate(("trainer_r", "rollout", "vllm_api_", "vllm_coordinator", "vllm_engine_", "vllm_worker_")):
+                if name.startswith(pfx):
+                    return (idx, len(name), name)
+            return (99, len(name), name)
+        for lane in sorted(discovered, key=_lane_order):
             path = os.path.join(RAW, f"flame_{lane}.txt")
             if lane == "rollout_native" and not os.path.exists(path) and not os.path.exists(os.path.join(RAW, f"pyspy_{lane}.log")):
                 continue
@@ -876,6 +893,12 @@ def build_run(RAW, NAME, warmup_steps=5):
             label = f"vLLM GPU worker DP{role.split('_')[-1]}"
         if label is None and role.startswith("rollout_w"):
             label = f"Rollout session worker {role[9:]}"
+        if label is None and role.startswith("rollout_child_"):
+            label = f"Rollout child {role[14:]}"
+        if label is None and role.startswith("envsrv_child_"):
+            label = f"OpenEnv server child {role[13:]}"
+        if label is None and role.startswith("envsrv_"):
+            label = f"OpenEnv server {role[7:]}"
         if label is None and role.startswith("vllm_engine_"):
             label = f"vLLM engine core DP{role.split('_')[-1]}"
         kind = "trainer" if role.startswith("trainer") else "rollout" if role.startswith("rollout") else "vllm" if role.startswith("vllm") else "aux"

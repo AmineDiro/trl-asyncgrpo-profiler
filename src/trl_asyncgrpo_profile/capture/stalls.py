@@ -54,7 +54,7 @@ _CURRENT = asyncio.tasks._current_tasks  # {loop: running task}; the C module's 
 _CORO = 0x80 | 0x100 | 0x200  # CO_COROUTINE, CO_ITERABLE_COROUTINE, CO_ASYNC_GENERATOR
 _LABELS = {}  # code object -> (name, short path, outside the stdlib and this package)
 SPY_POLL_S = 0.01  # how often the companion reads the heartbeat
-SPY_GAP_S = 0.5  # at most one py-spy dump per SPY_GAP_S in a process
+SPY_GAP_S = float(os.environ.get("AGPROF_STALL_SPY_GAP_S", "0.1"))  # at most one py-spy dump per SPY_GAP_S in a process
 _SPY = None  # the Watch whose companion dumps this process
 _WATCHES = itertools.count()  # beats restart with each heartbeat: each companion gets its own file
 
