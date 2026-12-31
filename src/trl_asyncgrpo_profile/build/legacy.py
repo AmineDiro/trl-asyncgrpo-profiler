@@ -584,11 +584,13 @@ def build_run(RAW, NAME, warmup_steps=5):
                 flame_status[lane] = {"ok": False, "log": log_tail}
                 continue
             stacks = collections.Counter()
-            for line in open(path):
+            for line in open(path, encoding="utf-8", errors="replace"):
                 line = line.rstrip("\n")
                 if not line:
                     continue
                 stack, _, n = line.rpartition(" ")
+                if not n.isdigit():
+                    continue
                 frames = [clean_frame(f) for f in stack.split(";")]
                 frames = [re.sub(r"^thread \(0x[0-9A-Fa-f]+\)", "thread", f) for f in frames]
                 stacks[";".join(frames)] += int(n)
