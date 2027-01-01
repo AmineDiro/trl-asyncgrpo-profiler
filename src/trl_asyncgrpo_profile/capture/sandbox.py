@@ -608,7 +608,13 @@ def adopt(env):
     if st is None or vars(env).get("_agprof_box") is not None:
         return None
     sid = str(getattr(env, "session_id", "") or "")
-    trial_name, sep, role = sid.partition("__")
+    # Task names may themselves contain "__" (e.g. "580__d1-87f80ba2__env"): split from the right so the unique
+    # trial suffix stays intact and separate rollouts of the same task never collide onto one trial hash.
+    if "__verifier__" in sid:
+        trial_name, sep, rest = sid.rpartition("__verifier__")
+        role = f"verifier__{rest}" if rest else "verifier"
+    else:
+        trial_name, sep, role = sid.rpartition("__")
     box = Box(next(_SB), h8(trial_name) if sep else None, role or "env")
     env.__dict__["_agprof_box"] = box
     for meth in SANDBOX_ENV_METHODS:
